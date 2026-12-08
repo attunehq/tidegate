@@ -1395,6 +1395,43 @@ Trade-offs and mitigations:
 Rust integration tests isolate each test in its own Postgres database cloned from a pre-migrated
 template (`template` in `crates/tests/tests/it/support.rs`), avoiding repeated migration overhead.
 
+## Releases
+
+A release is an annotated `v<major>.<minor>.<patch>` tag on a commit on `main`. Pushing the tag
+runs `.github/workflows/release.yml`, which publishes the container image at
+`ghcr.io/attunehq/tidegate:<version>` and creates the GitHub release. Self-hosters deploy those
+images; [README.md](README.md#release) covers how to cut one.
+
+- **The tag is the only version:** The crate and `package.json` versions stay `0.0.0`. Nothing
+  publishes them, and the enterprise edition's `Cargo.lock` records them, so bumping them on each
+  release would break every automated follow of the community submodule (which moves the
+  submodule without relocking) until someone relocked by hand. The image carries its version and
+  commit in its OCI labels and its index's annotations instead. The binary doesn't report its
+  version.
+- **GitHub's registry (`ghcr.io`):** Public images are free to store and to pull anonymously, the
+  package links to this repository, and the workflow publishes with its own `GITHUB_TOKEN`, so no
+  cloud credentials or role trust go into a public repository's workflows. Amazon ECR Public would
+  need an AWS role assumable from this repository; Google's Container Registry is retired, and
+  Artifact Registry would need a Google Cloud project and charges for egress.
+- **Gate:** The workflow refuses a tag that isn't a plain version or isn't on `main`. Every
+  commit on `main` came through a pull request whose head was signed off ([Checks](#checks)).
+  Because the `signoff` requirement isn't strict, a squash commit can combine changes that were
+  never checked together, so each architecture's build also runs `tools/smoke-image.sh` against
+  the image it pushed, pulled back from the registry, before `publish` tags it.
+- **Immutability:** The registry's tags are mutable, so the GitHub release is the record that a
+  version is published. `verify` refuses a version that already has a release. A run that failed
+  before creating the release may be re-run and replace the tags, since nothing has announced them
+  yet. `latest` moves only when the tag is the highest version, so a patch to an older line leaves
+  it alone.
+- **Native builds per architecture:** `linux/amd64` builds on `ubuntu-24.04` and `linux/arm64` on
+  `ubuntu-24.04-arm`. Emulating arm64 under QEMU would multiply the Rust build's time, and
+  cross-compiling would need a cross C toolchain for `aws-lc-rs`. Each build pushes by digest
+  alone, then `publish` joins the digests into one multi-platform tag.
+- **Provenance:** `actions/attest-build-provenance` signs a provenance attestation for the
+  multi-platform image and pushes it to the registry, so anyone can check with
+  `gh attestation verify` that an image came from this workflow and tag. buildx's own provenance is
+  off, since it would list as an extra `unknown/unknown` platform.
+
 ## Codemap
 
 The server is a Rust Cargo workspace in `crates/`; the web app is TypeScript and React in `web/`
@@ -1461,7 +1498,8 @@ built over the shared API contract in `src/`.
   `Dockerfile` (distroless Debian, unprivileged user, RDS CA bundle), `compose.yaml`,
   `tools/smoke-image.sh`, `.eph` (local Postgres, Mailpit, Rust server, `tools/seed-development.ts`,
   `tools/dev-identity.ts`, Vite), `docs/user-guide/` + `.github/workflows/publish-guide.yml`,
-  `tools/signoff.sh` + `.github/workflows/ci.yml`, `tools/check-suppressions.ts`, and
+  `tools/signoff.sh` + `.github/workflows/ci.yml`, `.github/workflows/release.yml`
+  ([Releases](#releases)), `tools/check-suppressions.ts`, and
   `e2e/app.test.ts` (Playwright browser E2E suite run via `pnpm e2e`).
 
 ## Invariants

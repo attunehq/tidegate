@@ -6,14 +6,22 @@ sizing. See [DESIGN.md](../DESIGN.md#server) for the architecture behind it.
 
 ## Image
 
-- Built from the repository's `Dockerfile` (`docker build .`). Every sign-off builds and
-  smoke-tests the image against `compose.yaml` (`tools/smoke-image.sh`), though this repository
-  does not publish prebuilt images, so build from the commit you want to deploy and push to your own
-  registry. Use immutable tags that sort chronologically by merge time, such as
-  `main-<commit time>-<commit>` (using `git log -1 --format=%ct`), so deployment automation can
-  reliably pick the latest build.
-- Built for `linux/amd64` by default (what Attune builds, tests, and runs). Deploying on `arm64`
-  nodes like AWS Graviton requires a multi-platform build.
+- Published for each [release](https://github.com/attunehq/tidegate/releases) at
+  `ghcr.io/attunehq/tidegate`, for `linux/amd64` and `linux/arm64`, pulled without signing in:
+  - `<version>` (such as `0.1.0`) is that release's image. It is never moved after its release is
+    published; a fix ships as a new version.
+  - `latest` is the highest released version. Deploy by version or digest instead, so a rollout
+    and its `migrate` step run the same build.
+  - Each image carries a provenance attestation that it was built by this repository's release
+    workflow from the release's tag. Check it with
+    `gh attestation verify oci://ghcr.io/attunehq/tidegate:<version> --repo attunehq/tidegate`.
+- Every release image passed `tools/smoke-image.sh` on its own architecture before it was tagged,
+  and every sign-off runs the same check on a fresh build.
+- Built from the repository's `Dockerfile` (`docker build .`) to run a commit between releases.
+  Push it to your own registry with immutable tags that sort chronologically by merge time, such
+  as `main-<commit time>-<commit>` (using `git log -1 --format=%ct`), so deployment automation can
+  reliably pick the latest build. A local build is for the machine's own architecture unless you
+  pass `--platform`.
 - Based on distroless Debian 13 (~16 MB, no shell or `curl`), containing the server binary
   (`/app/tidegate`), the built web app (`/app/client`, set via `CLIENT_DIR`), and Amazon RDS's CA
   bundle (`/etc/ssl/certs/rds-global-bundle.pem`, set via `PGSSLROOTCERT`). Runs as UID `1000`
