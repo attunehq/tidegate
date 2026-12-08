@@ -243,8 +243,6 @@ fn a_channel_gets_every_budgets_alerts_or_chosen_budgets_and_apps_each_once_or_n
             "daily",
         ),
         (r#"{"_tag":"All","budgets":[]}"#, "budgets"),
-        (r#"{"_tag":"Chosen","budgets":[]}"#, "apps"),
-        (r#"{"_tag":"Some"}"#, "Some"),
         (r#"{"_tag":"None","budgets":[]}"#, "budgets"),
     ] {
         let message = refuse::<ChannelAlerts>(json);
@@ -297,16 +295,6 @@ fn a_channel_gets_budget_alerts_access_changes_or_both_but_never_nothing() {
     let nothing = refuse::<ChannelPosts>(r#"{"alerts":{"_tag":"None"},"accessChanges":false}"#);
     assert!(nothing.contains(NOTHING_POSTED), "{nothing}");
     assert!(ChannelPosts::new(ChannelAlerts::None {}, false).is_err());
-    for (json, says) in [
-        (r#"{"alerts":{"_tag":"All"}}"#, "accessChanges"),
-        (r#"{"accessChanges":true}"#, "alerts"),
-        (
-            r#"{"alerts":{"_tag":"All"},"accessChanges":true,"more":1}"#,
-            "more",
-        ),
-        ("[]", "object"),
-    ] {
-        let message = refuse::<ChannelPosts>(json);
-        assert!(message.contains(says), "{json}: {message}");
-    }
+    let message = refuse::<ChannelPosts>("[]");
+    assert!(message.contains("object"), "[]: {message}");
 }

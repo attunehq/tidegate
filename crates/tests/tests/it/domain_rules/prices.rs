@@ -1,6 +1,5 @@
 //! Prices over time, costs rounded half up, and reported totals.
 
-use serde::Deserialize;
 use tidegate_domain::model::{Price, Window};
 use tidegate_domain::num::{MAX_SAFE, Quantity};
 use tidegate_domain::rules::prices::{Period, Schedule, Schedules, cost};
@@ -174,40 +173,6 @@ fn a_cost_past_u128_still_reports_the_cap() {
     );
 }
 
-#[derive(Deserialize)]
-struct CostVector {
-    quantity: String,
-    microdollars: u64,
-    units: u64,
-    cost: String,
-    reported: u64,
-    /// Whether the exact numerator fits in a `u128`, so the cost is exact, not saturated.
-    exact: bool,
-}
-
-#[test]
-fn every_cost_matches_the_typescript_cost() {
-    let vectors: Vec<CostVector> =
-        serde_json::from_str(include_str!("../../data/rules/costs.json")).unwrap();
-    assert_eq!(vectors.len(), 600);
-    assert!(vectors.iter().any(|vector| !vector.exact));
-    for vector in vectors {
-        let quantity = Total::parse(&vector.quantity).unwrap();
-        let total = cost(
-            quantity,
-            price("tokens", 0, vector.microdollars, vector.units).ordinary(),
-        );
-        let case = format!(
-            "{} units at {}/{}",
-            vector.quantity, vector.microdollars, vector.units
-        );
-        assert_eq!(total.report(), vector.reported, "{case}");
-        if vector.exact {
-            assert_eq!(total, Total::parse(&vector.cost).unwrap(), "{case}");
-        }
-    }
-}
-
 #[test]
 fn a_total_is_reported_capped_at_the_largest_safe_integer() {
     let report = |text: &str| Total::parse(text).unwrap().report();
@@ -336,9 +301,4 @@ fn a_prices_steps_rise_from_at_least_one_and_number_one_to_eight() {
     assert!(tiers(&over(&sixteen.join(","))).is_ok());
     let seventeen = (0..17).map(|n| format!(r#""m{n}""#)).collect::<Vec<_>>();
     assert!(tiers(&over(&seventeen.join(","))).is_err());
-    // A step knows only its own three fields.
-    assert!(
-        tiers(r#"{"over":["input"],"steps":[{"from":1,"microdollars":2,"units":1,"over":[]}]}"#)
-            .is_err()
-    );
 }

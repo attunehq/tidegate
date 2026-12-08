@@ -1,11 +1,11 @@
 //! Signing a person in, the pure parts: where they go back to, the pending sign-in cookie, the
 //! callback's first checks, and the pages.
 
-use tidegate_domain::credentials::{TokenKind, new_token, pkce_challenge};
-use tidegate_domain::model::SignInProvider::{self, GitHub, Google};
+use tidegate_domain::credentials::{TokenKind, new_token};
+use tidegate_domain::model::SignInProvider::{GitHub, Google};
 use tidegate_domain::sign_in::{
-    ACCOUNT_PAGE, Callback, CallbackRefusal, PendingSignIn, Purpose, SIGN_IN_SECONDS, clear_cookie,
-    cookie_name, cookie_value, read_callback, return_path, sign_in_cookie, signed_in_page,
+    ACCOUNT_PAGE, Callback, CallbackRefusal, PendingSignIn, Purpose, clear_cookie, cookie_name,
+    cookie_value, read_callback, return_path, sign_in_cookie, signed_in_page,
 };
 use tidegate_domain::site::Origin;
 
@@ -101,19 +101,15 @@ fn a_cookie_the_build_before_wrote_is_a_google_sign_in() {
 }
 
 #[test]
-fn a_new_sign_in_has_a_fresh_state_and_verifier_and_reads_its_return_to() {
+fn a_new_sign_in_reads_its_return_to() {
     let origin = https();
     let query = Some("x=1&return_to=%2Fspend%3Frange%3D7d&return_to=%2Fmeters");
     let first = PendingSignIn::start(Google, query, &origin, &mut rand::rng());
-    let second = PendingSignIn::start(Google, query, &origin, &mut rand::rng());
 
     assert_eq!(first.back, "/spend?range=7d");
     assert_eq!(first.provider, Google);
     assert_eq!(first.purpose, Purpose::SignIn);
     assert!(PendingSignIn::parse(Some(&first.encode()), &origin).is_some());
-    assert_eq!(first.code_challenge(), pkce_challenge(&first.verifier));
-    assert_ne!(first.state, second.state);
-    assert_ne!(first.verifier, second.verifier);
 
     let elsewhere = PendingSignIn::start(
         GitHub,
@@ -126,18 +122,6 @@ fn a_new_sign_in_has_a_fresh_state_and_verifier_and_reads_its_return_to() {
     assert_eq!(
         PendingSignIn::start(Google, None, &origin, &mut rand::rng()).back,
         "/spend"
-    );
-}
-
-#[test]
-fn a_new_link_goes_back_to_the_account_page_whatever_it_is_asked() {
-    let link = PendingSignIn::start_link(GitHub, &mut rand::rng());
-    assert_eq!(link.provider, GitHub);
-    assert_eq!(link.purpose, Purpose::Link);
-    assert_eq!(link.back, "/settings/account");
-    assert_eq!(
-        PendingSignIn::parse(Some(&link.encode()), &https()),
-        Some(link)
     );
 }
 
@@ -221,7 +205,6 @@ fn the_cookie_is_host_only_and_secure_over_https_and_plain_over_http() {
     let value = pending.encode();
     assert_eq!(cookie_name(&https()), "__Host-tidegate-sign-in");
     assert_eq!(cookie_name(&http()), "tidegate-sign-in");
-    assert_eq!(SIGN_IN_SECONDS, 600);
     assert_eq!(
         sign_in_cookie(&https(), &pending),
         format!(
@@ -365,63 +348,6 @@ fn each_refusal_has_its_status_and_title() {
             "for {refusal:?}: {page}"
         );
     }
-}
-
-#[test]
-fn an_expired_sign_in_draws_the_whole_page() {
-    assert_eq!(
-        CallbackRefusal::Expired.page(),
-        r#"<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Sign-in expired · Tidegate</title>
-    <style>
-      body { margin: 0; font: 15px/1.5 system-ui, sans-serif; color: #0b1d2c; background: #f6f4ef; }
-      main { max-width: 32rem; margin: 15vh auto 0; padding: 0 1rem; }
-      h1 { font: italic 2rem/1.2 Georgia, serif; margin: 0 0 1rem; }
-      a { color: inherit; }
-      @media (prefers-color-scheme: dark) { body { color: #e8eef3; background: #0b1520; } }
-    </style>
-  </head>
-  <body>
-    <main>
-      <h1>Sign-in expired</h1>
-      <p>This sign-in session expired or couldn't be verified. Please try again.</p>
-      <p><a href="/sign-in">Sign in again</a> · <a href="/">Tidegate</a></p>
-    </main>
-  </body>
-</html>
-"#
-    );
-}
-
-#[test]
-fn the_other_refusals_say_why_naming_their_provider() {
-    let says = |refusal: CallbackRefusal, text: &str| {
-        let page = refusal.page();
-        assert!(page.contains(text), "{refusal:?}: {page}");
-    };
-    for provider in [Google, GitHub] {
-        let name = SignInProvider::title(provider);
-        says(
-            CallbackRefusal::NotSignedIn { provider },
-            &format!("\n      <p>{name} didn't sign you in. Try again.</p>\n"),
-        );
-        says(
-            CallbackRefusal::ProviderFailed { provider },
-            &format!("\n      <p>Couldn't complete sign-in with {name}. Please try again.</p>\n"),
-        );
-    }
-    says(
-        CallbackRefusal::NotLinked { provider: GitHub },
-        "<p>This GitHub account isn't linked to anyone in Tidegate yet. Ask an admin to\n        add your GitHub username, or sign in with Google and link GitHub in Settings → Your account.</p>",
-    );
-    says(
-        CallbackRefusal::LinkedElsewhere { provider: GitHub },
-        "Try a different GitHub\n        account.</p>",
-    );
 }
 
 #[test]

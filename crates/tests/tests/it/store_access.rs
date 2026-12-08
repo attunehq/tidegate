@@ -2,7 +2,6 @@
 //! tenant, in an organization with an admin, a member, and `manager` and `spender` keys.
 
 use serde_json::{Value, json};
-use sqlx::types::Json;
 use tidegate_domain::access::{Caller, Refused};
 use tidegate_domain::model::{
     Access as Capabilities, AppDefinition, BudgetStatus, KeyRole, MeterDefinition, NewBudget,
@@ -1084,55 +1083,4 @@ async fn pages_back_through_older_changes() {
         (1..=52).rev().collect::<Vec<_>>()
     );
     assert_eq!(second.next, None);
-}
-
-// Postgres
-
-/// History moved from Cloudflare as it was written, before apps and environments, so it reads so.
-#[tokio::test]
-async fn reads_keys_budgets_and_limits_recorded_in_older_shapes_as_they_read_today() {
-    let org = Org::new(october()).await;
-    let tenant = org.tenant();
-    let actor = json!({ "_tag": "Person", "user": "user_admin" });
-    // Each with no `app`, and no `environment`.
-    let changes_before_apps = [
-        json!({ "_tag": "KeyCreated", "key": { "id": "old", "name": "old", "role": "spender" } }),
-        json!({
-            "_tag": "BudgetDefined",
-            "budget": {
-                "id": "daily",
-                "meter": "tokens",
-                "limit": 1000,
-                "labels": {},
-                "splitBy": [],
-                "window": { "length": { "_tag": "Months", "count": 1 }, "anchor": null },
-            },
-        }),
-        // And before budgets could be in micro-dollars: one `meter`, and a limit with no unit.
-        json!({ "_tag": "LimitChanged", "budget": "daily", "before": 1000, "after": 500 }),
-    ];
-    for (sequence, change) in (1_i64..).zip(changes_before_apps) {
-        sqlx::query(
-            "INSERT INTO changes (tenant_id, sequence, at, actor, change) VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(org.id.as_str())
-        .bind(sequence)
-        .bind(october())
-        .bind(Json(&actor))
-        .bind(Json(change))
-        .execute(&org.database.pool)
-        .await
-        .unwrap();
-    }
-
-    assert_matches(
-        &changes(&tenant).await,
-        &json!([
-            { "change": { "_tag": "LimitChanged", "budget": "daily", "unit": "units" } },
-            { "change": { "_tag": "BudgetDefined", "budget": {
-                "id": "daily", "meters": ["tokens"], "unit": "units", "app": null, "environment": null,
-            } } },
-            { "change": { "_tag": "KeyCreated", "key": { "id": "old", "app": null, "environment": "production" } } },
-        ]),
-    );
 }

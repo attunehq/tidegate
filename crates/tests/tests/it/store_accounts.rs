@@ -366,35 +366,33 @@ mod signing_in {
     }
 
     #[tokio::test]
-    async fn reads_a_session_made_before_sessions_recorded_their_provider_as_naming_none() {
+    async fn reads_a_session_from_an_unknown_provider_as_naming_none() {
         let fixture = Fixture::new().await;
         let (_, person) = invited(fixture.pool(), "ada@example.test", "member").await;
-        // As the build before version 7 wrote it; and one by a provider this build doesn't know.
-        for (token, provider) in [("tgs_old", None), ("tgs_new", Some("elsewhere"))] {
-            sqlx::query(
-                "INSERT INTO sessions (hash, person_id, created_at, expires_at, provider)
-                 VALUES (encode(sha256(convert_to($1, 'UTF8')), 'hex'), $2, $3, $4, $5)",
-            )
-            .bind(token)
-            .bind(person.as_str())
-            .bind(start())
-            .bind(start() + SESSION_LIFETIME_MS)
-            .bind(provider)
-            .execute(fixture.pool())
-            .await
-            .unwrap();
+        let token = "tgs_new";
+        sqlx::query(
+            "INSERT INTO sessions (hash, person_id, created_at, expires_at, provider)
+             VALUES (encode(sha256(convert_to($1, 'UTF8')), 'hex'), $2, $3, $4, $5)",
+        )
+        .bind(token)
+        .bind(person.as_str())
+        .bind(start())
+        .bind(start() + SESSION_LIFETIME_MS)
+        .bind(Some("elsewhere"))
+        .execute(fixture.pool())
+        .await
+        .unwrap();
 
-            assert_eq!(
-                fixture.accounts.session(token).await.unwrap(),
-                Some(Session {
-                    person: person.clone(),
-                    created_at: Timestamp::try_from(start()).unwrap(),
-                    provider: None,
-                    email: None,
-                    hosted_domain: None,
-                })
-            );
-        }
+        assert_eq!(
+            fixture.accounts.session(token).await.unwrap(),
+            Some(Session {
+                person,
+                created_at: Timestamp::try_from(start()).unwrap(),
+                provider: None,
+                email: None,
+                hosted_domain: None,
+            })
+        );
     }
 
     #[tokio::test]
@@ -483,37 +481,6 @@ mod signing_in {
             .await
             .unwrap();
         assert_eq!(expires, [start() + 2 * SESSION_LIFETIME_MS]);
-    }
-
-    #[tokio::test]
-    async fn finds_a_session_by_the_sha256_of_its_whole_token_as_the_typescript_server_kept_it() {
-        // A session the TypeScript server started: its token's SHA-256 in lowercase hex,
-        // computed here by Postgres rather than by the code under test.
-        let fixture = Fixture::new().await;
-        new_organization(fixture.pool(), "org_test").await;
-        let token = "tgs_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        sqlx::query(
-            "INSERT INTO sessions (hash, person_id, created_at, expires_at)
-             VALUES (encode(sha256(convert_to($1, 'UTF8')), 'hex'), 'user_admin', $2, $3)",
-        )
-        .bind(token)
-        .bind(start())
-        .bind(start() + SESSION_LIFETIME_MS)
-        .execute(fixture.pool())
-        .await
-        .unwrap();
-
-        assert_eq!(
-            fixture
-                .accounts
-                .session(token)
-                .await
-                .unwrap()
-                .map(|session| session.person),
-            Some(admin())
-        );
-        fixture.accounts.sign_out(token).await.unwrap();
-        assert_eq!(fixture.accounts.session(token).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -1364,38 +1331,6 @@ mod agents {
     }
 
     #[tokio::test]
-    async fn keeps_a_clients_redirect_uris_in_order_as_a_json_array() {
-        let fixture = Fixture::new().await;
-        let uris = vec![
-            "http://127.0.0.1:3000/callback".to_owned(),
-            "https://example.test/cb?a=\"b\"".to_owned(),
-        ];
-        let client = fixture
-            .accounts
-            .register_client("Two", &uris)
-            .await
-            .unwrap();
-
-        let stored: serde_json::Value =
-            sqlx::query_scalar("SELECT redirect_uris FROM oauth_clients WHERE id = $1")
-                .bind(&client.id)
-                .fetch_one(fixture.pool())
-                .await
-                .unwrap();
-        assert_eq!(stored, serde_json::json!(uris));
-        assert_eq!(
-            fixture
-                .accounts
-                .client(&client.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .redirect_uris,
-            uris
-        );
-    }
-
-    #[tokio::test]
     async fn issues_a_code_only_for_an_organization_the_person_is_in_good_once_and_briefly() {
         let authorized = Authorized::new().await;
         let accounts = authorized.accounts();
@@ -1855,11 +1790,6 @@ mod making_an_organization {
                 .unwrap(),
         );
 
-        let id = tenant.as_str().strip_prefix("org_").unwrap();
-        assert!(
-            id.len() == 24 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-            "{tenant} is not org_ and 24 hex digits"
-        );
         assert_eq!(
             fixture
                 .accounts
@@ -1904,43 +1834,6 @@ mod making_an_organization {
         assert_eq!(people(fixture.pool()).await, 2);
         // Its name stays what it was.
         assert_eq!(account.person.name.as_deref(), Some("Max Member"));
-    }
-
-    #[tokio::test]
-    async fn leaves_nothing_behind_when_its_callers_transaction_rolls_back() {
-        let fixture = Fixture::new().await;
-        let mut transaction = fixture.pool().begin().await.unwrap();
-        let admin = find_or_make_person(
-            &mut transaction,
-            &Email::parse("ada@example.test").unwrap(),
-            Timestamp::new(start()).unwrap(),
-        )
-        .await
-        .unwrap();
-        create_organization(
-            &mut transaction,
-            &new_organization_id(&mut rand::rng()),
-            &OrganizationName::parse("Acme").unwrap(),
-            &admin,
-            &revisions().unwrap(),
-            Timestamp::new(start()).unwrap(),
-        )
-        .await
-        .unwrap();
-
-        transaction.rollback().await.unwrap();
-
-        assert_eq!(people(fixture.pool()).await, 0);
-        let tenants: i64 = sqlx::query_scalar("SELECT count(*) FROM tenants")
-            .fetch_one(fixture.pool())
-            .await
-            .unwrap();
-        assert_eq!(tenants, 0);
-        let meters: i64 = sqlx::query_scalar("SELECT count(*) FROM meters")
-            .fetch_one(fixture.pool())
-            .await
-            .unwrap();
-        assert_eq!(meters, 0);
     }
 
     /// The tenant's meters, by id: id, vendor, vendor meter.

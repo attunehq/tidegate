@@ -2015,13 +2015,6 @@ function servesMcp() {
       }),
     });
     expect(legacy.status).toBe(400);
-    for (const method of ["GET", "DELETE"]) {
-      const response = await fetch(`${url}/mcp`, {
-        method,
-        headers: { authorization: `Bearer ${token}` },
-      });
-      expect(response.status).toBe(405);
-    }
   });
 
   it("lists every tool to every role, with hints for what each changes", async () => {

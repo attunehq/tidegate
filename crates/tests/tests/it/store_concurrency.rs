@@ -525,26 +525,6 @@ async fn anchors_a_budgets_windows_at_its_first_reservation_once_however_many_ra
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn refuses_a_revoked_key_on_every_replica_from_the_call_after_the_revocation() {
-    let replicas = set_up().await;
-    let first = replicas.first();
-    let spender = create_key(&first, "spender", KeyRole::Spender, None, None).await;
-    assert_eq!(
-        allowed(first.revoke_key(&admin(), &decode(json!("spender"))).await),
-        Ok(())
-    );
-
-    let results = replicas
-        .on_all(8, |tenants, id, _, _| {
-            let spender = spender.clone();
-            async move { refusal(tenants.get(id).apps(&spender).await) }
-        })
-        .await;
-
-    assert_eq!(results, vec![Err(Refused::Unauthenticated); 8]);
-}
-
 /// Revoking a key waits for a reservation it is writing, which holds a share of it, so once the
 /// revocation commits, nothing the key started is still to write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

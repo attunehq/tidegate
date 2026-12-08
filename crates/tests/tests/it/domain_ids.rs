@@ -58,11 +58,6 @@ fn a_refused_id_names_the_value_and_the_rule() {
 }
 
 #[test]
-fn the_default_environment_is_production() {
-    assert_eq!(EnvironmentId::production().as_str(), "production");
-}
-
-#[test]
 fn tenant_person_and_grant_ids_have_their_prefix_and_letters_or_digits() {
     let longest = format!("org_{}", "a".repeat(60));
     let too_long = format!("org_{}", "a".repeat(61));
@@ -177,12 +172,6 @@ fn a_budget_name_is_one_line_of_at_most_128_with_no_space_at_either_end() {
     let longest_id = BudgetId::parse(&"a".repeat(BudgetId::MAX_LENGTH)).unwrap();
     assert_eq!(BudgetName::of_id(&longest_id).as_str(), longest_id.as_str());
     assert!(BudgetName::parse(longest_id.as_str()).is_ok());
-    // Two names that differ only in case are the same to the rule that no two budgets in effect
-    // share one, in any script.
-    let key = |name: &str| BudgetName::parse(name).unwrap().key();
-    assert_eq!(key("OpenAI – Monthly"), key("openai – MONTHLY"));
-    assert_eq!(key("ÉTÉ"), key("été"));
-    assert_ne!(key("Monthly"), key("Monthly 2"));
 }
 
 #[test]

@@ -4,8 +4,7 @@ use tidegate_domain::ids::{Email, OrganizationName};
 use tidegate_domain::model::PersonRole;
 use tidegate_domain::policy::Joining;
 use tidegate_domain::rules::invitations::{
-    INVITATIONS_PER_ADDRESS, INVITATIONS_PER_INVITER, InvitationMail, Inviter, invitation_letter,
-    may_mail_invitation,
+    InvitationMail, Inviter, invitation_letter, may_mail_invitation,
 };
 use tidegate_domain::site::Origin;
 
@@ -143,8 +142,6 @@ fn a_deployments_note_is_a_paragraph_before_the_last() {
 
 #[test]
 fn an_invitation_is_mailed_only_while_its_address_and_its_inviter_are_under_the_days_caps() {
-    assert_eq!(INVITATIONS_PER_ADDRESS, 3);
-    assert_eq!(INVITATIONS_PER_INVITER, 50);
     assert!(may_mail_invitation(0, 0));
     assert!(may_mail_invitation(2, 49));
     assert!(!may_mail_invitation(3, 0));

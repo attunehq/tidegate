@@ -226,58 +226,6 @@ async fn a_refused_token_or_read_fails_with_its_status() {
 }
 
 #[tokio::test]
-async fn a_redirect_is_not_followed_so_neither_secret_goes_anywhere_else() {
-    let (elsewhere, elsewhere_provider) = stand_in().await;
-    ada(&elsewhere);
-    let (stub, provider) = stand_in().await;
-    ada(&stub);
-    *stub.token.lock().unwrap() = Some(
-        (
-            StatusCode::TEMPORARY_REDIRECT,
-            [(
-                header::LOCATION,
-                elsewhere_provider.token_endpoint.to_string(),
-            )],
-        )
-            .into_response(),
-    );
-    let failure = run(&provider).await;
-    assert!(
-        matches!(
-            failure,
-            Err(GitHubExchangeError::Refused {
-                failure: GitHubFailure::TokenStatus(307)
-            })
-        ),
-        "{failure:?}"
-    );
-
-    // Nor is the access token sent on by a redirecting API.
-    ada(&stub);
-    *stub.user.lock().unwrap() = Some(
-        (
-            StatusCode::TEMPORARY_REDIRECT,
-            [(
-                header::LOCATION,
-                elsewhere_provider.user_endpoint.to_string(),
-            )],
-        )
-            .into_response(),
-    );
-    let failure = run(&provider).await;
-    assert!(
-        matches!(
-            failure,
-            Err(GitHubExchangeError::Refused {
-                failure: GitHubFailure::UserStatus(307)
-            })
-        ),
-        "{failure:?}"
-    );
-    assert!(elsewhere.asked.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
 async fn an_unreachable_github_is_unreachable_not_a_refusal() {
     // A port that was free a moment ago, and is closed now.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

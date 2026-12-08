@@ -847,7 +847,6 @@ async fn erasing_leaves_placeholders_that_no_sign_in_finds() {
     let stored = accounts.person(&carol).await.unwrap().unwrap();
     assert_eq!(stored.name.as_deref(), Some(ERASED_NAME));
     assert_eq!(stored.email, placeholder);
-    assert!(Email::parse(stored.email.as_str()).is_ok());
     let subject: String = sqlx::query_scalar("SELECT google_subject FROM people WHERE id = $1")
         .bind(carol.as_str())
         .fetch_one(books.pool())

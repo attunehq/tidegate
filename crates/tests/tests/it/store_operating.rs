@@ -391,20 +391,15 @@ fn sorted(mut rows: Vec<Row>) -> Vec<Row> {
     rows
 }
 
-#[test]
-fn the_operating_guides_queries_are_found() {
-    assert!(queries().len() > 10, "found only {}", queries().len());
-    budgets_query();
-    charges_query();
-}
-
 #[tokio::test]
 async fn the_operating_guides_queries_each_run_read_only_on_the_schema() {
     let database = TestDatabase::new().await;
     seed(&database.pool, Clock::system().now().get()).await;
     let mut connection = database.pool.acquire().await.unwrap();
+    let queries = queries();
+    assert!(queries.len() > 10, "found only {}", queries.len());
 
-    for sql in queries() {
+    for sql in queries {
         // The simple query protocol, as psql sends them: comments and a trailing `;` included.
         sqlx::raw_sql("BEGIN READ ONLY")
             .execute(&mut *connection)

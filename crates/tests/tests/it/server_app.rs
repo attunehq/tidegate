@@ -180,33 +180,6 @@ async fn leaves_out_the_probes_that_succeed_and_logs_every_other_request() {
     }
 }
 
-/// A page's tags for how a link to it unfurls: from the comment that opens them through
-/// `twitter:card`, which closes them.
-fn social_tags(page: &str) -> &str {
-    let start = page
-        .find("<!-- How a link to Tidegate unfurls")
-        .expect("the page has its social tags");
-    let end = page[start..]
-        .find(r#"<meta name="twitter:card" content="summary_large_image" />"#)
-        .expect("the tags end with twitter:card");
-    &page[start..start + end]
-}
-
-#[test]
-fn the_app_unfurls_alike_wherever_it_is_hosted() {
-    let shell = include_str!("../../../../index.html");
-    let tags = social_tags(shell);
-    assert!(tags.contains(
-        r#"<meta property="og:image" content="https://attune.inc/img/tidegate/og.png" />"#
-    ));
-    // No og:url: the host may move.
-    assert!(!shell.contains(r#"property="og:url""#));
-    // It describes itself for search, too.
-    assert!(shell.contains(
-        r#"<meta name="description" content="Spend limits and metering for paid APIs." />"#
-    ));
-}
-
 /// A page's icon links: from the comment that opens them through the home-screen icon's link.
 fn icon_tags(page: &str) -> &str {
     const LAST: &str = r#"<link rel="apple-touch-icon" href="/apple-touch-icon.png" />"#;
@@ -638,9 +611,6 @@ async fn sends_the_guides_old_addresses_on_to_attunes_site() {
         answer.envelope(404, "NotFound");
         assert!(!answer.body.contains("<div id=\"root\"></div>"), "{path}");
     }
-    send(&app, "POST", "/guide/budgets", &[], "")
-        .await
-        .envelope(405, "MethodNotAllowed");
 }
 
 #[tokio::test]

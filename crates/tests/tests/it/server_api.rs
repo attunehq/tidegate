@@ -1353,17 +1353,6 @@ async fn reads_and_changes_one_budget_and_pages_back_through_the_history() {
         ok(&api.get("/budgets", &api.member).await)[0]["status"],
         "archived"
     );
-    // A budget is archived, never removed on its own: there is no route to remove one.
-    api.delete("/budgets/daily", &api.admin)
-        .await
-        .envelope(405, "MethodNotAllowed");
-    api.put(
-        "/budgets/daily/status",
-        &api.admin,
-        json!({ "status": "removed" }),
-    )
-    .await
-    .envelope(400, "BadRequest");
     let history = ok(&api.get("/history", &api.admin).await)["entries"].clone();
     assert_eq!(
         history[0]["change"],

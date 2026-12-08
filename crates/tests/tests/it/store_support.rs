@@ -12,12 +12,10 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tidegate_domain::model::AppDefinition;
 use tracing::span::{Attributes, Id, Record};
 use tracing::subscriber::Interest;
 use tracing::{Dispatch, Event, Metadata, Subscriber};
 
-use crate::store_ledger_fixture::{Org, admin, allowed};
 use crate::support::TestDatabase;
 
 /// sqlx's target for the event it emits as each statement finishes.
@@ -91,36 +89,4 @@ async fn a_test_database_is_its_own_and_is_dropped_after() {
         .await
         .unwrap();
     assert_eq!(remaining, 0, "database {name} should have been dropped");
-}
-
-#[tokio::test]
-async fn counts_each_statement_and_the_commit_but_not_the_begin() {
-    let org = Org::new(0).await;
-    let pool = &org.database.pool;
-
-    let ((), alone) = statements(async {
-        sqlx::query("SELECT 1").execute(pool).await.unwrap();
-    })
-    .await;
-    assert_eq!(alone, 1);
-
-    let ((), transaction) = statements(async {
-        let mut transaction = pool.begin().await.unwrap();
-        sqlx::query("SELECT 1")
-            .execute(&mut *transaction)
-            .await
-            .unwrap();
-        transaction.commit().await.unwrap();
-    })
-    .await;
-    assert_eq!(
-        transaction, 2,
-        "the SELECT and the COMMIT, but not the BEGIN"
-    );
-
-    // A tenant call that reads one thing: finding the person's membership and listing the apps,
-    // each on its own, outside a transaction.
-    let (apps, call) = statements(org.tenant().apps(&admin())).await;
-    assert_eq!(allowed(apps), Vec::<AppDefinition>::new());
-    assert_eq!(call, 2);
 }

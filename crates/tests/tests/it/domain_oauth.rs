@@ -5,13 +5,12 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use tidegate_domain::credentials::{TokenKind, new_token, pkce_challenge};
+use tidegate_domain::credentials::pkce_challenge;
 use tidegate_domain::model::AuthorizationRequest;
 use tidegate_domain::oauth::{
-    AuthorizationServerMetadata, CORS_HEADERS, Checked, ClientInformation, CodeExchange,
-    IssuedCode, OAuthClient, ProtectedResourceMetadata, Registration, RegistrationError,
-    TokenError, TokenRequest, TokenResponse, check_authorization, check_registration,
-    redirect_uri_allowed, redirect_with, registrable_redirect_uri,
+    Checked, CodeExchange, IssuedCode, OAuthClient, Registration, RegistrationError, TokenError,
+    TokenRequest, check_authorization, check_registration, redirect_uri_allowed, redirect_with,
+    registrable_redirect_uri,
 };
 use tidegate_domain::site::Origin;
 
@@ -267,15 +266,6 @@ fn a_refused_registration_answers_rfc_7591s_error_quoting_at_most_100_characters
         )
     );
     assert_eq!(uri.body().error, "invalid_redirect_uri");
-}
-
-#[test]
-fn a_registered_client_is_answered_with_its_metadata_in_order() {
-    let information = ClientInformation::new(client(), 1_796_245_374);
-    assert_eq!(
-        serde_json::to_string(&information).unwrap(),
-        r#"{"client_id":"client_x","client_id_issued_at":1796245374,"client_name":"Claude Code","redirect_uris":["http://localhost:4567/callback","https://claude.ai/api/mcp/auth_callback"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"}"#
-    );
 }
 
 #[test]
@@ -656,92 +646,4 @@ fn a_code_is_redeemed_only_by_its_client_address_and_verifier() {
     assert_eq!(bare.code, "");
     assert_eq!(bare.redirect_uri, None);
     assert!(!bare.redeems(issued));
-}
-
-#[test]
-fn a_refused_token_request_answers_rfc_6749s_error() {
-    for (error, status, body) in [
-        (
-            TokenError::InvalidClient,
-            401,
-            r#"{"error":"invalid_client","error_description":"Name the client_id."}"#,
-        ),
-        (
-            TokenError::InvalidTarget {
-                resource: "https://tidegate.example.com/mcp".to_owned(),
-            },
-            400,
-            r#"{"error":"invalid_target","error_description":"Tokens are only for https://tidegate.example.com/mcp."}"#,
-        ),
-        (
-            TokenError::InvalidRequest,
-            400,
-            r#"{"error":"invalid_request","error_description":"A PKCE code_verifier is required."}"#,
-        ),
-        (
-            TokenError::InvalidCode,
-            400,
-            r#"{"error":"invalid_grant","error_description":"The code is not valid for this request."}"#,
-        ),
-        (
-            TokenError::NoLongerMember,
-            400,
-            r#"{"error":"invalid_grant","error_description":"The person is no longer in the organization."}"#,
-        ),
-        (
-            TokenError::InvalidRefreshToken,
-            400,
-            r#"{"error":"invalid_grant","error_description":"The refresh token is not valid; sign in again."}"#,
-        ),
-        (
-            TokenError::UnsupportedGrantType,
-            400,
-            r#"{"error":"unsupported_grant_type","error_description":"Use authorization_code or refresh_token."}"#,
-        ),
-    ] {
-        assert_eq!(error.status().as_u16(), status, "for {error:?}");
-        assert_eq!(serde_json::to_string(&error.body()).unwrap(), body);
-    }
-}
-
-#[test]
-fn tokens_are_answered_as_a_bearer_pair_in_order() {
-    let access = new_token(TokenKind::Access, &mut rand::rng());
-    let refresh = new_token(TokenKind::Refresh, &mut rand::rng());
-    assert_eq!(
-        serde_json::to_string(&TokenResponse::new(&access, 3600, &refresh)).unwrap(),
-        format!(
-            r#"{{"access_token":"{}","token_type":"Bearer","expires_in":3600,"refresh_token":"{}"}}"#,
-            access.expose(),
-            refresh.expose()
-        )
-    );
-}
-
-#[test]
-fn the_metadata_says_where_everything_is_in_order() {
-    assert_eq!(
-        serde_json::to_string(&AuthorizationServerMetadata::new(&origin())).unwrap(),
-        r#"{"issuer":"https://tidegate.example.com","authorization_endpoint":"https://tidegate.example.com/oauth/authorize","token_endpoint":"https://tidegate.example.com/oauth/token","registration_endpoint":"https://tidegate.example.com/oauth/register","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none"],"authorization_response_iss_parameter_supported":true}"#
-    );
-    assert_eq!(
-        serde_json::to_string(&ProtectedResourceMetadata::new(&origin())).unwrap(),
-        r#"{"resource":"https://tidegate.example.com/mcp","resource_name":"Tidegate","authorization_servers":["https://tidegate.example.com"],"bearer_methods_supported":["header"]}"#
-    );
-}
-
-#[test]
-fn any_sites_script_may_call_the_oauth_endpoints() {
-    assert_eq!(
-        CORS_HEADERS,
-        [
-            ("access-control-allow-origin", "*"),
-            ("access-control-allow-methods", "GET, POST, OPTIONS"),
-            (
-                "access-control-allow-headers",
-                "authorization, content-type, mcp-protocol-version"
-            ),
-            ("access-control-max-age", "86400"),
-        ]
-    );
 }

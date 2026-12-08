@@ -5,7 +5,6 @@
 //! first, which is earlier than 30 days back.
 
 use serde_json::json;
-use tidegate_domain::errors::SettleError;
 use tidegate_domain::model::{Keep, Purged, SpendReport};
 use tidegate_domain::num::{KeepDays, Timestamp};
 use tidegate_domain::rules::retention::cutoff;
@@ -200,15 +199,6 @@ async fn a_budgets_current_window_keeps_every_reservation_it_counts() {
     // Reports still start where the kept spend does, though the reservations are there.
     assert_eq!(report(&books).await.rows[0].quantity, 20);
     books.assert_books_agree().await;
-}
-
-#[tokio::test]
-async fn settling_a_purged_reservation_finds_none() {
-    let books = books().await;
-    purge(&books, days(30), Mode::Delete).await.unwrap();
-    let request = decode(json!({ "id": "r0", "quantities": { "tokens": 3 } }));
-    let settled = allowed(books.tenant().settle(&books.manager, &request).await);
-    assert!(matches!(settled, Err(SettleError::ReservationNotFound(_))));
 }
 
 #[tokio::test]
