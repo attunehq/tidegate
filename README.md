@@ -91,15 +91,36 @@ it and `eph skills check` to verify it's up to date.
 
 `pnpm e2e` requires Playwright's Chromium binary: `pnpm exec playwright-core install chromium`.
 
+## Release
+
+A release is a version tag on a commit on `main`. Versions follow semantic versioning: the tag is
+`v<major>.<minor>.<patch>`, and the image tag is the same version without the `v`. To cut one, tag
+the commit with an annotated tag and push the tag:
+
+```sh
+git fetch origin
+git tag --annotate v0.2.0 origin/main --message v0.2.0
+git push origin v0.2.0
+```
+
+The `Release` workflow (`.github/workflows/release.yml`) refuses a tag that isn't on `main` or a
+version that is already released. It builds the image on each architecture, runs
+`tools/smoke-image.sh` against the pushed image, tags it, attests its provenance, and creates the
+GitHub release with generated notes. A version is published once its GitHub release exists. Never
+move or re-push a released tag; release the next patch instead. See
+[DESIGN.md](DESIGN.md#releases) for the rationale.
+
 ## Self-host
 
 Tidegate runs as a single stateless container image (scaled to any number of replicas) backed by
 Postgres (see [DESIGN.md](DESIGN.md#server)). Attune hosts it at `https://tidegate.attune.inc`.
 To run your own deployment:
 
-1. **Build the image** with `docker build .` and push it to your container registry. Sign-off
-   builds and smoke-tests the image (`tools/smoke-image.sh`), but this repository does not publish
-   prebuilt images.
+1. **Pick a release.** Each [release](https://github.com/attunehq/tidegate/releases) publishes a
+   container image for `linux/amd64` and `linux/arm64` at `ghcr.io/attunehq/tidegate:<version>`
+   (such as `ghcr.io/attunehq/tidegate:0.1.0`); deploy it by that tag or by the digest its release
+   notes list. To run an unreleased commit, build it with `docker build .` and push it to your own
+   registry. See [docs/deploy.md](docs/deploy.md#image).
 2. **Provision Postgres 15+**: one database owned by one role, connected over TLS. Postgres holds
    all of Tidegate's state, so enable point-in-time recovery backups.
 3. **Configure the environment**: set `DATABASE_URL`, `PUBLIC_ORIGIN`, and Google OAuth

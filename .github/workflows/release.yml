@@ -1,0 +1,242 @@
+name: Release
+
+# Pushing a version tag (`v1.2.3`, on a commit on main) publishes that version: its container
+# image, for linux/amd64 and linux/arm64, at ghcr.io/attunehq/tidegate:1.2.3, with a provenance
+# attestation, and a GitHub release that names the image's digest. DESIGN.md, "Releases", says why
+# it works this way; README.md, "Release", says how to cut one.
+#
+# 1. `verify` refuses a tag that isn't a plain version, a commit that isn't on main, and a version
+#    already released.
+# 2. `build` builds the image on each architecture's own runner, pushes it by digest alone, and
+#    runs the image smoke test (tools/smoke-image.sh) on what it pulls back.
+# 3. `publish` tags the checked images as one multi-platform image, attests it, and creates the
+#    release. The release is the record that a version is published: until it exists, a re-run may
+#    replace the image's tags, and once it does, `verify` refuses the version.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/attunehq/tidegate
+  TAG: ${{ github.ref_name }}
+
+# Tidegate meters these jobs twice over, as CI's are: each job's first step is
+# attunehq/tidegate-action, and Attune's Tidegate GitHub App meters every job as well.
+jobs:
+  verify:
+    # Only Attune's repository publishes; a fork's tags publish nothing.
+    if: github.repository == 'attunehq/tidegate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
+      commit: ${{ steps.verify.outputs.commit }}
+      latest: ${{ steps.verify.outputs.latest }}
+    steps:
+      - uses: attunehq/tidegate-action@e997e4e5bb86f0bd300bb90eed6eae4f4bbf13c6 # v1.0.2
+        if: vars.TIDEGATE_ORGANIZATION != ''
+        with:
+          organization: ${{ vars.TIDEGATE_ORGANIZATION }}
+          key: ${{ secrets.TIDEGATE_KEY }}
+          minutes: 5
+          if-unavailable: allow
+      - name: Check the tag
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          fail() { echo "::error::$*"; exit 1; }
+
+          [[ "$TAG" =~ $semver ]] || fail "$TAG isn't a version tag like v1.2.3, so it publishes nothing"
+
+          # The commit the tag points at, through an annotated tag's object.
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          # On main: every commit there was merged through a signed-off pull request.
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$commit" --jq .status)
+          [ "$status" = identical ] || [ "$status" = behind ] ||
+            fail "$TAG points at ${commit:0:7}, which isn't on main"
+
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --silent 2>"$RUNNER_TEMP/release.err"; then
+            fail "$TAG is already released; release a new version instead"
+          fi
+          grep --quiet 'HTTP 404' "$RUNNER_TEMP/release.err" ||
+            fail "couldn't tell whether $TAG is released: $(cat "$RUNNER_TEMP/release.err")"
+
+          # `latest` follows the highest version, so a patch to an older line doesn't take it.
+          highest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags" --jq '.[].name' |
+            grep -E "$semver" | sort --version-sort | tail -n 1)
+          latest=false
+          [ "$highest" = "$TAG" ] && latest=true
+
+          {
+            echo "version=${TAG#v}"
+            echo "commit=$commit"
+            echo "latest=$latest"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing $TAG from ${commit:0:7}; latest: $latest"
+
+  build:
+    needs: verify
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # A cold Rust release build takes most of this.
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      COMMIT: ${{ needs.verify.outputs.commit }}
+    steps:
+      - uses: attunehq/tidegate-action@e997e4e5bb86f0bd300bb90eed6eae4f4bbf13c6 # v1.0.2
+        if: vars.TIDEGATE_ORGANIZATION != ''
+        with:
+          organization: ${{ vars.TIDEGATE_ORGANIZATION }}
+          key: ${{ secrets.TIDEGATE_KEY }}
+          minutes: 45
+          if-unavailable: allow
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Sign in to GitHub's registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      # Pushed by digest alone, with no tag, so nothing can pull it by version until `publish`
+      # tags it. The attestation `publish` makes stands for buildx's own provenance, which would
+      # list as an extra `unknown/unknown` platform.
+      - name: Build and push
+        id: build
+        run: |
+          set -euo pipefail
+          docker buildx build . \
+            --platform "linux/${{ matrix.arch }}" \
+            --provenance=false \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$COMMIT" \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file "$RUNNER_TEMP/metadata.json"
+          digest=$(jq --raw-output '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
+      - name: Smoke-test the pushed image
+        run: tools/smoke-image.sh
+        env:
+          TIDEGATE_IMAGE: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # To create the release.
+      contents: write
+      packages: write
+      # To sign the provenance attestation and store it.
+      id-token: write
+      attestations: write
+      actions: read
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      COMMIT: ${{ needs.verify.outputs.commit }}
+      LATEST: ${{ needs.verify.outputs.latest }}
+    steps:
+      - uses: attunehq/tidegate-action@e997e4e5bb86f0bd300bb90eed6eae4f4bbf13c6 # v1.0.2
+        if: vars.TIDEGATE_ORGANIZATION != ''
+        with:
+          organization: ${{ vars.TIDEGATE_ORGANIZATION }}
+          key: ${{ secrets.TIDEGATE_KEY }}
+          minutes: 10
+          if-unavailable: allow
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Sign in to GitHub's registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      # GitHub's registry shows a multi-platform image's description from its index's annotations,
+      # not from the images' labels.
+      - name: Tag the image
+        id: tag
+        run: |
+          set -euo pipefail
+          args=(--tag "$IMAGE:$VERSION")
+          [ "$LATEST" = true ] && args+=(--tag "$IMAGE:latest")
+          for annotation in \
+            "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            "org.opencontainers.image.title=Tidegate" \
+            "org.opencontainers.image.description=Spend budgets and reporting for usage-priced third-party APIs." \
+            "org.opencontainers.image.licenses=Apache-2.0" \
+            "org.opencontainers.image.version=$VERSION" \
+            "org.opencontainers.image.revision=$COMMIT"; do
+            args+=(--annotation "index:$annotation")
+          done
+          for digest in "$RUNNER_TEMP"/digests/*; do
+            args+=("$IMAGE@sha256:$(basename "$digest")")
+          done
+          docker buildx imagetools create "${args[@]}"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq --raw-output .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.tag.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.tag.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          The container image, for linux/amd64 and linux/arm64:
+
+          \`\`\`sh
+          docker pull $IMAGE:$VERSION
+          # or this exact build, by digest:
+          docker pull $IMAGE@$DIGEST
+          \`\`\`
+
+          To check it was built by this repository's release workflow from $TAG:
+
+          \`\`\`sh
+          gh attestation verify oci://$IMAGE:$VERSION --repo $GITHUB_REPOSITORY
+          \`\`\`
+
+          Run \`migrate\` before rolling out the new version ([docs/deploy.md](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs/deploy.md)).
+          EOF
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md" --generate-notes --latest="$LATEST"

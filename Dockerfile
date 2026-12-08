@@ -39,8 +39,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM gcr.io/distroless/cc-debian13@sha256:e8343d4a7da8bb210df0c3ea29de38bbadbba6c773bed0cd8bde506fca3a5c44
 
 # The repository the image is built from. GitHub's registry links the package to it, which is what
-# lets this repository's workflows publish it.
-LABEL org.opencontainers.image.source=https://github.com/attunehq/tidegate
+# lets this repository's workflows publish it. A release's build adds its version and commit.
+LABEL org.opencontainers.image.source=https://github.com/attunehq/tidegate \
+  org.opencontainers.image.title=Tidegate \
+  org.opencontainers.image.description="Spend budgets and reporting for usage-priced third-party APIs." \
+  org.opencontainers.image.licenses=Apache-2.0
 
 # Amazon RDS's certificate authorities, so a DATABASE_URL with `sslmode=verify-full` verifies an
 # RDS or Aurora server. Readable by everyone: a remote file is otherwise only root's.

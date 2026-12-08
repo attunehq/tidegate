@@ -4,6 +4,10 @@
 # serves the web app, the API, and its OAuth metadata, sends a person to Google to sign in, refuses an unsigned caller, makes an organization
 # as an operator would, and stops cleanly when asked. The sign-off (tools/signoff.sh) runs it on every change; run it alone the same way. It needs no real Google client:
 # nothing here finishes signing anyone in.
+#
+# With TIDEGATE_IMAGE set to an image reference, it checks that image instead of building one: the
+# release workflow checks each image it publishes this way, pulled from the registry, so what is
+# checked is what self-hosters pull. It tags the image `tidegate:local`, the name compose.yaml runs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -32,7 +36,14 @@ expect() {
   echo "smoke: GET $2 -> $got"
 }
 
-docker compose up --build --detach --wait || fail "the stack did not become healthy"
+if [ -n "${TIDEGATE_IMAGE:-}" ]; then
+  docker pull --quiet "$TIDEGATE_IMAGE" >/dev/null
+  docker tag "$TIDEGATE_IMAGE" tidegate:local
+  build=--no-build
+else
+  build=--build
+fi
+docker compose up "$build" --detach --wait || fail "the stack did not become healthy"
 
 expect 204 /health
 expect 200 /ready

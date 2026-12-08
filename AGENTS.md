@@ -32,6 +32,14 @@ that would vouch for checks that never ran. A pull request from a fork is checke
 read the change, then run `pnpm signoff --pr <number>`, which signs off only once CI passed on its
 head. See [DESIGN.md's Checks section](DESIGN.md#checks) for the rationale.
 
+## Cutting a release
+
+A release is an annotated `v<major>.<minor>.<patch>` tag pushed on a commit on `main`; the
+`Release` workflow publishes its image to `ghcr.io/attunehq/tidegate` and creates the GitHub
+release. Don't bump crate or `package.json` versions: the tag is the version. See
+[README.md's Release section](README.md#release) for the steps and
+[DESIGN.md's Releases section](DESIGN.md#releases) for the rationale.
+
 ## Operating a deployment
 
 When troubleshooting a deployment or investigating refused service calls, start with
