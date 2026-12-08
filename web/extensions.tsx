@@ -1,5 +1,5 @@
 // The community build's choices for the web app's extension points (`lib/extensions.ts`): no
-// pages, Settings entries, or notices beyond the app's own; the page for someone not in the
+// pages, Settings entries, sidebar links, or notices beyond the app's own; the page for someone not in the
 // organization; the organization the person is in, which the menu adds nothing to and an agent
 // acts in; the People page as it is; and the sign-in page's words.
 // The app imports this module only as `#extensions`, so another build can put a module of its own
@@ -17,6 +17,7 @@ export const routes = (_parents: Parents) => ({ public: [], root: [], shell: [],
 
 export const extensions = {
   useSettings: () => [],
+  useSidebar: () => [],
   NoOrganization,
   Notices: () => null,
   useOrganization: membership,
