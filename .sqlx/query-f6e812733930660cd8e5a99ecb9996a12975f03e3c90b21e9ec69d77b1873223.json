@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE budgets b\n               SET reconcile_due = true, due_at = $3::bigint + $4, due_marks = b.due_marks + 1\n               FROM (SELECT d.tenant_id, d.id FROM budgets d\n                     WHERE d.tenant_id = $1 AND d.meter_id IS NULL\n                       AND EXISTS (SELECT 1 FROM budget_meters bm\n                                   WHERE bm.tenant_id = $1 AND bm.budget_id = d.id\n                                     AND bm.meter_id = $2)\n                     ORDER BY d.id COLLATE \"C\" FOR NO KEY UPDATE OF d) due\n               WHERE b.tenant_id = due.tenant_id AND b.id = due.id\n               RETURNING b.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f6e812733930660cd8e5a99ecb9996a12975f03e3c90b21e9ec69d77b1873223"
+}

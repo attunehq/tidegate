@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO retention AS r (tenant_id, kept_since) VALUES ($1, $2)\n           ON CONFLICT (tenant_id)\n             DO UPDATE SET kept_since = greatest(r.kept_since, excluded.kept_since)\n           RETURNING r.kept_since AS \"kept_since!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kept_since!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "retention",
+            "name": "kept_since"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "13e5357e3c9c1ab83288a0f03337a2c86b5068c9ceac54a4b63d463b2a2de7d4"
+}

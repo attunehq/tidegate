@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT w.budget AS \"budget!\", s.split, s.quantity::text AS \"quantity!\"\n               FROM unnest($2::text[], $3::bigint[]) WITH ORDINALITY AS w (budget_id, window_start, budget)\n               JOIN spend s\n                 ON s.tenant_id = $1 AND s.budget_id = w.budget_id AND s.window_start = w.window_start",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "budget!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "split",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "spend",
+            "name": "split"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "quantity!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "12eb7381014b93cea2aeee2e9b6304a5aa4e3d20f376ac5b60fa907cf0c38e17"
+}

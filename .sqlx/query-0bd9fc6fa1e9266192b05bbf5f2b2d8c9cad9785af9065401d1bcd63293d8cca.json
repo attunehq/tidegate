@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO default_meters (id, vendor, vendor_meter)\n             SELECT * FROM unnest($1::text[], $2::text[], $3::text[])",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0bd9fc6fa1e9266192b05bbf5f2b2d8c9cad9785af9065401d1bcd63293d8cca"
+}

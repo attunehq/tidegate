@@ -1,0 +1,113 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.app_id, r.environment, r.labels, r.reserved_at, r.settled_at,\n                      l.meter_id AS \"meter_id?\", l.estimate AS \"estimate?\", l.actual\n               FROM reservations r\n               LEFT JOIN reservation_lines l\n                 ON l.tenant_id = r.tenant_id AND l.reservation_id = r.id\n               WHERE r.tenant_id = $1 AND r.id = $2\n               ORDER BY l.meter_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "app_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "reservations",
+            "name": "app_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "environment",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "reservations",
+            "name": "environment"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "labels",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "reservations",
+            "name": "labels"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "reserved_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "reservations",
+            "name": "reserved_at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "settled_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "reservations",
+            "name": "settled_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "meter_id?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "reservation_lines",
+            "name": "meter_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "estimate?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "reservation_lines",
+            "name": "estimate"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "actual",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "reservation_lines",
+            "name": "actual"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "e890b233f8a898dc18b621977633023824da7be9756deb830f5c2710429e2430"
+}

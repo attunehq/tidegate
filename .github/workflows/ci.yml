@@ -1,0 +1,172 @@
+name: CI
+
+# Changes are checked where they are made: `pnpm signoff` (tools/signoff.sh) runs every gate on
+# the author's machine and sets the `signoff` status that main requires. This workflow runs those
+# gates only for a pull request from a fork, whose author can't sign off and whose code no one
+# should have to run on their own machine to check: a maintainer reads its result, then signs off
+# on its commit. Its other job is the deploy side: telling the enterprise edition that main moved.
+# DESIGN.md, "Checks", says why.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # To run the gates on any branch by hand.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # For the Tidegate action to read its job's runner and start.
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Tidegate meters these jobs twice over, on purpose: each job's first step is
+# attunehq/tidegate-action, and Attune's Tidegate GitHub App, installed on attunehq, meters every
+# job as well. Both reserve a job under the same id, so it's counted once; we run both so that
+# both are dogfooded. Either alone would do.
+jobs:
+  check:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+    runs-on: ubuntu-latest
+    # A cold Rust build, with no cache yet, takes most of this; a warm one a few minutes.
+    timeout-minutes: 30
+    # The Rust tests and the contract suite run the server in Postgres, each test in a database
+    # of its own on this server.
+    services:
+      postgres:
+        image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+        env:
+          POSTGRES_USER: tidegate
+          POSTGRES_PASSWORD: tidegate
+          POSTGRES_DB: tidegate
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tidegate -d tidegate"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      DATABASE_URL: postgres://tidegate:tidegate@localhost:5432/tidegate
+      # Every build reads the committed query data (`.sqlx`), so none needs a migrated database,
+      # and one missing a query fails.
+      SQLX_OFFLINE: "true"
+      CARGO_TERM_COLOR: always
+    steps:
+      # Attune's own Tidegate meters this job's minutes, and its budgets can stop it
+      # (docs/user-guide/github-actions.md). Only this repository uses it: a fork has no key.
+      - uses: attunehq/tidegate-action@e997e4e5bb86f0bd300bb90eed6eae4f4bbf13c6 # v1.0.2
+        if: github.repository == 'attunehq/tidegate' && vars.TIDEGATE_ORGANIZATION != ''
+        with:
+          organization: ${{ vars.TIDEGATE_ORGANIZATION }}
+          key: ${{ secrets.TIDEGATE_KEY }}
+          minutes: 30
+          if-unavailable: allow
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: package.json
+          cache: pnpm
+      # The runner's rustup installs the toolchain and components rust-toolchain.toml pins.
+      - name: Install Rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-nextest
+      - run: pnpm install --frozen-lockfile
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo build --workspace --all-targets --locked
+      - run: cargo nextest run --workspace --locked
+      # The contract suite runs the binary the build above made.
+      - run: pnpm check
+        env:
+          TIDEGATE_BIN: target/debug/tidegate
+
+  # The container image a deploy runs: built, run as compose.yaml runs it, and checked
+  # (tools/smoke-image.sh).
+  image:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Attune's own Tidegate meters this job's minutes, and its budgets can stop it
+      # (docs/user-guide/github-actions.md). Only this repository uses it: a fork has no key.
+      - uses: attunehq/tidegate-action@e997e4e5bb86f0bd300bb90eed6eae4f4bbf13c6 # v1.0.2
+        if: github.repository == 'attunehq/tidegate' && vars.TIDEGATE_ORGANIZATION != ''
+        with:
+          organization: ${{ vars.TIDEGATE_ORGANIZATION }}
+          key: ${{ secrets.TIDEGATE_KEY }}
+          minutes: 15
+          if-unavailable: allow
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: tools/smoke-image.sh
+
+  # When main moves, tells the enterprise edition, which builds on this one, so it takes the change
+  # now rather than on its own schedule; it collects several moves into one deploy itself, and its
+  # own CI checks this edition's main on Linux before any deploy. Only this repository runs it, and
+  # only main may use its environment, whose secrets name the role that reads the key of the app the
+  # enterprise edition follows as, and the repository to tell. A fork, or a deployment built from
+  # this one, never runs it.
+  notify-enterprise:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'attunehq/tidegate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: notify-enterprise
+    permissions:
+      id-token: write
+      actions: read
+    env:
+      ENTERPRISE_REPOSITORY: ${{ secrets.ENTERPRISE_REPOSITORY }}
+    steps:
+      # Attune's own Tidegate meters this job's minutes, and its budgets can stop it
+      # (docs/user-guide/github-actions.md). Only this repository uses it: a fork has no key.
+      - uses: attunehq/tidegate-action@e997e4e5bb86f0bd300bb90eed6eae4f4bbf13c6 # v1.0.2
+        if: github.repository == 'attunehq/tidegate' && vars.TIDEGATE_ORGANIZATION != ''
+        with:
+          organization: ${{ vars.TIDEGATE_ORGANIZATION }}
+          key: ${{ secrets.TIDEGATE_KEY }}
+          minutes: 5
+          if-unavailable: allow
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.ENTERPRISE_FOLLOW_ROLE }}
+          aws-region: ${{ vars.ENTERPRISE_FOLLOW_AWS_REGION }}
+      - name: Read the app's key
+        id: key
+        run: |
+          secret=$(aws secretsmanager get-secret-value --secret-id "github/$ENTERPRISE_REPOSITORY/follow-app" --query SecretString --output text)
+          pem=$(jq --raw-output .pem <<<"$secret")
+          while IFS= read -r line; do
+            [ -n "$line" ] && echo "::add-mask::$line"
+          done <<<"$pem"
+          echo "client-id=$(jq --raw-output .client_id <<<"$secret")" >> "$GITHUB_OUTPUT"
+          {
+            echo "pem<<END_OF_PEM"
+            echo "$pem"
+            echo "END_OF_PEM"
+          } >> "$GITHUB_OUTPUT"
+      # A token for that repository alone. A repository dispatch needs contents write.
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        with:
+          client-id: ${{ steps.key.outputs.client-id }}
+          private-key: ${{ steps.key.outputs.pem }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ secrets.ENTERPRISE_REPOSITORY }}
+          permission-contents: write
+      - name: Tell it main moved
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          gh api --silent "repos/$GITHUB_REPOSITORY_OWNER/$ENTERPRISE_REPOSITORY/dispatches" \
+            -f event_type=community-moved -f "client_payload[sha]=$GITHUB_SHA"

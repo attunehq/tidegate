@@ -1,0 +1,96 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT w.budget AS \"budget!\", f.kind, f.percent, f.split, f.limit_quantity,\n                  f.window_start, f.fired_at\n           FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS w (tenant_id, budget_id, budget)\n           JOIN alert_firings f ON f.tenant_id = w.tenant_id AND f.budget_id = w.budget_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "budget!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_firings",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "percent",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "alert_firings",
+            "name": "percent"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "split",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "alert_firings",
+            "name": "split"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "limit_quantity",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alert_firings",
+            "name": "limit_quantity"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "window_start",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alert_firings",
+            "name": "window_start"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "fired_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alert_firings",
+            "name": "fired_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "76aa4af8334ec4cf67afbab485a685abf5a7464a1f7a8718028f68a96f2890e4"
+}

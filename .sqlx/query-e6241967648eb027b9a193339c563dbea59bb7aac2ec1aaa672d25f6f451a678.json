@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE budgets\n                 SET reconcile_due = reconcile_due AND due_marks IS DISTINCT FROM $3,\n                     backfill_allowed = backfill_allowed AND NOT $4\n                 WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e6241967648eb027b9a193339c563dbea59bb7aac2ec1aaa672d25f6f451a678"
+}

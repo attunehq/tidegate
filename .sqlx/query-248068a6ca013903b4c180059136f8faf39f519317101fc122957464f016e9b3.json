@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH added AS (\n                     INSERT INTO memberships (tenant_id, person_id, role) VALUES ($1, $2, $3)\n                     ON CONFLICT DO NOTHING RETURNING role\n                   ), counted AS (\n                     UPDATE tenants SET admins = admins + 1 FROM added\n                     WHERE id = $1 AND added.role = 'admin'\n                   )\n                   SELECT EXISTS (SELECT 1 FROM added) AS \"added!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "added!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "248068a6ca013903b4c180059136f8faf39f519317101fc122957464f016e9b3"
+}

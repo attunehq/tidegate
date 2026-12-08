@@ -1,0 +1,29 @@
+[package]
+name = "tidegate-bench"
+description = "Tidegate's benchmark: seeds multi-tenant organizations and drives the server's API under load."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tidegate-bench"
+path = "src/main.rs"
+doctest = false
+
+[dependencies]
+clap.workspace = true
+eyre.workspace = true
+hdrhistogram.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tidegate-domain.workspace = true
+tidegate-store.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

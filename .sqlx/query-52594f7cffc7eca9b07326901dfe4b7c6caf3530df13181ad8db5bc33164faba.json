@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM identity_links WHERE state_hash = $1 AND provider = $2 AND expires_at > $3\n             RETURNING person_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "person_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "identity_links",
+            "name": "person_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "52594f7cffc7eca9b07326901dfe4b7c6caf3530df13181ad8db5bc33164faba"
+}

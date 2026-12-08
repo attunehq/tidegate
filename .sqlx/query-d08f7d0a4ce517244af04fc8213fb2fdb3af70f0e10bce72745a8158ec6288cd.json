@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH both_rows AS (\n                 SELECT person_id, role FROM memberships\n                 WHERE tenant_id = $1 AND person_id IN ($2, $3)\n                 ORDER BY person_id FOR NO KEY UPDATE\n               ), allowed AS (\n                 SELECT 1 FROM both_rows WHERE person_id = $2 AND role = 'admin'\n               ), target AS (\n                 SELECT role AS before FROM both_rows, allowed WHERE person_id = $3\n               ), counted AS (\n                 UPDATE tenants SET admins = admins + CASE WHEN $4 = 'admin' THEN 1 ELSE -1 END\n                 FROM target\n                 WHERE id = $1 AND (target.before = 'admin') <> ($4 = 'admin')\n                   AND ($4 = 'admin' OR admins > 1)\n                 RETURNING 1\n               ), changed AS (\n                 UPDATE memberships m SET role = $4 FROM target\n                 WHERE m.tenant_id = $1 AND m.person_id = $3 AND target.before <> $4\n                   AND ((target.before = 'admin') = ($4 = 'admin')\n                        OR EXISTS (SELECT 1 FROM counted))\n                 RETURNING 1\n               )\n               SELECT EXISTS (SELECT 1 FROM allowed) AS \"allowed!\",\n                      (SELECT before FROM target) AS before,\n                      EXISTS (SELECT 1 FROM changed) AS \"changed!\",\n                      (SELECT p.email FROM people p WHERE p.id = $3) AS email,\n                      (SELECT p.name FROM people p WHERE p.id = $3) AS name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "allowed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "before",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "changed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "email",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "name",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "d08f7d0a4ce517244af04fc8213fb2fdb3af70f0e10bce72745a8158ec6288cd"
+}

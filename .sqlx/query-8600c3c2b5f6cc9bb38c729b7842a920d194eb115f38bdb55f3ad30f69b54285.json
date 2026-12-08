@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tenants SET purged_at = $2 WHERE id = $1 AND purged_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8600c3c2b5f6cc9bb38c729b7842a920d194eb115f38bdb55f3ad30f69b54285"
+}

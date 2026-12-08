@@ -1,0 +1,196 @@
+column api_keys.tenant_id text COLLATE "C" NOT NULL
+column api_keys.id text COLLATE "C" NOT NULL
+column api_keys.name text NOT NULL
+column api_keys.role text COLLATE "C" NOT NULL
+column api_keys.hash text COLLATE "C" NOT NULL
+column api_keys.app_id text COLLATE "C"
+column api_keys.environment text COLLATE "C" NOT NULL
+column api_keys.created_at bigint NOT NULL
+column api_keys.last_used_at bigint
+column apps.tenant_id text COLLATE "C" NOT NULL
+column apps.id text COLLATE "C" NOT NULL
+column budget_meters.tenant_id text COLLATE "C" NOT NULL
+column budget_meters.budget_id text COLLATE "C" NOT NULL
+column budget_meters.meter_id text COLLATE "C" NOT NULL
+column budget_meters.price_from bigint NOT NULL
+column budgets.tenant_id text COLLATE "C" NOT NULL
+column budgets.id text COLLATE "C" NOT NULL
+column budgets.meter_id text COLLATE "C"
+column budgets.limit_quantity bigint NOT NULL
+column budgets.app_id text COLLATE "C"
+column budgets.environment text COLLATE "C"
+column budgets.labels jsonb NOT NULL
+column budgets.split_by jsonb NOT NULL
+column budgets.window_length jsonb NOT NULL
+column budgets.anchor bigint
+column budgets.first_charged_at bigint
+column budgets.status text COLLATE "C" NOT NULL DEFAULT 'active'::text
+column budgets.backfill_allowed boolean NOT NULL
+column budgets.reconcile_due boolean NOT NULL
+column budgets.reconciled_at bigint
+column changes.tenant_id text COLLATE "C" NOT NULL
+column changes.sequence bigint NOT NULL
+column changes.at bigint NOT NULL
+column changes.actor jsonb NOT NULL
+column changes.change jsonb NOT NULL
+column charges.tenant_id text COLLATE "C" NOT NULL
+column charges.reservation_id text COLLATE "C" NOT NULL
+column charges.meter_id text COLLATE "C" NOT NULL
+column charges.budget_id text COLLATE "C" NOT NULL
+column charges.window_start bigint NOT NULL
+column charges.split jsonb NOT NULL
+column charges.amount bigint NOT NULL
+column memberships.tenant_id text COLLATE "C" NOT NULL
+column memberships.person_id text COLLATE "C" NOT NULL
+column memberships.role text COLLATE "C" NOT NULL
+column meters.tenant_id text COLLATE "C" NOT NULL
+column meters.id text COLLATE "C" NOT NULL
+column meters.vendor text COLLATE "C" NOT NULL
+column meters.vendor_meter text COLLATE "C" NOT NULL
+column oauth_clients.id text COLLATE "C" NOT NULL
+column oauth_clients.name text NOT NULL
+column oauth_clients.redirect_uris jsonb NOT NULL
+column oauth_clients.created_at bigint NOT NULL
+column oauth_codes.hash text COLLATE "C" NOT NULL
+column oauth_codes.client_id text COLLATE "C" NOT NULL
+column oauth_codes.tenant_id text COLLATE "C" NOT NULL
+column oauth_codes.person_id text COLLATE "C" NOT NULL
+column oauth_codes.redirect_uri text NOT NULL
+column oauth_codes.code_challenge text COLLATE "C" NOT NULL
+column oauth_codes.expires_at bigint NOT NULL
+column oauth_grants.id text COLLATE "C" NOT NULL
+column oauth_grants.client_id text COLLATE "C" NOT NULL
+column oauth_grants.tenant_id text COLLATE "C" NOT NULL
+column oauth_grants.person_id text COLLATE "C" NOT NULL
+column oauth_grants.access_hash text COLLATE "C" NOT NULL
+column oauth_grants.access_expires_at bigint NOT NULL
+column oauth_grants.refresh_hash text COLLATE "C" NOT NULL
+column oauth_grants.previous_refresh_hash text COLLATE "C"
+column oauth_grants.expires_at bigint NOT NULL
+column oauth_grants.created_at bigint NOT NULL
+column people.id text COLLATE "C" NOT NULL
+column people.email text COLLATE "C" NOT NULL
+column people.name text
+column people.google_subject text COLLATE "C"
+column people.created_at bigint NOT NULL
+column prices.tenant_id text COLLATE "C" NOT NULL
+column prices.meter_id text COLLATE "C" NOT NULL
+column prices.starts_at bigint NOT NULL
+column prices.microdollars bigint NOT NULL
+column prices.units bigint NOT NULL
+column reservation_lines.tenant_id text COLLATE "C" NOT NULL
+column reservation_lines.reservation_id text COLLATE "C" NOT NULL
+column reservation_lines.meter_id text COLLATE "C" NOT NULL
+column reservation_lines.estimate bigint NOT NULL
+column reservation_lines.actual bigint
+column reservations.tenant_id text COLLATE "C" NOT NULL
+column reservations.id text COLLATE "C" NOT NULL
+column reservations.app_id text COLLATE "C"
+column reservations.environment text COLLATE "C" NOT NULL
+column reservations.labels jsonb NOT NULL
+column reservations.reserved_at bigint NOT NULL
+column reservations.settled_at bigint
+column schema_migrations.version integer NOT NULL
+column schema_migrations.applied_at timestamp with time zone NOT NULL DEFAULT now()
+column sessions.hash text COLLATE "C" NOT NULL
+column sessions.person_id text COLLATE "C" NOT NULL
+column sessions.created_at bigint NOT NULL
+column sessions.expires_at bigint NOT NULL
+column spend.tenant_id text COLLATE "C" NOT NULL
+column spend.budget_id text COLLATE "C" NOT NULL
+column spend.window_start bigint NOT NULL
+column spend.split jsonb NOT NULL
+column spend.quantity bigint NOT NULL
+column tenants.id text COLLATE "C" NOT NULL
+column tenants.name text NOT NULL
+column tenants.admins integer NOT NULL
+column tenants.last_change bigint NOT NULL
+constraint api_keys.api_keys_pkey PRIMARY KEY (tenant_id, id)
+constraint api_keys.api_keys_tenant_id_app_id_fkey FOREIGN KEY (tenant_id, app_id) REFERENCES apps(tenant_id, id)
+constraint api_keys.api_keys_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+constraint api_keys.api_keys_tenant_id_hash_key UNIQUE (tenant_id, hash)
+constraint apps.apps_pkey PRIMARY KEY (tenant_id, id)
+constraint apps.apps_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+constraint budget_meters.budget_meters_pkey PRIMARY KEY (tenant_id, budget_id, meter_id)
+constraint budget_meters.budget_meters_price_from_fkey FOREIGN KEY (tenant_id, meter_id, price_from) REFERENCES prices(tenant_id, meter_id, starts_at)
+constraint budget_meters.budget_meters_tenant_id_budget_id_fkey FOREIGN KEY (tenant_id, budget_id) REFERENCES budgets(tenant_id, id)
+constraint budget_meters.budget_meters_tenant_id_meter_id_fkey FOREIGN KEY (tenant_id, meter_id) REFERENCES meters(tenant_id, id)
+constraint budgets.budgets_pkey PRIMARY KEY (tenant_id, id)
+constraint budgets.budgets_status_check CHECK ((status = ANY (ARRAY['active'::text, 'frozen'::text, 'archived'::text])))
+constraint budgets.budgets_tenant_id_app_id_fkey FOREIGN KEY (tenant_id, app_id) REFERENCES apps(tenant_id, id)
+constraint budgets.budgets_tenant_id_meter_id_fkey FOREIGN KEY (tenant_id, meter_id) REFERENCES meters(tenant_id, id)
+constraint changes.changes_pkey PRIMARY KEY (tenant_id, sequence)
+constraint changes.changes_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+constraint charges.charges_pkey PRIMARY KEY (tenant_id, reservation_id, meter_id, budget_id)
+constraint charges.charges_tenant_id_budget_id_window_start_split_fkey FOREIGN KEY (tenant_id, budget_id, window_start, split) REFERENCES spend(tenant_id, budget_id, window_start, split)
+constraint charges.charges_tenant_id_reservation_id_meter_id_fkey FOREIGN KEY (tenant_id, reservation_id, meter_id) REFERENCES reservation_lines(tenant_id, reservation_id, meter_id)
+constraint memberships.memberships_person_id_fkey FOREIGN KEY (person_id) REFERENCES people(id)
+constraint memberships.memberships_pkey PRIMARY KEY (tenant_id, person_id)
+constraint memberships.memberships_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+constraint meters.meters_pkey PRIMARY KEY (tenant_id, id)
+constraint meters.meters_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+constraint oauth_clients.oauth_clients_pkey PRIMARY KEY (id)
+constraint oauth_codes.oauth_codes_client_id_fkey FOREIGN KEY (client_id) REFERENCES oauth_clients(id)
+constraint oauth_codes.oauth_codes_pkey PRIMARY KEY (hash)
+constraint oauth_codes.oauth_codes_tenant_id_person_id_fkey FOREIGN KEY (tenant_id, person_id) REFERENCES memberships(tenant_id, person_id) ON DELETE CASCADE
+constraint oauth_grants.oauth_grants_access_hash_key UNIQUE (access_hash)
+constraint oauth_grants.oauth_grants_client_id_fkey FOREIGN KEY (client_id) REFERENCES oauth_clients(id)
+constraint oauth_grants.oauth_grants_pkey PRIMARY KEY (id)
+constraint oauth_grants.oauth_grants_previous_refresh_hash_key UNIQUE (previous_refresh_hash)
+constraint oauth_grants.oauth_grants_refresh_hash_key UNIQUE (refresh_hash)
+constraint oauth_grants.oauth_grants_tenant_id_person_id_fkey FOREIGN KEY (tenant_id, person_id) REFERENCES memberships(tenant_id, person_id) ON DELETE CASCADE
+constraint people.people_email_key UNIQUE (email)
+constraint people.people_google_subject_key UNIQUE (google_subject)
+constraint people.people_pkey PRIMARY KEY (id)
+constraint prices.prices_pkey PRIMARY KEY (tenant_id, meter_id, starts_at)
+constraint prices.prices_tenant_id_meter_id_fkey FOREIGN KEY (tenant_id, meter_id) REFERENCES meters(tenant_id, id)
+constraint reservation_lines.reservation_lines_pkey PRIMARY KEY (tenant_id, reservation_id, meter_id)
+constraint reservation_lines.reservation_lines_tenant_id_meter_id_fkey FOREIGN KEY (tenant_id, meter_id) REFERENCES meters(tenant_id, id)
+constraint reservation_lines.reservation_lines_tenant_id_reservation_id_fkey FOREIGN KEY (tenant_id, reservation_id) REFERENCES reservations(tenant_id, id)
+constraint reservations.reservations_pkey PRIMARY KEY (tenant_id, id)
+constraint reservations.reservations_tenant_id_app_id_fkey FOREIGN KEY (tenant_id, app_id) REFERENCES apps(tenant_id, id)
+constraint reservations.reservations_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+constraint schema_migrations.schema_migrations_pkey PRIMARY KEY (version)
+constraint sessions.sessions_person_id_fkey FOREIGN KEY (person_id) REFERENCES people(id)
+constraint sessions.sessions_pkey PRIMARY KEY (hash)
+constraint spend.spend_pkey PRIMARY KEY (tenant_id, budget_id, window_start, split)
+constraint spend.spend_tenant_id_budget_id_fkey FOREIGN KEY (tenant_id, budget_id) REFERENCES budgets(tenant_id, id)
+constraint tenants.tenants_pkey PRIMARY KEY (id)
+index CREATE INDEX api_keys_by_app ON public.api_keys USING btree (tenant_id, app_id)
+index CREATE UNIQUE INDEX api_keys_pkey ON public.api_keys USING btree (tenant_id, id)
+index CREATE UNIQUE INDEX api_keys_tenant_id_hash_key ON public.api_keys USING btree (tenant_id, hash)
+index CREATE UNIQUE INDEX apps_pkey ON public.apps USING btree (tenant_id, id)
+index CREATE INDEX budget_meters_by_meter ON public.budget_meters USING btree (tenant_id, meter_id)
+index CREATE UNIQUE INDEX budget_meters_pkey ON public.budget_meters USING btree (tenant_id, budget_id, meter_id)
+index CREATE INDEX budgets_by_app ON public.budgets USING btree (tenant_id, app_id)
+index CREATE INDEX budgets_by_meter ON public.budgets USING btree (tenant_id, meter_id)
+index CREATE UNIQUE INDEX budgets_pkey ON public.budgets USING btree (tenant_id, id)
+index CREATE UNIQUE INDEX changes_pkey ON public.changes USING btree (tenant_id, sequence)
+index CREATE INDEX charges_by_spend ON public.charges USING btree (tenant_id, budget_id, window_start, split, reservation_id, meter_id)
+index CREATE UNIQUE INDEX charges_pkey ON public.charges USING btree (tenant_id, reservation_id, meter_id, budget_id)
+index CREATE INDEX memberships_by_person ON public.memberships USING btree (person_id)
+index CREATE UNIQUE INDEX memberships_pkey ON public.memberships USING btree (tenant_id, person_id)
+index CREATE UNIQUE INDEX meters_pkey ON public.meters USING btree (tenant_id, id)
+index CREATE UNIQUE INDEX oauth_clients_pkey ON public.oauth_clients USING btree (id)
+index CREATE INDEX oauth_codes_by_membership ON public.oauth_codes USING btree (tenant_id, person_id)
+index CREATE UNIQUE INDEX oauth_codes_pkey ON public.oauth_codes USING btree (hash)
+index CREATE INDEX oauth_grants_by_membership ON public.oauth_grants USING btree (tenant_id, person_id)
+index CREATE UNIQUE INDEX oauth_grants_access_hash_key ON public.oauth_grants USING btree (access_hash)
+index CREATE UNIQUE INDEX oauth_grants_pkey ON public.oauth_grants USING btree (id)
+index CREATE UNIQUE INDEX oauth_grants_previous_refresh_hash_key ON public.oauth_grants USING btree (previous_refresh_hash)
+index CREATE UNIQUE INDEX oauth_grants_refresh_hash_key ON public.oauth_grants USING btree (refresh_hash)
+index CREATE UNIQUE INDEX people_email_key ON public.people USING btree (email)
+index CREATE UNIQUE INDEX people_google_subject_key ON public.people USING btree (google_subject)
+index CREATE UNIQUE INDEX people_pkey ON public.people USING btree (id)
+index CREATE UNIQUE INDEX prices_pkey ON public.prices USING btree (tenant_id, meter_id, starts_at)
+index CREATE INDEX reservation_lines_by_meter ON public.reservation_lines USING btree (tenant_id, meter_id)
+index CREATE UNIQUE INDEX reservation_lines_pkey ON public.reservation_lines USING btree (tenant_id, reservation_id, meter_id)
+index CREATE INDEX reservations_by_app ON public.reservations USING btree (tenant_id, app_id)
+index CREATE INDEX reservations_by_environment ON public.reservations USING btree (tenant_id, environment)
+index CREATE INDEX reservations_by_time ON public.reservations USING btree (tenant_id, reserved_at)
+index CREATE UNIQUE INDEX reservations_pkey ON public.reservations USING btree (tenant_id, id)
+index CREATE UNIQUE INDEX schema_migrations_pkey ON public.schema_migrations USING btree (version)
+index CREATE INDEX sessions_by_expiry ON public.sessions USING btree (expires_at)
+index CREATE UNIQUE INDEX sessions_pkey ON public.sessions USING btree (hash)
+index CREATE UNIQUE INDEX spend_pkey ON public.spend USING btree (tenant_id, budget_id, window_start, split)
+index CREATE UNIQUE INDEX tenants_pkey ON public.tenants USING btree (id)

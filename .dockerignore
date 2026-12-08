@@ -1,0 +1,8 @@
+# Only what the build needs goes into its context.
+node_modules
+dist
+target
+.git
+coverage
+*.log
+secrets

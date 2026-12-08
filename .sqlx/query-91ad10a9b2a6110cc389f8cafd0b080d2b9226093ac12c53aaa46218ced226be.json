@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH first AS (\n                 SELECT DISTINCT ON (meter_id) meter_id, starts_at, listed FROM tenant_prices\n                 WHERE tenant_id = $1\n                   AND meter_id IN (SELECT meter_id FROM budget_meters\n                                    WHERE tenant_id = $1 AND budget_id = $2)\n                 ORDER BY meter_id, starts_at\n               ), late AS (\n                 SELECT bm.meter_id, f.starts_at, f.listed FROM budget_meters bm\n                 JOIN first f ON f.meter_id = bm.meter_id\n                 WHERE bm.tenant_id = $1 AND bm.budget_id = $2\n                   AND coalesce(bm.price_from, (SELECT min(d.starts_at) FROM default_prices d\n                                                WHERE d.meter_id = bm.meter_id)) > f.starts_at\n                 ORDER BY bm.meter_id COLLATE \"C\" FOR NO KEY UPDATE OF bm\n               )\n               UPDATE budget_meters bm\n               SET price_from = CASE WHEN late.listed THEN NULL ELSE late.starts_at END\n               FROM late\n               WHERE bm.tenant_id = $1 AND bm.budget_id = $2 AND bm.meter_id = late.meter_id\n                 AND coalesce(bm.price_from, (SELECT min(d.starts_at) FROM default_prices d\n                                              WHERE d.meter_id = bm.meter_id)) > late.starts_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "91ad10a9b2a6110cc389f8cafd0b080d2b9226093ac12c53aaa46218ced226be"
+}

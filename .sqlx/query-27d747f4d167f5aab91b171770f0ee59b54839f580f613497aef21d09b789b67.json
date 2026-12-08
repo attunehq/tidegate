@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM denials d USING (\n                 SELECT denied_at, id FROM denials\n                 WHERE tenant_id = $1 AND denied_at < $2\n                 ORDER BY denied_at, id\n                 LIMIT $3\n                 FOR UPDATE SKIP LOCKED\n               ) chosen\n               WHERE d.tenant_id = $1 AND d.denied_at = chosen.denied_at AND d.id = chosen.id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "27d747f4d167f5aab91b171770f0ee59b54839f580f613497aef21d09b789b67"
+}

@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH old AS (\n                 SELECT address, confirmed_at, token_expires_at FROM alert_addresses\n                 WHERE tenant_id = $1\n                 FOR UPDATE\n               ), wanted AS (\n                 SELECT NOT EXISTS (\n                   SELECT 1 FROM old WHERE old.address = $2\n                     AND (old.confirmed_at IS NOT NULL\n                          OR old.token_expires_at > $3 + $5::bigint - $6::bigint)\n                 ) AS mails\n               ), recent AS (\n                 SELECT count(*) FILTER (WHERE recipient = $2) AS to_address,\n                        count(*) FILTER (WHERE tenant_id = $1) AS from_organization\n                 FROM outbox\n                 WHERE kind = 'alert_address_confirmation' AND created_at > $3 - $7::bigint\n               ), allowed AS (\n                 SELECT NOT w.mails OR (r.to_address < $8 AND r.from_organization < $9) AS ok\n                 FROM wanted w, recent r\n               ), set AS (\n                 INSERT INTO alert_addresses AS a\n                   (tenant_id, address, set_at, confirmed_at, token_hash, token_expires_at)\n                 SELECT $1, $2, $3, NULL, $4, $3 + $5::bigint\n                 FROM wanted w, allowed l\n                 WHERE w.mails AND l.ok\n                 ON CONFLICT (tenant_id) DO UPDATE\n                 SET address = excluded.address,\n                     set_at = CASE WHEN a.address = excluded.address THEN a.set_at\n                                   ELSE excluded.set_at END,\n                     confirmed_at = NULL,\n                     token_hash = excluded.token_hash,\n                     token_expires_at = excluded.token_expires_at\n                 RETURNING 1\n               )\n               SELECT (SELECT address FROM old) AS before,\n                      coalesce((SELECT confirmed_at IS NOT NULL FROM old), false)\n                        AS \"before_confirmed!\",\n                      (SELECT ok FROM allowed) AS \"allowed!\",\n                      EXISTS (SELECT 1 FROM set) AS \"sent!\",\n                      (SELECT name FROM tenants WHERE id = $1) AS \"organization!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "before",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "before_confirmed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "allowed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "sent!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "organization!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "91ae8ebf91c8fa02a3515b6ebb0ee4a561eaf8488a2f2a9b678432602edce1a0"
+}

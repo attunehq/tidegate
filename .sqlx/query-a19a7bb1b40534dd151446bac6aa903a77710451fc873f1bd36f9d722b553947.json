@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO meters (tenant_id, id, vendor, vendor_meter)\n             SELECT $1, m.id, m.vendor, m.vendor_meter\n             FROM unnest($2::text[], $3::text[], $4::text[]) AS m (id, vendor, vendor_meter)\n             ON CONFLICT DO NOTHING RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "meters",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a19a7bb1b40534dd151446bac6aa903a77710451fc873f1bd36f9d722b553947"
+}

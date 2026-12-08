@@ -1,0 +1,11 @@
+{
+  // The browser app: the DOM in place of Node, and Vite's client types. It shares the API's
+  // definition and schemas (`src/api.ts`, `src/model.ts`) with the contract suite.
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ESNext", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "types": ["vite/client"]
+  },
+  "include": ["./**/*.ts", "./**/*.tsx"]
+}

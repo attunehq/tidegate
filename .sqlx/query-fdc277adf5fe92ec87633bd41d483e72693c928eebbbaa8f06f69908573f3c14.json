@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.part AS \"part!\", c.split, s.step AS \"step!\",\n                      sum(c.amount)::text AS \"quantity!\"\n               FROM unnest($2::text[], $3::bigint[], $4::bigint[], $5::bigint[], $6::boolean[])\n                 WITH ORDINALITY AS p (budget_id, window_start, start_at, end_at, tiered, part)\n               JOIN charges c\n                 ON c.tenant_id = $1 AND c.budget_id = p.budget_id AND c.window_start = p.window_start\n               JOIN reservations r\n                 ON r.tenant_id = c.tenant_id AND r.id = c.reservation_id\n                 AND greatest(r.reserved_at, c.window_start) >= p.start_at\n                 AND greatest(r.reserved_at, c.window_start) < p.end_at\n               CROSS JOIN LATERAL (\n                 SELECT CASE WHEN p.tiered\n                   THEN price_step($1, c.reservation_id, c.meter_id,\n                                   greatest(r.reserved_at, c.window_start))\n                   ELSE 0 END AS step\n               ) s\n               GROUP BY p.part, c.split, s.step",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "part!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "split",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "charges",
+            "name": "split"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "step!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "quantity!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "BoolArray"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "fdc277adf5fe92ec87633bd41d483e72693c928eebbbaa8f06f69908573f3c14"
+}

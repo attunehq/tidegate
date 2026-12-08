@@ -1,0 +1,27 @@
+[package]
+name = "tidegate-domain"
+description = "Tidegate's model, value rules, access rules, and credentials: pure, with no I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
+http.workspace = true
+jiff.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+url.workspace = true
+utoipa.workspace = true
+
+[lints]
+workspace = true

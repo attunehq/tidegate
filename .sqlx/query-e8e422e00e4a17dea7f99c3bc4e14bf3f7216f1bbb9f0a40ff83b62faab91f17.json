@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM slack_outbox WHERE coalesce(sent_at, failed_at) < $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e8e422e00e4a17dea7f99c3bc4e14bf3f7216f1bbb9f0a40ff83b62faab91f17"
+}

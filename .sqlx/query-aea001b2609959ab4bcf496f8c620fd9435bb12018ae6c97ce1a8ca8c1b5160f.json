@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM github_runs WHERE (tenant_id, id) IN (\n               SELECT tenant_id, id FROM github_runs WHERE seen_at < $1 LIMIT $2\n             )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "aea001b2609959ab4bcf496f8c620fd9435bb12018ae6c97ce1a8ca8c1b5160f"
+}

@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO identity_links (state_hash, person_id, provider, expires_at)\n             SELECT $1, id, $3, $4 FROM people\n             WHERE id = $2 AND google_subject IS DISTINCT FROM $5\n             FOR KEY SHARE",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5e0418cce75fa916817b57365a5358ee05210aa2e0dac4463b47a6765e5bb7e5"
+}

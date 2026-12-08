@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (SELECT count(*) FROM reservations\n                   WHERE tenant_id = $1 AND reserved_at >= $2 AND reserved_at < $3)\n                + (SELECT count(*) FROM denials\n                   WHERE tenant_id = $1 AND denied_at >= $2 AND denied_at < $3) AS \"count!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "0d01cc669f0d8e4d65f4826645418e7d8de2e1fedb3f11af29fa1b241ee6ed16"
+}

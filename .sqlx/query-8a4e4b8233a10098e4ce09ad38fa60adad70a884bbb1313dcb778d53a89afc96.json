@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE people p SET name = $2, email = $3, google_subject = $4\n         FROM (SELECT id, email FROM people WHERE id = $1 FOR UPDATE) was\n         WHERE p.id = was.id\n         RETURNING was.email",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "email",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "people",
+            "name": "email"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8a4e4b8233a10098e4ce09ad38fa60adad70a884bbb1313dcb778d53a89afc96"
+}

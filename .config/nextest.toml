@@ -1,0 +1,10 @@
+# The concurrency tests each open about 30 connections, as several replicas' pools do. Run in
+# parallel, with every other test's databases, they would pass Postgres's default limit of 100
+# connections, so they run one at a time, alongside the rest.
+
+[test-groups]
+replicas = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'test(/^store_concurrency::/)'
+test-group = "replicas"

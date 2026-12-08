@@ -1,0 +1,175 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT b.id, b.name, b.meter_id,\n                      CASE WHEN b.meter_id IS NULL\n                        THEN ARRAY(SELECT bm.meter_id FROM budget_meters bm\n                                   WHERE bm.tenant_id = b.tenant_id AND bm.budget_id = b.id\n                                   ORDER BY bm.meter_id)\n                        ELSE ARRAY[b.meter_id]\n                      END AS \"meters!\",\n                      b.limit_quantity, b.app_id, b.environment, b.labels, b.split_by,\n                      b.window_length, b.anchor, b.first_charged_at, b.status,\n                      coalesce((SELECT jsonb_agg(jsonb_build_object('kind', a.kind,\n                                                                    'percent', a.percent))\n                                FROM budget_alerts a\n                                WHERE a.tenant_id = b.tenant_id AND a.budget_id = b.id),\n                               '[]') AS \"alerts!\"\n               FROM budgets b\n               WHERE b.tenant_id = $1 AND b.name_key = $2 AND b.status <> 'archived'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "meter_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "meter_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "meters!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "limit_quantity",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "limit_quantity"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "app_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "app_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "environment",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "environment"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "labels",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "labels"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "split_by",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "split_by"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "window_length",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "window_length"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "anchor",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "anchor"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "first_charged_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "first_charged_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "alerts!",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      null,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "4c14c877005e43248118a70f1bf6e0b9d756a7109b8c3e36e4878804e7089e75"
+}

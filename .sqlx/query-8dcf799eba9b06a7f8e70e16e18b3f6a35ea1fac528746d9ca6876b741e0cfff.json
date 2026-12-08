@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT keep_days FROM retention WHERE tenant_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "keep_days",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "retention",
+            "name": "keep_days"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "8dcf799eba9b06a7f8e70e16e18b3f6a35ea1fac528746d9ca6876b741e0cfff"
+}

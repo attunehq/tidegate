@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH want AS (\n                 SELECT reservation_id, meter_id, split, seen, amount::numeric AS amount,\n                        reserved_at\n                 FROM unnest($4::text[], $5::text[], $6::text[], $7::bigint[], $8::text[],\n                             $9::bigint[])\n                   AS w (reservation_id, meter_id, split, seen, amount, reserved_at)\n               ), kept AS (\n                 SELECT r.id FROM reservations r\n                 WHERE r.tenant_id = $1\n                   AND (r.id, r.reserved_at) IN (SELECT reservation_id, reserved_at FROM want)\n                 ORDER BY r.reserved_at, r.id\n                 FOR KEY SHARE OF r\n               ), allowed AS (\n                 SELECT 1 FROM budgets\n                 WHERE tenant_id = $1 AND id = $2 AND status <> 'archived' AND backfill_allowed\n               ), added AS (\n                 INSERT INTO charges\n                   (tenant_id, reservation_id, meter_id, budget_id, window_start, split, amount)\n                 SELECT $1, w.reservation_id, w.meter_id, $2, $3, w.split::jsonb,\n                        w.amount::bigint\n                 FROM want w JOIN kept k ON k.id = w.reservation_id, allowed\n                 WHERE w.seen IS NULL\n                 ON CONFLICT (tenant_id, reservation_id, meter_id, budget_id) DO NOTHING\n                 RETURNING window_start, split, amount::numeric AS change\n               ), stale AS (\n                 SELECT c.reservation_id, c.meter_id, c.window_start, c.split, w.amount,\n                        w.amount - w.seen AS change\n                 FROM charges c\n                 JOIN want w ON w.reservation_id = c.reservation_id AND w.meter_id = c.meter_id\n                 JOIN kept k ON k.id = c.reservation_id\n                 WHERE c.tenant_id = $1 AND c.budget_id = $2 AND c.amount = w.seen\n                 ORDER BY c.reservation_id, c.meter_id\n                 FOR UPDATE OF c SKIP LOCKED\n               ), corrected AS (\n                 UPDATE charges c SET amount = st.amount::bigint FROM stale st\n                 WHERE c.tenant_id = $1 AND c.budget_id = $2\n                   AND c.reservation_id = st.reservation_id AND c.meter_id = st.meter_id\n                 RETURNING st.window_start, st.split, st.change\n               ), posted AS (\n                 INSERT INTO spend AS s (tenant_id, budget_id, window_start, split, quantity)\n                 SELECT $1, $2, window_start, split, sum(change)::bigint\n                 FROM (SELECT * FROM added UNION ALL SELECT * FROM corrected) moved\n                 GROUP BY window_start, split\n                 ORDER BY window_start, split\n                 ON CONFLICT (tenant_id, budget_id, window_start, split)\n                   DO UPDATE SET quantity = s.quantity + excluded.quantity\n               )\n               SELECT (SELECT count(*) FROM added) AS \"added!\",\n                      (SELECT count(*) FROM corrected) AS \"corrected!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "added!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "corrected!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Int8Array",
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "785adf84285272e10aee9dac1355581616f3e049dc21d73271c5150db7784cf0"
+}

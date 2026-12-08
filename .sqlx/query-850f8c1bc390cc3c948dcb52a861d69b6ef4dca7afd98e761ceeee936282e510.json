@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH locked AS (\n                 SELECT id FROM budgets WHERE tenant_id = $1 AND id = ANY($2)\n                 ORDER BY id COLLATE \"C\"\n                 FOR UPDATE\n               ), charges_gone AS (\n                 DELETE FROM charges c USING locked l\n                 WHERE c.tenant_id = $1 AND c.budget_id = l.id\n                 RETURNING 1\n               ), spend_gone AS (\n                 DELETE FROM spend s USING locked l\n                 WHERE s.tenant_id = $1 AND s.budget_id = l.id\n                 RETURNING 1\n               ), gone AS (\n                 DELETE FROM budgets b USING locked l\n                 WHERE b.tenant_id = $1 AND b.id = l.id\n                 RETURNING b.id, b.limit_quantity\n               )\n               SELECT ARRAY(SELECT id FROM gone ORDER BY id) AS \"ids!\",\n                      ARRAY(SELECT limit_quantity FROM gone ORDER BY id) AS \"limits!\",\n                      (SELECT count(*) FROM charges_gone) AS \"charges!\",\n                      (SELECT count(*) FROM spend_gone) AS \"spend_rows!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ids!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "limits!",
+        "type_info": "Int8Array",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "charges!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "spend_rows!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "850f8c1bc390cc3c948dcb52a861d69b6ef4dca7afd98e761ceeee936282e510"
+}

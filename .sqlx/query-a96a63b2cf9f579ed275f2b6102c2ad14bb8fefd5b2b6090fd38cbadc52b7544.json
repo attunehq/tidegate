@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH pins AS (\n                 SELECT * FROM unnest($3::text[], $4::bigint[]) AS p (budget_id, window_start)\n               ), chosen AS (\n                 SELECT r.id FROM reservations r\n                 WHERE r.tenant_id = $1 AND r.reserved_at < $2\n                   AND NOT EXISTS (\n                     SELECT 1 FROM charges c\n                     JOIN pins p ON p.budget_id = c.budget_id AND c.window_start >= p.window_start\n                     WHERE c.tenant_id = r.tenant_id AND c.reservation_id = r.id\n                   )\n               ), doomed AS (\n                 SELECT c.budget_id, c.window_start, c.split, c.reservation_id\n                 FROM charges c JOIN chosen ON c.tenant_id = $1 AND c.reservation_id = chosen.id\n               ), touched AS (\n                 SELECT DISTINCT budget_id, window_start, split FROM doomed\n               )\n               SELECT (SELECT count(*) FROM chosen) AS \"reservations!\",\n                      (SELECT count(*) FROM reservation_lines l JOIN chosen\n                         ON l.tenant_id = $1 AND l.reservation_id = chosen.id) AS \"lines!\",\n                      (SELECT count(*) FROM doomed) AS \"charges!\",\n                      (SELECT count(*) FROM touched t\n                       WHERE NOT EXISTS (SELECT 1 FROM pins p\n                                         WHERE p.budget_id = t.budget_id\n                                           AND t.window_start >= p.window_start)\n                         AND NOT EXISTS (\n                           SELECT 1 FROM charges c\n                           WHERE c.tenant_id = $1 AND c.budget_id = t.budget_id\n                             AND c.window_start = t.window_start AND c.split = t.split\n                             AND c.reservation_id NOT IN (SELECT id FROM chosen)\n                         )) AS \"spend_rows!\",\n                      (SELECT count(*) FROM denials\n                       WHERE tenant_id = $1 AND denied_at < $2) AS \"denials!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "reservations!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "lines!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "charges!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "spend_rows!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "denials!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "a96a63b2cf9f579ed275f2b6102c2ad14bb8fefd5b2b6090fd38cbadc52b7544"
+}

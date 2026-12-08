@@ -1,0 +1,66 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT sequence, at, actor, change FROM changes\n             WHERE tenant_id = $1 AND sequence < $2 ORDER BY sequence DESC LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "sequence",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "changes",
+            "name": "sequence"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "changes",
+            "name": "at"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "actor",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "changes",
+            "name": "actor"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "change",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "changes",
+            "name": "change"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "c8c8a3221a2deab16fe8e95d96749e03ed59ba09c0f4437c605d40f0108eb408"
+}

@@ -1,0 +1,1310 @@
+//! Reserving the cost of a call against every budget that counts it, and settling it at the
+//! actual quantities.
+//!
+//! A reservation reads what it needs in one statement, decides in Rust, and writes in one
+//! statement: the write re-finds the key, checks the organization has made no change since the
+//! read, takes the reservation's id, adds each budget's charge to its spend only where that stays
+//! within the limit, and writes the lines and charges only if every budget took its charge. Its
+//! row locks are a key-share lock on its tenant's row (which its foreign key takes anyway, and
+//! which only defining a budget waits on), the spend rows it adds to, and, while a budget has
+//! never been charged, that budget's row.
+//!
+//! When every budget it charges is anchored, the write runs alone, with no transaction around
+//! it, and fails itself unless it grants the reservation whole (`abort_unless`, schema 12), so it
+//! commits a whole grant or nothing, and holds its spend rows only while it runs and commits.
+//! That is nearly every reservation, and it is what caps one busy organization, whose
+//! reservations all queue on its organization-wide budgets' spend rows. Anything else, a write
+//! that failed itself or one that may anchor a budget, runs in `BEGIN` · write · `COMMIT`,
+//! holding its rows until the commit, so Rust can read what it found and roll it back: a refusal,
+//! a plan made before a change, an id another call took, or a first charge placed in a window
+//! already over. A settlement is one statement, with no transaction of its own.
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use snafu::ResultExt;
+use sqlx::{Connection, PgConnection, types::Json};
+use tidegate_domain::access::{Grant, Refused, Spend};
+use tidegate_domain::errors::{
+    AlreadySettled, Denied, MetersMismatch, ReservationConflict, ReservationNotFound, ReserveError,
+    SettleError, UnknownMeter, UnpricedMeter,
+};
+use tidegate_domain::ids::{AppId, EnvironmentId, KeyHash, MeterId, ReservationId, TenantId};
+use tidegate_domain::maps::{Labels, Split};
+use tidegate_domain::model::{
+    BudgetMeters, Reservation, ReserveRequest, SettleRequest, Settlement, Window,
+};
+use tidegate_domain::num::{Quantity, Timestamp};
+use tidegate_domain::rules::prices::charged;
+use tidegate_domain::rules::splits::split_of;
+use tidegate_domain::rules::totals::Total;
+use tidegate_domain::rules::windows::window_at;
+
+use super::budgets::{Schedules, schedules_of};
+use super::rows::{Budget, BudgetRow, PriceRow, invalid, json, total};
+use super::{Ledger, LedgerError, MissingRowSnafu, QuerySnafu, UnpricedChargeSnafu};
+
+/// What a reservation reads before it decides, in one statement.
+#[derive(Deserialize)]
+struct Facts {
+    /// The reservation with the request's id, if one was made.
+    reservation: Option<StoredRow>,
+    /// Which of the request's meters the tenant has.
+    known: Vec<String>,
+    /// The prices of the request's meters.
+    prices: Vec<PriceRow>,
+    /// Every budget, not archived, that counts one of the request's meters, by id (bytewise).
+    budgets: Vec<BudgetRow>,
+    /// The tenant's last change as the read saw it: the write goes ahead only if it is still
+    /// the last.
+    last_change: i64,
+}
+
+/// A reservation as stored, with its lines, as read from JSON.
+#[derive(Deserialize)]
+struct StoredRow {
+    app_id: Option<String>,
+    environment: String,
+    labels: serde_json::Value,
+    reserved_at: i64,
+    settled_at: Option<i64>,
+    lines: Vec<LineRow>,
+}
+
+/// One line of a stored reservation, as read from JSON.
+#[derive(Deserialize)]
+struct LineRow {
+    meter_id: String,
+    estimate: i64,
+    actual: Option<i64>,
+}
+
+/// A reservation as stored, with its lines.
+struct Stored {
+    app: Option<AppId>,
+    environment: EnvironmentId,
+    labels: Labels,
+    reserved_at: Timestamp,
+    settled_at: Option<Timestamp>,
+    lines: Vec<Line>,
+}
+
+/// One meter's line of a stored reservation.
+struct Line {
+    meter: MeterId,
+    estimate: Quantity,
+    actual: Option<Quantity>,
+}
+
+impl StoredRow {
+    /// The reservation the row holds.
+    fn decode(self) -> Result<Stored, LedgerError> {
+        Ok(Stored {
+            app: self
+                .app_id
+                .as_deref()
+                .map(AppId::parse)
+                .transpose()
+                .map_err(invalid("a reservation's app"))?,
+            environment: EnvironmentId::parse(&self.environment)
+                .map_err(invalid("a reservation's environment"))?,
+            labels: json::<Labels>("a reservation's labels", self.labels)?,
+            reserved_at: Timestamp::try_from(self.reserved_at)
+                .map_err(invalid("a reservation's time"))?,
+            settled_at: self
+                .settled_at
+                .map(Timestamp::try_from)
+                .transpose()
+                .map_err(invalid("a reservation's settlement"))?,
+            lines: self
+                .lines
+                .into_iter()
+                .map(|line| {
+                    Ok(Line {
+                        meter: MeterId::parse(&line.meter_id)
+                            .map_err(invalid("a reservation line's meter"))?,
+                        estimate: Quantity::try_from(line.estimate)
+                            .map_err(invalid("a reservation line's estimate"))?,
+                        actual: line
+                            .actual
+                            .map(Quantity::try_from)
+                            .transpose()
+                            .map_err(invalid("a reservation line's actual quantity"))?,
+                    })
+                })
+                .collect::<Result<_, LedgerError>>()?,
+        })
+    }
+}
+
+/// One budget's charge for a reservation, planned: where it counts, and what each of the
+/// reservation's lines on the budget's meters adds, in the budget's unit.
+struct Planned {
+    budget: Budget,
+    window: Window,
+    /// Whether `window` is the budget's own, rather than the one its first charge would start.
+    anchored: bool,
+    split: Split,
+    lines: Vec<(MeterId, Total)>,
+}
+
+impl Planned {
+    /// What the reservation adds to the budget.
+    fn amount(&self) -> Total {
+        self.lines
+            .iter()
+            .fold(Total::ZERO, |sum, (_, amount)| sum + *amount)
+    }
+
+    /// The denial this budget gives at `status`, `limit`, and `spent`, if it refuses: frozen, or
+    /// full.
+    /// `scheduled` says whether `window` is the budget's own (`Denied::scheduled`).
+    fn refusal(
+        &self,
+        window: Window,
+        scheduled: bool,
+        status: &str,
+        limit: i64,
+        spent: Total,
+    ) -> Option<Denied> {
+        let amount = self.amount();
+        // Only a frozen budget refuses whatever its spend. An archived one counts nothing; the
+        // one place this sees one is a budget archived after it refused, which it did for want
+        // of room.
+        let frozen = status == "frozen";
+        let limit = u64::try_from(limit).unwrap_or(0);
+        if !frozen && spent + amount <= Total::from(limit) {
+            return None;
+        }
+        Some(Denied {
+            budget: self.budget.definition.id.clone(),
+            budget_name: self.budget.definition.name.clone(),
+            split: self.split.clone(),
+            window,
+            unit: self.budget.definition.meters.unit(),
+            limit,
+            spent: spent.report(),
+            requested: amount.report(),
+            frozen,
+            meter: self.budget.definition.meters.unit_meter().cloned(),
+            scheduled,
+        })
+    }
+}
+
+/// Where the walk over a reservation's budgets ended.
+enum Walk {
+    /// Every budget that counts it, planned.
+    Planned(Vec<Planned>),
+    /// At a budget it can't plan: one that can't price the request, or a row that breaks a value
+    /// rule. A budget before it may still refuse first.
+    Stopped { planned: Vec<Planned>, stop: Stop },
+}
+
+/// Why the walk stopped at a budget.
+enum Stop {
+    /// A budget in micro-dollars whose meter has no price now.
+    Unpriced(UnpricedMeter),
+    /// A budget's row breaks a value rule.
+    Fault(LedgerError),
+}
+
+/// Whether the write placed a charge in a window that ended before the call's time. That happens
+/// when a budget the try planned as never charged was anchored meanwhile by a call that read the
+/// time more than a window earlier and stalled before writing: the write puts a charge it finds
+/// anchored in the first window. Another try, which finds the budget anchored as it plans, puts
+/// the charge in the window that holds its time.
+fn placed_in_a_window_over(
+    now: Timestamp,
+    planned: &[Planned],
+    written: &Written,
+) -> Result<bool, LedgerError> {
+    for charge in planned
+        .iter()
+        .filter(|charge| charge.budget.anchor.is_none())
+    {
+        let id = charge.budget.definition.id.as_str();
+        let Some(index) = written.budgets.iter().position(|budget| budget == id) else {
+            continue;
+        };
+        let Some(&start) = written.windows.get(index) else {
+            continue;
+        };
+        if start == charge.window.start {
+            continue;
+        }
+        let anchor = Timestamp::try_from(start).map_err(invalid("a budget's anchor"))?;
+        let holds = window_at(
+            charge.budget.definition.window.length,
+            anchor,
+            now.max(anchor),
+        );
+        if holds.start != start {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A reservation's answer: granted or refused, or the caller refused.
+type Answer = Result<Result<Reservation, ReserveError>, Refused>;
+
+/// The one row the reservation's write returns.
+struct Written {
+    /// Whether the tenant's last change was still the one the plan read, so the write went ahead.
+    current: bool,
+    callers: i64,
+    existed: bool,
+    room: bool,
+    made: i64,
+    posted: Vec<String>,
+    budgets: Vec<String>,
+    windows: Vec<i64>,
+    statuses: Vec<String>,
+    limits: Vec<i64>,
+    spent: Vec<i64>,
+}
+
+impl Ledger<'_> {
+    /// Reserves the request's quantities against every budget that counts them, in the grant's
+    /// app and environment, or finds the reservation already made (§5.16), as the key `key`,
+    /// which the write finds again: a key revoked since the call found it is unauthenticated.
+    ///
+    /// The reservation is the app's that the grant's key belongs to, in the key's environment,
+    /// never ones the request names. It is granted only if every budget it touches has room, and
+    /// then charged to all of them; otherwise nothing is written but the denial's row in
+    /// `denials`, which counts it as a request, so a retry is checked afresh, and counted again.
+    /// The same id, request, app, and environment again returns the first grant, and records
+    /// nothing.
+    pub async fn reserve(
+        &mut self,
+        grant: &Grant<Spend>,
+        key: &KeyHash,
+        request: &ReserveRequest,
+    ) -> Result<Answer, LedgerError> {
+        // A try plans again if, as it writes, the tenant has changed since it read (a budget
+        // defined meanwhile may count it), or if it finds a budget it planned as never charged
+        // anchored, by a call whose first window ended before this call's time. Both are rare:
+        // the first needs a change to commit within the moment between the try's read and its
+        // write, and the second happens at most once for each budget, which is never unanchored
+        // again.
+        loop {
+            if let Some(answer) = self.try_reserve(grant, key, request).await? {
+                if let Ok(Err(ReserveError::Denied(_))) = answer {
+                    self.record_denial().await?;
+                }
+                return Ok(answer);
+            }
+        }
+    }
+
+    /// Records that a budget denied a reservation now, in a statement of its own, after the
+    /// reservation's own statements have rolled back or written nothing. A grant is counted by
+    /// its row in `reservations`; this is a denial's only record.
+    async fn record_denial(&mut self) -> Result<(), LedgerError> {
+        sqlx::query!(
+            "INSERT INTO denials (tenant_id, denied_at) VALUES ($1, $2)",
+            self.tenant.as_str(),
+            self.now.get(),
+        )
+        .execute(&mut *self.conn)
+        .await
+        .context(QuerySnafu {
+            doing: "recording a denied reservation",
+        })?;
+        Ok(())
+    }
+
+    /// One try of `reserve`, or none if it must plan again.
+    async fn try_reserve(
+        &mut self,
+        grant: &Grant<Spend>,
+        key: &KeyHash,
+        request: &ReserveRequest,
+    ) -> Result<Option<Answer>, LedgerError> {
+        let meters = request
+            .quantities
+            .iter()
+            .map(|(meter, _)| meter.as_str())
+            .collect::<Vec<_>>();
+        let facts = self.reserve_facts(&request.id, &meters).await?;
+        if let Some(existing) = facts.reservation {
+            return Ok(Some(Ok(replay(&existing.decode()?, grant, request))));
+        }
+        // The first unknown meter in the request's (meter id) order.
+        if let Some((meter, _)) = request
+            .quantities
+            .iter()
+            .find(|(meter, _)| !facts.known.iter().any(|id| id == meter.as_str()))
+        {
+            return Ok(Some(Ok(Err(ReserveError::UnknownMeter(UnknownMeter {
+                meter: meter.clone(),
+            })))));
+        }
+        let schedules = schedules_of(facts.prices)?;
+        match self.walk(grant, request, facts.budgets, &schedules) {
+            Walk::Planned(planned) => {
+                self.write(grant, key, request, facts.last_change, &planned)
+                    .await
+            }
+            Walk::Stopped { planned, stop } => {
+                // A budget before the one the walk stopped at, refusing now, refuses first.
+                if let Some(denied) = self.first_refusal(&planned).await? {
+                    return Ok(Some(Ok(Err(ReserveError::Denied(denied)))));
+                }
+                match stop {
+                    Stop::Unpriced(unpriced) => {
+                        Ok(Some(Ok(Err(ReserveError::UnpricedMeter(unpriced)))))
+                    }
+                    Stop::Fault(error) => Err(error),
+                }
+            }
+        }
+    }
+
+    /// The reservation with this id and its lines, which of `meters` exist, their prices,
+    /// every budget that counts one of them, and the tenant's last change, in one statement.
+    async fn reserve_facts(
+        &mut self,
+        id: &ReservationId,
+        meters: &[&str],
+    ) -> Result<Facts, LedgerError> {
+        let facts = sqlx::query_scalar!(
+            r#"SELECT json_build_object(
+                 'reservation', (
+                   SELECT json_build_object(
+                     'app_id', r.app_id, 'environment', r.environment, 'labels', r.labels,
+                     'reserved_at', r.reserved_at, 'settled_at', r.settled_at,
+                     'lines', (
+                       SELECT coalesce(json_agg(json_build_object(
+                                'meter_id', l.meter_id, 'estimate', l.estimate, 'actual', l.actual
+                              ) ORDER BY l.meter_id), '[]')
+                       FROM reservation_lines l
+                       WHERE l.tenant_id = r.tenant_id AND l.reservation_id = r.id
+                     )
+                   )
+                   FROM reservations r WHERE r.tenant_id = $1 AND r.id = $2
+                 ),
+                 'known', ARRAY(SELECT id FROM meters WHERE tenant_id = $1 AND id = ANY($3)),
+                 'prices', (
+                   SELECT coalesce(json_agg(json_build_object(
+                            'meter_id', meter_id, 'starts_at', starts_at,
+                            'microdollars', microdollars, 'units', units,
+                            'tier_meters', tier_meters, 'tier_from', tier_from,
+                            'tier_microdollars', tier_microdollars, 'tier_units', tier_units
+                          ) ORDER BY meter_id, starts_at), '[]')
+                   FROM tenant_prices WHERE tenant_id = $1 AND meter_id = ANY($3)
+                 ),
+                 'budgets', (
+                   SELECT coalesce(json_agg(json_build_object(
+                            'id', b.id, 'name', b.name, 'meter_id', b.meter_id,
+                            'meters', CASE WHEN b.meter_id IS NULL
+                              THEN ARRAY(SELECT bm.meter_id FROM budget_meters bm
+                                         WHERE bm.tenant_id = b.tenant_id AND bm.budget_id = b.id
+                                         ORDER BY bm.meter_id)
+                              ELSE ARRAY[b.meter_id] END,
+                            'limit_quantity', b.limit_quantity, 'app_id', b.app_id,
+                            'environment', b.environment, 'labels', b.labels,
+                            'split_by', b.split_by, 'window_length', b.window_length,
+                            'anchor', b.anchor, 'first_charged_at', b.first_charged_at,
+                            'status', b.status
+                          ) ORDER BY b.id), '[]')
+                   FROM budgets b
+                   WHERE b.tenant_id = $1 AND b.status <> 'archived' AND (
+                     b.meter_id = ANY($3)
+                     OR b.id IN (SELECT budget_id FROM budget_meters
+                                 WHERE tenant_id = $1 AND meter_id = ANY($3))
+                   )
+                 ),
+                 'last_change', (SELECT last_change FROM tenants WHERE id = $1)
+               ) AS "facts!: Json<Facts>""#,
+            self.tenant.as_str(),
+            id.as_str(),
+            meters as &[&str],
+        )
+        .fetch_one(&mut *self.conn)
+        .await
+        .context(QuerySnafu {
+            doing: "reading what a reservation needs",
+        })?;
+        Ok(facts.0)
+    }
+
+    /// Walks the reservation's budgets in id order, planning each one's charge, until one it
+    /// can't plan. Each budget counts the lines on its meters together, so one in micro-dollars
+    /// over several meters has room for all of them or refuses.
+    fn walk(
+        &self,
+        grant: &Grant<Spend>,
+        request: &ReserveRequest,
+        budgets: Vec<BudgetRow>,
+        schedules: &Schedules,
+    ) -> Walk {
+        let mut planned = Vec::new();
+        for row in budgets {
+            let budget = match row.decode() {
+                Ok(budget) => budget,
+                Err(error) => {
+                    return Walk::Stopped {
+                        planned,
+                        stop: Stop::Fault(error),
+                    };
+                }
+            };
+            let definition = &budget.definition;
+            let Some(split) = split_of(
+                definition,
+                grant.app(),
+                grant.environment(),
+                &request.labels,
+            ) else {
+                continue;
+            };
+            let mut lines = Vec::new();
+            for meter in definition.meters.ids() {
+                let Some(quantity) = request.quantities.get(meter.as_str()) else {
+                    continue;
+                };
+                let amount = match &definition.meters {
+                    BudgetMeters::Units(_) => Some(Total::from(quantity)),
+                    // At its price now, at the step the request's own quantities reach on the
+                    // price's tiers, which settling works out again from the actual ones.
+                    BudgetMeters::Microdollars(_) => schedules
+                        .get(meter)
+                        .and_then(|schedule| schedule.price_at(self.now.get()))
+                        .map(|price| {
+                            charged(
+                                quantity,
+                                price.rate_for(|meter| request.quantities.get(meter.as_str())),
+                            )
+                        }),
+                };
+                let Some(amount) = amount else {
+                    let unpriced = UnpricedMeter {
+                        meter: meter.clone(),
+                        budget: definition.id.clone(),
+                    };
+                    return Walk::Stopped {
+                        planned,
+                        stop: Stop::Unpriced(unpriced),
+                    };
+                };
+                lines.push((meter.clone(), amount));
+            }
+            // A budget that has never been charged and has no anchor starts its first window
+            // now.
+            let own = budget.window_at(self.now);
+            let anchored = own.is_some();
+            let window =
+                own.unwrap_or_else(|| window_at(definition.window.length, self.now, self.now));
+            planned.push(Planned {
+                budget,
+                window,
+                anchored,
+                split,
+                lines,
+            });
+        }
+        Walk::Planned(planned)
+    }
+
+    /// The first of `planned`, in id order, that refuses its charge now: frozen, or without room
+    /// in its window and split. One statement, for the walk's stops.
+    async fn first_refusal(&mut self, planned: &[Planned]) -> Result<Option<Denied>, LedgerError> {
+        if planned.is_empty() {
+            return Ok(None);
+        }
+        let ids = planned
+            .iter()
+            .map(|charge| charge.budget.definition.id.as_str())
+            .collect::<Vec<_>>();
+        let windows = planned
+            .iter()
+            .map(|charge| charge.window.start)
+            .collect::<Vec<_>>();
+        let splits = splits_of(planned)?;
+        let rows = sqlx::query!(
+            r#"SELECT p.ord AS "ord!", b.status, b.limit_quantity,
+                      coalesce(s.quantity, 0)::text AS "spent!"
+               FROM unnest($2::text[], $3::bigint[], $4::text[]) WITH ORDINALITY
+                    AS p (budget_id, window_start, split, ord)
+               JOIN budgets b ON b.tenant_id = $1 AND b.id = p.budget_id
+                 AND b.status <> 'archived'
+               LEFT JOIN spend s ON s.tenant_id = $1 AND s.budget_id = p.budget_id
+                 AND s.window_start = p.window_start AND s.split = p.split::jsonb
+               ORDER BY p.ord"#,
+            self.tenant.as_str(),
+            &ids as &[&str],
+            &windows,
+            &splits,
+        )
+        .fetch_all(&mut *self.conn)
+        .await
+        .context(QuerySnafu {
+            doing: "checking a reservation's budgets",
+        })?;
+        for row in rows {
+            let index = usize::try_from(row.ord - 1).map_err(invalid("a budget's position"))?;
+            let Some(charge) = planned.get(index) else {
+                continue;
+            };
+            let spent = total("a budget's spend", &row.spent)?;
+            if let Some(denied) = charge.refusal(
+                charge.window,
+                charge.anchored,
+                &row.status,
+                row.limit_quantity,
+                spent,
+            ) {
+                return Ok(Some(denied));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Writes the reservation and its charges, or answers why not: the key is gone, the id was
+    /// taken, or a budget refuses; or none, to plan again, if the tenant has changed since
+    /// `last_change`, which the plan was made at.
+    ///
+    /// A plan whose budgets are all anchored writes first as one statement that commits alone,
+    /// holding its spend rows only while it runs and commits: it grants the reservation whole or
+    /// fails, writing nothing, and then the write runs again as below. Every other write is
+    /// `BEGIN` · write · `COMMIT`, since the first charge of a budget with no anchor may land in a
+    /// window already over, which Rust finds between the write and the commit
+    /// ([`placed_in_a_window_over`]).
+    async fn write(
+        &mut self,
+        grant: &Grant<Spend>,
+        key: &KeyHash,
+        request: &ReserveRequest,
+        last_change: i64,
+        planned: &[Planned],
+    ) -> Result<Option<Answer>, LedgerError> {
+        let args = WriteArgs::new(
+            &self.tenant,
+            self.now,
+            grant,
+            key,
+            request,
+            last_change,
+            planned,
+        )?;
+
+        if planned.iter().all(|charge| charge.budget.anchor.is_some()) {
+            match write_statement(&mut *self.conn, &args, true).await {
+                Ok(_) => {
+                    return Ok(Some(Ok(Ok(Reservation {
+                        id: request.id.clone(),
+                        reserved_at: self.now,
+                    }))));
+                }
+                // Not granted whole, so nothing was written: the write below finds out why, as
+                // it would have had it come first, a moment later.
+                Err(error) if is_not_whole(&error) => {}
+                Err(error) => {
+                    return Err(error).context(QuerySnafu {
+                        doing: "writing a reservation",
+                    });
+                }
+            }
+        }
+
+        let mut transaction = self.conn.begin().await.context(QuerySnafu {
+            doing: "beginning a reservation",
+        })?;
+        let written = write_statement(&mut transaction, &args, false)
+            .await
+            .context(QuerySnafu {
+                doing: "writing a reservation",
+            })?;
+
+        if !written.current {
+            transaction.rollback().await.context(QuerySnafu {
+                doing: "rolling back a reservation planned before a change",
+            })?;
+            return Ok(None);
+        }
+        if placed_in_a_window_over(self.now, planned, &written)? {
+            transaction.rollback().await.context(QuerySnafu {
+                doing: "rolling back a reservation to plan again",
+            })?;
+            return Ok(None);
+        }
+        let granted = written.made > 0 && written.posted.len() == written.budgets.len();
+        if granted {
+            transaction.commit().await.context(QuerySnafu {
+                doing: "committing a reservation",
+            })?;
+            return Ok(Some(Ok(Ok(Reservation {
+                id: request.id.clone(),
+                reserved_at: self.now,
+            }))));
+        }
+        transaction.rollback().await.context(QuerySnafu {
+            doing: "rolling back a refused reservation",
+        })?;
+        if written.callers == 0 {
+            return Ok(Some(Err(Refused::Unauthenticated)));
+        }
+        if written.existed || written.made == 0 {
+            // Made before this write, or by another try of it that took the id while it ran,
+            // which comes first, as it did before the refusal.
+            return self
+                .replay_winner(grant, request)
+                .await
+                .map(|answer| Some(Ok(answer)));
+        }
+        let live = planned
+            .iter()
+            .filter(|charge| {
+                written
+                    .budgets
+                    .iter()
+                    .any(|id| id == charge.budget.definition.id.as_str())
+            })
+            .collect::<Vec<_>>();
+        if !written.room {
+            // Nothing was written: the first budget, in id order, that is frozen or full.
+            for (index, charge) in live.iter().enumerate() {
+                let (Some(status), Some(&limit), Some(&spent)) = (
+                    written.statuses.get(index),
+                    written.limits.get(index),
+                    written.spent.get(index),
+                ) else {
+                    continue;
+                };
+                let spent = Total::from(u64::try_from(spent).unwrap_or(0));
+                if let Some(denied) =
+                    charge.refusal(charge.window, charge.anchored, status, limit, spent)
+                {
+                    return Ok(Some(Ok(Err(ReserveError::Denied(denied)))));
+                }
+            }
+        }
+        // A budget filled while this write ran: the first, in id order, that took no charge, at
+        // the window its charge was placed in.
+        for (index, charge) in live.iter().enumerate() {
+            let id = charge.budget.definition.id.as_str();
+            if written.posted.iter().any(|posted| posted == id) {
+                continue;
+            }
+            let start = written
+                .windows
+                .get(index)
+                .copied()
+                .unwrap_or(charge.window.start);
+            // Another call anchored the budget meanwhile, at `start`: its first window.
+            let window = if start == charge.window.start {
+                charge.window
+            } else {
+                let start = Timestamp::try_from(start).map_err(invalid("a budget's anchor"))?;
+                window_at(
+                    charge.budget.definition.window.length,
+                    start,
+                    self.now.max(start),
+                )
+            };
+            let (status, limit, spent) = self.spend_at(charge, window.start).await?;
+            let denied = charge
+                // Its charge was placed, so the window is its own by now.
+                .refusal(window, true, &status, limit, spent)
+                // It took no charge, so it refused, even if it has room again by now.
+                .unwrap_or_else(|| Denied {
+                    budget: charge.budget.definition.id.clone(),
+                    budget_name: charge.budget.definition.name.clone(),
+                    split: charge.split.clone(),
+                    window,
+                    unit: charge.budget.definition.meters.unit(),
+                    limit: u64::try_from(limit).unwrap_or(0),
+                    spent: spent.report(),
+                    requested: charge.amount().report(),
+                    frozen: false,
+                    meter: charge.budget.definition.meters.unit_meter().cloned(),
+                    scheduled: true,
+                });
+            return Ok(Some(Ok(Err(ReserveError::Denied(denied)))));
+        }
+        // The write found room and made the reservation, yet granted nothing and missed no
+        // budget: its own rows disagree.
+        MissingRowSnafu {
+            what: "budget a refused reservation missed",
+        }
+        .fail()
+    }
+
+    /// One budget's status, limit, and spend in `window_start` and its split, now.
+    async fn spend_at(
+        &mut self,
+        charge: &Planned,
+        window_start: i64,
+    ) -> Result<(String, i64, Total), LedgerError> {
+        let row = sqlx::query!(
+            r#"SELECT b.status, b.limit_quantity,
+                      coalesce((SELECT s.quantity FROM spend s
+                                WHERE s.tenant_id = b.tenant_id AND s.budget_id = b.id
+                                  AND s.window_start = $3 AND s.split = $4), 0)::text AS "spent!"
+               FROM budgets b WHERE b.tenant_id = $1 AND b.id = $2"#,
+            self.tenant.as_str(),
+            charge.budget.definition.id.as_str(),
+            window_start,
+            Json(&charge.split) as _,
+        )
+        .fetch_optional(&mut *self.conn)
+        .await
+        .context(QuerySnafu {
+            doing: "reading a budget's spend",
+        })?;
+        match row {
+            Some(row) => Ok((
+                row.status,
+                row.limit_quantity,
+                total("a budget's spend", &row.spent)?,
+            )),
+            None => Ok((
+                "archived".to_owned(),
+                charge.budget.definition.limit.as_i64(),
+                Total::ZERO,
+            )),
+        }
+    }
+
+    /// The answer to a reservation whose id another call took: its grant again, if the request
+    /// is the same, else a conflict.
+    async fn replay_winner(
+        &mut self,
+        grant: &Grant<Spend>,
+        request: &ReserveRequest,
+    ) -> Result<Result<Reservation, ReserveError>, LedgerError> {
+        match self.reservation(&request.id).await? {
+            Some(stored) => Ok(replay(&stored, grant, request)),
+            None => Err(LedgerError::MissingRow {
+                what: "reservation another call made",
+            }),
+        }
+    }
+
+    /// Settles a reservation at the actual quantities, or finds it settled the same way
+    /// (§5.17), as the key `key`, which the statement finds again.
+    ///
+    /// The quantities must name exactly the reservation's meters, which is checked before
+    /// whether it has settled. Each charge moves to what its line now adds, in the window it was
+    /// charged in: the actual quantity, or its cost at its meter's price when it was reserved,
+    /// rounded up. Any spending key settles any of the tenant's reservations. One statement:
+    /// settling marks the reservation settled only if it wasn't, and the rest joins that row.
+    pub async fn settle(
+        &mut self,
+        _grant: &Grant<Spend>,
+        key: &KeyHash,
+        request: &SettleRequest,
+    ) -> Result<Result<Result<Settlement, SettleError>, Refused>, LedgerError> {
+        let meters = request
+            .quantities
+            .iter()
+            .map(|(meter, _)| meter.as_str())
+            .collect::<Vec<_>>();
+        let actuals = request
+            .quantities
+            .iter()
+            .map(|(_, quantity)| quantity.as_i64())
+            .collect::<Vec<_>>();
+        // `caller` holds a share of the key, as a reservation's does. `same` is whether the
+        // request names exactly the reservation's meters. `old` locks the
+        // reservation's charges in one order; `moved` sets each to its new amount, priced in
+        // Postgres as `charged` prices it in Rust, at the price when it was reserved (NULL if
+        // none, which `NOT NULL` refuses), at the step of its tiers the actual quantities reach
+        // (`Price::step_for`: a step's rate is its place in the tier arrays, which count from 1,
+        // so step 0, the ordinary rate, finds none there and takes the price's own); `posted`
+        // moves each spend row by the difference.
+        // Neither writes a row the settlement leaves as it was: a charge whose amount stays, or a
+        // spend row its charges' differences leave where it is, as the actual quantities that
+        // equal the estimate do. A spend row is a busy organization's most contended row, so a
+        // settlement that would only rewrite it takes no lock on it and writes no WAL for it.
+        let row = sqlx::query!(
+            r#"WITH caller AS (
+                 SELECT 1 FROM api_keys WHERE tenant_id = $1 AND hash = $2 FOR KEY SHARE
+               ), found AS (
+                 SELECT reserved_at, settled_at FROM reservations WHERE tenant_id = $1 AND id = $3
+               ), asked AS (
+                 SELECT * FROM unnest($4::text[], $5::bigint[]) AS a (meter_id, actual)
+               ), same AS (
+                 SELECT ARRAY(SELECT meter_id FROM reservation_lines
+                              WHERE tenant_id = $1 AND reservation_id = $3
+                              ORDER BY meter_id COLLATE "C")
+                        = ARRAY(SELECT meter_id COLLATE "C" FROM asked
+                                ORDER BY meter_id COLLATE "C") AS ok
+               ), won AS (
+                 UPDATE reservations r SET settled_at = $6 FROM caller, same
+                 WHERE r.tenant_id = $1 AND r.id = $3 AND r.settled_at IS NULL AND same.ok
+                 RETURNING r.id, r.reserved_at
+               ), lines AS (
+                 UPDATE reservation_lines l SET actual = a.actual FROM won, asked a
+                 WHERE l.tenant_id = $1 AND l.reservation_id = won.id AND l.meter_id = a.meter_id
+               ), old AS (
+                 SELECT c.meter_id, c.budget_id, c.window_start, c.split, c.amount,
+                        b.meter_id IS NULL AS in_microdollars, won.reserved_at
+                 FROM charges c JOIN won ON c.tenant_id = $1 AND c.reservation_id = won.id
+                 JOIN budgets b ON b.tenant_id = c.tenant_id AND b.id = c.budget_id
+                 ORDER BY c.meter_id COLLATE "C", c.budget_id COLLATE "C"
+                 FOR UPDATE OF c
+               ), priced AS (
+                 SELECT o.*, CASE WHEN NOT o.in_microdollars THEN a.actual::numeric
+                   ELSE (SELECT div(a.actual::numeric * coalesce(p.tier_microdollars[s.step],
+                                                                 p.microdollars)
+                                    + coalesce(p.tier_units[s.step], p.units) - 1,
+                                    coalesce(p.tier_units[s.step], p.units))
+                         FROM tenant_prices p
+                         CROSS JOIN LATERAL (
+                           SELECT count(*)::integer AS step FROM unnest(p.tier_from) AS f (quantity)
+                           WHERE f.quantity <= (SELECT coalesce(sum(t.actual), 0) FROM asked t
+                                                WHERE t.meter_id = ANY (p.tier_meters))
+                         ) s
+                         WHERE p.tenant_id = $1 AND p.meter_id = o.meter_id
+                           AND p.starts_at <= o.reserved_at
+                         ORDER BY p.starts_at DESC LIMIT 1)
+                   END AS new_amount
+                 FROM old o JOIN asked a ON a.meter_id = o.meter_id
+               ), moved AS (
+                 UPDATE charges c SET amount = n.new_amount::bigint
+                 FROM priced n
+                 WHERE c.tenant_id = $1 AND c.reservation_id = $3 AND c.meter_id = n.meter_id
+                   AND c.budget_id = n.budget_id AND c.amount IS DISTINCT FROM n.new_amount
+                 RETURNING n.budget_id, n.window_start, n.split, n.new_amount - n.amount AS change
+               ), posted AS (
+                 INSERT INTO spend AS s (tenant_id, budget_id, window_start, split, quantity)
+                 SELECT $1, budget_id, window_start, split, sum(change)::bigint FROM moved
+                 GROUP BY budget_id, window_start, split HAVING sum(change) <> 0
+                 ORDER BY budget_id COLLATE "C", window_start, split
+                 ON CONFLICT (tenant_id, budget_id, window_start, split)
+                   DO UPDATE SET quantity = s.quantity + excluded.quantity
+               )
+               SELECT (SELECT count(*) FROM caller) AS "callers!",
+                      EXISTS (SELECT 1 FROM found) AS "found!",
+                      (SELECT ok FROM same) AS "same!",
+                      (SELECT settled_at FROM found) AS settled_at,
+                      (SELECT reserved_at FROM found) AS found_reserved_at,
+                      (SELECT count(*) FROM won) AS "won!""#,
+            self.tenant.as_str(),
+            key.as_str(),
+            request.id.as_str(),
+            &meters as &[&str],
+            &actuals,
+            self.now.get(),
+        )
+        .fetch_one(&mut *self.conn)
+        .await;
+        let row = match row {
+            Ok(row) => row,
+            // A line a budget in micro-dollars counts, reserved while its meter had no price:
+            // defining such a budget and removing such a price are refused, so this is a broken
+            // invariant.
+            Err(error) if is_not_null_violation(&error) => {
+                return UnpricedChargeSnafu {
+                    reservation: request.id.as_str().to_owned(),
+                }
+                .fail();
+            }
+            Err(error) => {
+                return Err(error).context(QuerySnafu {
+                    doing: "settling a reservation",
+                });
+            }
+        };
+        if row.callers == 0 {
+            return Ok(Err(Refused::Unauthenticated));
+        }
+        if row.won > 0 {
+            return Ok(Ok(Ok(Settlement {
+                id: request.id.clone(),
+                settled_at: self.now,
+            })));
+        }
+        if !row.found {
+            return Ok(Ok(Err(SettleError::ReservationNotFound(
+                ReservationNotFound {
+                    id: request.id.clone(),
+                },
+            ))));
+        }
+        if !row.same {
+            return Ok(Ok(Err(SettleError::MetersMismatch(MetersMismatch {
+                id: request.id.clone(),
+            }))));
+        }
+        // Settled before, or by another call while this one ran: the same quantities again are
+        // the first settlement. Or deleted while this one waited for it, by a purge that held it
+        // (DESIGN.md, "Retention"): the statement's snapshot still saw it, and it is gone now,
+        // or its id, freed, already names a new reservation, made at another moment.
+        let stored = self
+            .reservation(&request.id)
+            .await?
+            .filter(|stored| Some(stored.reserved_at.get()) == row.found_reserved_at);
+        let Some(stored) = stored else {
+            return Ok(Ok(Err(SettleError::ReservationNotFound(
+                ReservationNotFound {
+                    id: request.id.clone(),
+                },
+            ))));
+        };
+        let Some(settled_at) = stored.settled_at else {
+            return Err(LedgerError::MissingRow {
+                what: "settlement another call made",
+            });
+        };
+        let same = stored
+            .lines
+            .iter()
+            .all(|line| line.actual == request.quantities.get(line.meter.as_str()));
+        Ok(Ok(if same {
+            Ok(Settlement {
+                id: request.id.clone(),
+                settled_at,
+            })
+        } else {
+            Err(SettleError::AlreadySettled(AlreadySettled {
+                id: request.id.clone(),
+            }))
+        }))
+    }
+
+    /// The tenant's reservation with this id, with its lines, if it has one: one query, a row
+    /// per line.
+    async fn reservation(&mut self, id: &ReservationId) -> Result<Option<Stored>, LedgerError> {
+        let rows = sqlx::query!(
+            r#"SELECT r.app_id, r.environment, r.labels, r.reserved_at, r.settled_at,
+                      l.meter_id AS "meter_id?", l.estimate AS "estimate?", l.actual
+               FROM reservations r
+               LEFT JOIN reservation_lines l
+                 ON l.tenant_id = r.tenant_id AND l.reservation_id = r.id
+               WHERE r.tenant_id = $1 AND r.id = $2
+               ORDER BY l.meter_id"#,
+            self.tenant.as_str(),
+            id.as_str(),
+        )
+        .fetch_all(&mut *self.conn)
+        .await
+        .context(QuerySnafu {
+            doing: "finding a reservation",
+        })?;
+        let mut rows = rows.into_iter();
+        let Some(first) = rows.next() else {
+            return Ok(None);
+        };
+        let mut stored = StoredRow {
+            app_id: first.app_id.clone(),
+            environment: first.environment.clone(),
+            labels: first.labels.clone(),
+            reserved_at: first.reserved_at,
+            settled_at: first.settled_at,
+            lines: Vec::new(),
+        };
+        for row in std::iter::once(first).chain(rows) {
+            // A reservation always has a line; the join is outer only so that one without any
+            // still reads as found, rather than being made again.
+            let (Some(meter_id), Some(estimate)) = (row.meter_id, row.estimate) else {
+                continue;
+            };
+            stored.lines.push(LineRow {
+                meter_id,
+                estimate,
+                actual: row.actual,
+            });
+        }
+        stored.decode().map(Some)
+    }
+}
+
+/// The answer to a reservation already made: the first grant again, if the request is the same
+/// in every way (its app, environment, labels, and estimates), else a conflict. A settled
+/// reservation still compares its estimates, and a retry naming an unknown meter is a conflict,
+/// not an unknown meter.
+fn replay(
+    existing: &Stored,
+    grant: &Grant<Spend>,
+    request: &ReserveRequest,
+) -> Result<Reservation, ReserveError> {
+    let estimates = existing
+        .lines
+        .iter()
+        .map(|line| (line.meter.clone(), line.estimate))
+        .collect::<BTreeMap<_, _>>();
+    let same = existing.app.as_ref() == grant.app()
+        && existing.environment == *grant.environment()
+        && existing.labels == request.labels
+        && estimates == *request.quantities.as_map();
+    if same {
+        Ok(Reservation {
+            id: request.id.clone(),
+            reserved_at: existing.reserved_at,
+        })
+    } else {
+        Err(ReserveError::ReservationConflict(ReservationConflict {
+            id: request.id.clone(),
+        }))
+    }
+}
+
+/// What a reservation's write binds, from its request and its plan, the same for both ways it
+/// writes.
+struct WriteArgs<'a> {
+    tenant: &'a str,
+    key: &'a str,
+    id: &'a str,
+    app: Option<&'a str>,
+    environment: &'a str,
+    labels: &'a Labels,
+    now: i64,
+    last_change: i64,
+    /// One row per charge: the single source of every amount.
+    charge_budgets: Vec<&'a str>,
+    charge_meters: Vec<&'a str>,
+    charge_amounts: Vec<String>,
+    /// One row per budget.
+    budgets: Vec<&'a str>,
+    windows: Vec<i64>,
+    splits: Vec<String>,
+    unanchored: Vec<bool>,
+    /// One row per line.
+    line_meters: Vec<&'a str>,
+    estimates: Vec<i64>,
+}
+
+impl<'a> WriteArgs<'a> {
+    fn new(
+        tenant: &'a TenantId,
+        now: Timestamp,
+        grant: &'a Grant<Spend>,
+        key: &'a KeyHash,
+        request: &'a ReserveRequest,
+        last_change: i64,
+        planned: &'a [Planned],
+    ) -> Result<Self, LedgerError> {
+        let (mut charge_budgets, mut charge_meters, mut charge_amounts) =
+            (Vec::new(), Vec::new(), Vec::new());
+        for charge in planned {
+            for (meter, amount) in &charge.lines {
+                charge_budgets.push(charge.budget.definition.id.as_str());
+                charge_meters.push(meter.as_str());
+                charge_amounts.push(amount.to_string());
+            }
+        }
+        Ok(Self {
+            tenant: tenant.as_str(),
+            key: key.as_str(),
+            id: request.id.as_str(),
+            app: grant.app().map(AppId::as_str),
+            environment: grant.environment().as_str(),
+            labels: &request.labels,
+            now: now.get(),
+            last_change,
+            charge_budgets,
+            charge_meters,
+            charge_amounts,
+            budgets: planned
+                .iter()
+                .map(|charge| charge.budget.definition.id.as_str())
+                .collect(),
+            windows: planned.iter().map(|charge| charge.window.start).collect(),
+            splits: splits_of(planned)?,
+            unanchored: planned
+                .iter()
+                .map(|charge| charge.budget.anchor.is_none())
+                .collect(),
+            line_meters: request
+                .quantities
+                .iter()
+                .map(|(meter, _)| meter.as_str())
+                .collect(),
+            estimates: request
+                .quantities
+                .iter()
+                .map(|(_, quantity)| quantity.as_i64())
+                .collect(),
+        })
+    }
+}
+
+/// The reservation's write, one statement. With `whole`, the statement fails with
+/// [`NOT_WHOLE`], writing nothing, unless it granted the reservation: made it, and charged every
+/// budget. That is how it runs alone, with no transaction around it, and still commits only a
+/// whole grant. Without it, the statement answers what it found, and its transaction's commit
+/// or rollback is the caller's.
+///
+/// `current` locks the tenant's row against a budget's definition, and finds it only if the
+/// tenant has made no change since the plan's read: a definition that committed since, or that
+/// holds the row now (this waits for it to commit, then reads the row again), may count this
+/// reservation, so it plans again rather than miss it, and writes nothing. `caller` holds a share
+/// of the key, so deleting it (revoking it, or purging its organization) waits for this to
+/// commit, and a key deleted first is found by no one: no reservation writes after its key's
+/// deletion commits. `want` holds each charge, `plan` each budget as this statement sees it (an
+/// archived or removed one drops out), `room` whether each has room before anything is written
+/// (so a refusal locks no budget or spend), `made` the reservation, whatever the room, so a retry
+/// racing its first try waits on the first try's id and replays it rather than answering a
+/// refusal for an id that is granted; `to_anchor` and `anchored` a budget's first charge, taken
+/// in id order and written once, `placed` where each charge counts, `posted` the spend each
+/// budget took (only within its limit, in one order every writer of spend shares), and `lines`
+/// and `charged` the rest, only if every budget took its charge. `whole` is the guard, last.
+async fn write_statement(
+    conn: &mut PgConnection,
+    args: &WriteArgs<'_>,
+    whole: bool,
+) -> Result<Written, sqlx::Error> {
+    let row = sqlx::query!(
+        r#"WITH current AS (
+             SELECT 1 FROM tenants WHERE id = $1 AND last_change = $17 FOR KEY SHARE
+           ), caller AS (
+             SELECT 1 FROM api_keys WHERE tenant_id = $1 AND hash = $2 FOR KEY SHARE
+           ), existing AS (
+             SELECT 1 FROM reservations WHERE tenant_id = $1 AND id = $3
+           ), want AS (
+             SELECT budget_id, meter_id, amount::numeric AS amount
+             FROM unnest($8::text[], $9::text[], $10::text[]) AS c (budget_id, meter_id, amount)
+           ), plan AS (
+             SELECT p.budget_id, p.window_start, p.split, p.unanchored, n.amount,
+                    b.limit_quantity AS lim, b.status
+             FROM unnest($11::text[], $12::bigint[], $13::text[], $14::bool[])
+                  AS p (budget_id, window_start, split, unanchored)
+             JOIN (SELECT budget_id, sum(amount) AS amount FROM want GROUP BY budget_id) n
+               USING (budget_id)
+             JOIN budgets b
+               ON b.tenant_id = $1 AND b.id = p.budget_id AND b.status <> 'archived'
+           ), seen AS (
+             SELECT p.*, coalesce(s.quantity, 0) AS spent
+             FROM plan p LEFT JOIN spend s ON s.tenant_id = $1 AND s.budget_id = p.budget_id
+               AND s.window_start = p.window_start AND s.split = p.split::jsonb
+           ), room AS (
+             SELECT coalesce(bool_and(status = 'active' AND spent::numeric + amount <= lim), true)
+                      AS ok
+             FROM seen
+           ), made AS (
+             INSERT INTO reservations (tenant_id, id, app_id, environment, labels, reserved_at)
+             SELECT $1, $3, $4, $5, $6, $7 FROM current, caller
+             WHERE NOT EXISTS (SELECT 1 FROM existing)
+             ON CONFLICT (tenant_id, id) DO NOTHING
+             RETURNING id
+           ), to_anchor AS (
+             SELECT b.tenant_id, b.id, b.first_charged_at
+             FROM budgets b JOIN plan p ON b.tenant_id = $1 AND b.id = p.budget_id
+             WHERE p.unanchored AND EXISTS (SELECT 1 FROM made) AND (SELECT ok FROM room)
+             ORDER BY b.id COLLATE "C" FOR NO KEY UPDATE OF b
+           ), anchored AS (
+             UPDATE budgets b SET first_charged_at = $7
+             FROM to_anchor k
+             WHERE b.tenant_id = k.tenant_id AND b.id = k.id AND k.first_charged_at IS NULL
+             RETURNING b.id, b.first_charged_at
+           ), placed AS (
+             SELECT p.budget_id,
+                    coalesce(a.first_charged_at, k.first_charged_at, p.window_start)
+                      AS window_start,
+                    p.split, p.amount, p.lim
+             FROM plan p
+             LEFT JOIN anchored a ON a.id = p.budget_id
+             LEFT JOIN to_anchor k ON k.id = p.budget_id
+           ), posted AS (
+             INSERT INTO spend AS s (tenant_id, budget_id, window_start, split, quantity)
+             SELECT $1, p.budget_id, p.window_start, p.split::jsonb, p.amount::bigint
+             FROM placed p, made, room
+             WHERE room.ok
+             ORDER BY p.budget_id COLLATE "C", p.window_start, p.split::jsonb
+             ON CONFLICT (tenant_id, budget_id, window_start, split) DO UPDATE
+               SET quantity = s.quantity + excluded.quantity
+               WHERE s.quantity::numeric + excluded.quantity
+                 <= (SELECT q.lim FROM placed q WHERE q.budget_id = s.budget_id)
+             RETURNING s.budget_id
+           ), granted AS (
+             SELECT count(*) = (SELECT count(*) FROM plan) AS ok FROM posted
+           ), lines AS (
+             INSERT INTO reservation_lines (tenant_id, reservation_id, meter_id, estimate)
+             SELECT $1, made.id, l.meter_id, l.estimate
+             FROM made, granted, unnest($15::text[], $16::bigint[]) AS l (meter_id, estimate)
+             WHERE granted.ok
+           ), charged AS (
+             INSERT INTO charges
+               (tenant_id, reservation_id, meter_id, budget_id, window_start, split, amount)
+             SELECT $1, made.id, w.meter_id, w.budget_id, p.window_start, p.split::jsonb,
+                    w.amount::bigint
+             FROM made, granted, want w JOIN placed p USING (budget_id)
+             WHERE granted.ok
+           )
+           SELECT EXISTS (SELECT 1 FROM current) AS "current!",
+                  (SELECT count(*) FROM caller) AS "callers!",
+                  EXISTS (SELECT 1 FROM existing) AS "existed!",
+                  (SELECT ok FROM room) AS "room!",
+                  (SELECT count(*) FROM made) AS "made!",
+                  ARRAY(SELECT budget_id FROM posted ORDER BY budget_id COLLATE "C")
+                    AS "posted!",
+                  ARRAY(SELECT budget_id FROM placed ORDER BY budget_id COLLATE "C")
+                    AS "budgets!",
+                  ARRAY(SELECT window_start FROM placed ORDER BY budget_id COLLATE "C")
+                    AS "windows!",
+                  ARRAY(SELECT status FROM seen ORDER BY budget_id COLLATE "C")
+                    AS "statuses!",
+                  ARRAY(SELECT lim FROM seen ORDER BY budget_id COLLATE "C") AS "limits!",
+                  ARRAY(SELECT least(spent, 9007199254740991)::bigint FROM seen
+                        ORDER BY budget_id COLLATE "C") AS "spent!",
+                  abort_unless(
+                    NOT $18 OR (EXISTS (SELECT 1 FROM made) AND (SELECT ok FROM granted)),
+                    'the reservation was not granted whole'
+                  ) AS "whole!""#,
+        args.tenant,
+        args.key,
+        args.id,
+        args.app,
+        args.environment,
+        Json(args.labels) as _,
+        args.now,
+        &args.charge_budgets as &[&str],
+        &args.charge_meters as &[&str],
+        &args.charge_amounts as &[String],
+        &args.budgets as &[&str],
+        &args.windows,
+        &args.splits as &[String],
+        &args.unanchored,
+        &args.line_meters as &[&str],
+        &args.estimates,
+        args.last_change,
+        whole,
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(Written {
+        current: row.current,
+        callers: row.callers,
+        existed: row.existed,
+        room: row.room,
+        made: row.made,
+        posted: row.posted,
+        budgets: row.budgets,
+        windows: row.windows,
+        statuses: row.statuses,
+        limits: row.limits,
+        spent: row.spent,
+    })
+}
+
+/// Each planned charge's split, as the JSON text Postgres reads as `jsonb`.
+fn splits_of(planned: &[Planned]) -> Result<Vec<String>, LedgerError> {
+    planned
+        .iter()
+        .map(|charge| serde_json::to_string(&charge.split).map_err(invalid("a split")))
+        .collect()
+}
+
+/// The SQLSTATE of `abort_unless` (schema 12), which the reservation's write raises when it runs
+/// alone and would not grant the reservation whole: it wrote nothing.
+const NOT_WHOLE: &str = "TG001";
+
+/// Whether `error` is the reservation's write failing itself, with [`NOT_WHOLE`].
+fn is_not_whole(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .is_some_and(|code| code == NOT_WHOLE)
+}
+
+/// Whether `error` is Postgres refusing a null in a `NOT NULL` column (SQLSTATE 23502).
+fn is_not_null_violation(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .is_some_and(|code| code == "23502")
+}

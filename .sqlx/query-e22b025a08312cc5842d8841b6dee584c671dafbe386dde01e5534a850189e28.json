@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH linked AS (\n               UPDATE people SET google_subject = $2, name = COALESCE($3, name)\n               WHERE email = $4 AND google_subject IS NULL\n                 AND NOT EXISTS (SELECT FROM person_identities i WHERE i.person_id = people.id)\n               RETURNING id\n             )\n             INSERT INTO person_identities (provider, subject, person_id, created_at)\n             SELECT $1, $2, id, $5 FROM linked RETURNING person_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "person_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "person_identities",
+            "name": "person_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e22b025a08312cc5842d8841b6dee584c671dafbe386dde01e5534a850189e28"
+}

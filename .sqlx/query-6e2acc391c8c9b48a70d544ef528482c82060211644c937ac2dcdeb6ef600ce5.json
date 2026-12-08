@@ -1,0 +1,125 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT meter_id AS \"meter_id!\", starts_at AS \"starts_at!\",\n                      microdollars AS \"microdollars!\", units AS \"units!\", listed AS \"listed!\",\n                      tier_meters, tier_from, tier_microdollars, tier_units\n               FROM tenant_prices\n               WHERE tenant_id = $1 AND meter_id = ANY($2::text[]) ORDER BY meter_id, starts_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "meter_id!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tenant_prices",
+            "name": "meter_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "starts_at!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tenant_prices",
+            "name": "starts_at"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "microdollars!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tenant_prices",
+            "name": "microdollars"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "units!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tenant_prices",
+            "name": "units"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "listed!",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "tenant_prices",
+            "name": "listed"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "tier_meters",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "tenant_prices",
+            "name": "tier_meters"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "tier_from",
+        "type_info": "Int8Array",
+        "origin": {
+          "Table": {
+            "table": "tenant_prices",
+            "name": "tier_from"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "tier_microdollars",
+        "type_info": "Int8Array",
+        "origin": {
+          "Table": {
+            "table": "tenant_prices",
+            "name": "tier_microdollars"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "tier_units",
+        "type_info": "Int8Array",
+        "origin": {
+          "Table": {
+            "table": "tenant_prices",
+            "name": "tier_units"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "6e2acc391c8c9b48a70d544ef528482c82060211644c937ac2dcdeb6ef600ce5"
+}

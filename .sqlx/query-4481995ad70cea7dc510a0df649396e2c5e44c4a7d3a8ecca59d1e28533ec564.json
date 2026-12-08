@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM outbox WHERE recipient = $1 OR requested_by = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4481995ad70cea7dc510a0df649396e2c5e44c4a7d3a8ecca59d1e28533ec564"
+}

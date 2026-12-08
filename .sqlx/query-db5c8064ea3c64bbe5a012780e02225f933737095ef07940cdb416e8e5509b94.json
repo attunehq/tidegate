@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH old AS (\n                 SELECT limit_quantity FROM budgets WHERE tenant_id = $1 AND id = $2\n                 FOR NO KEY UPDATE\n               ), changed AS (\n                 UPDATE budgets b SET limit_quantity = $3 FROM old\n                 WHERE b.tenant_id = $1 AND b.id = $2 AND old.limit_quantity <> $3\n               )\n               SELECT (SELECT limit_quantity FROM old) AS before",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "before",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "db5c8064ea3c64bbe5a012780e02225f933737095ef07940cdb416e8e5509b94"
+}

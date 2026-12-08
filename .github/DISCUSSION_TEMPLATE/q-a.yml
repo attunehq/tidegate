@@ -1,0 +1,12 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Discussions here are public. Leave out API keys, tokens, and your customers' data. To report a security problem, email [support@tidegate.attune.inc](mailto:support@tidegate.attune.inc) instead.
+  - type: textarea
+    id: body
+    attributes:
+      label: Your question
+      description: What you're trying to do, what you tried, and what happened.
+    validations:
+      required: true

@@ -1,0 +1,121 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT meter_id, starts_at, microdollars, units, false AS \"listed!\", tier_meters,\n                      tier_from, tier_microdollars, tier_units\n               FROM prices\n               WHERE tenant_id = $1 AND meter_id = $2 AND starts_at = $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "meter_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "prices",
+            "name": "meter_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "starts_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "prices",
+            "name": "starts_at"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "microdollars",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "prices",
+            "name": "microdollars"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "units",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "prices",
+            "name": "units"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "listed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "tier_meters",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "prices",
+            "name": "tier_meters"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "tier_from",
+        "type_info": "Int8Array",
+        "origin": {
+          "Table": {
+            "table": "prices",
+            "name": "tier_from"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "tier_microdollars",
+        "type_info": "Int8Array",
+        "origin": {
+          "Table": {
+            "table": "prices",
+            "name": "tier_microdollars"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "tier_units",
+        "type_info": "Int8Array",
+        "origin": {
+          "Table": {
+            "table": "prices",
+            "name": "tier_units"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "b7c328dfc9707f6dd86c3a4bc41018004bfd1d23fc7764e7937c30f27dabe1b4"
+}

@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE budgets\n                 SET reconcile_due = true, due_at = $3::bigint + $4, due_marks = due_marks + 1,\n                     backfill_allowed = backfill_allowed AND NOT $5\n                 WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9ed59169cff07e4ed682438286767270fcb1bd7dc69a9e0c7c79d51b490f3e46"
+}

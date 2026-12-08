@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE oauth_grants\n             SET access_hash = $3, access_expires_at = $4, refresh_hash = $5, expires_at = $6,\n               previous_refresh_hash = refresh_hash\n             WHERE refresh_hash = $1 AND client_id = $2 AND expires_at > $7\n             RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "oauth_grants",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2145e76a8748e3d6cab92e0bbfc17a8fef7c0facd2a40cd9bea6c490d246ce63"
+}

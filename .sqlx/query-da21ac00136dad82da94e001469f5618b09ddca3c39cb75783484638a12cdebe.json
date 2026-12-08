@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH missing AS (\n                     SELECT t.id FROM unnest($6::text[]) AS t (id)\n                     WHERE NOT EXISTS (SELECT 1 FROM meters m WHERE m.tenant_id = $1 AND m.id = t.id)\n                     ORDER BY t.id COLLATE \"C\" LIMIT 1\n                   ), meter AS (\n                     SELECT 1 FROM meters WHERE tenant_id = $1 AND id = $2\n                   ), added AS (\n                     INSERT INTO prices (tenant_id, meter_id, starts_at, microdollars, units,\n                                         tier_meters, tier_from, tier_microdollars, tier_units)\n                     SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9 FROM meter\n                     WHERE NOT EXISTS (SELECT 1 FROM missing)\n                     ON CONFLICT DO NOTHING RETURNING starts_at\n                   ), listed AS (\n                     SELECT min(starts_at) AS first FROM default_prices WHERE meter_id = $2\n                   ), lowered AS (\n                     SELECT bm.budget_id FROM budget_meters bm, added, listed\n                     WHERE bm.tenant_id = $1 AND bm.meter_id = $2\n                       AND coalesce(bm.price_from, listed.first) > added.starts_at\n                     ORDER BY bm.budget_id COLLATE \"C\" FOR NO KEY UPDATE OF bm\n                   ), moved AS (\n                     UPDATE budget_meters bm SET price_from = $3 FROM lowered k, listed\n                     WHERE bm.tenant_id = $1 AND bm.meter_id = $2 AND bm.budget_id = k.budget_id\n                       AND coalesce(bm.price_from, listed.first) > $3\n                   )\n                   SELECT EXISTS (SELECT 1 FROM meter) AS \"known!\",\n                          (SELECT id FROM missing) AS missing,\n                          EXISTS (SELECT 1 FROM added) AS \"added!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "known!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "missing",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "added!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8",
+        "TextArray",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "da21ac00136dad82da94e001469f5618b09ddca3c39cb75783484638a12cdebe"
+}

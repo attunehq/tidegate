@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH healed AS (\n               UPDATE people SET name = COALESCE($3, name) WHERE google_subject = $2 RETURNING id\n             ), recorded AS (\n               INSERT INTO person_identities (provider, subject, person_id, created_at)\n               SELECT $1, $2, id, $4 FROM healed ON CONFLICT DO NOTHING\n             )\n             SELECT id AS \"id!\" FROM healed",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "people",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3d4ac1a754acadc00657c3139062e05af116ef52445e10b9d4a2a4781a740d23"
+}

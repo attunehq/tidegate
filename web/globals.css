@@ -1,0 +1,253 @@
+/*
+ * Attune's type, served with the app: Geist for everything, Geist Mono for the ids, labels, and
+ * vendor names services send, and Space Grotesk for headings and the wordmark, as on attune.inc.
+ * Each face is one variable file per script, which the browser fetches only for text that needs it.
+ */
+@import "@fontsource-variable/geist/wght.css";
+@import "@fontsource-variable/geist-mono/wght.css";
+@import "@fontsource-variable/space-grotesk/wght.css";
+@import "tailwindcss";
+
+/*
+ * The app's colors, as Tailwind theme colors, drawn from attune.inc's: its paper, ink, and lines,
+ * the green-to-cyan light of the Attune mark, and its deep teal accent. Color here says one
+ * thing each:
+ *
+ * - `page`, `surface`, `sunken`, `panel`, `line`, `line-strong`: the page, the cards on it, a
+ *   card's header rows, a tinted panel that sets something apart, and borders, light and firm.
+ * - `ink`, `soft`, `faint`: text, from what matters to what only annotates.
+ * - `accent`: links, focus, and what is chosen. `light-start` and `light-end`: the two ends of the
+ *   mark's gradient (`bg-light`), for the current page.
+ * - `track`: a gauge's empty length.
+ * - `near`: something pending or needing care, such as an unconfirmed address. `near-text` is that
+ *   color as text, and `near-wash` a surface tinted with it.
+ * - `limit`: anything that can't be undone. `limit-wash` is a surface tinted with it.
+ * - `gauge`: spend in a budget's gauge where it raises no concern, and `pace` the stripes past it
+ *   out to where its pace leaves it at the reset.
+ * - `look`: a budget worth a look, at 80% of its limit or more. `fix`: one to fix, past its limit,
+ *   on pace to pass it before its window resets, or frozen. Each has `-text`, that color as text,
+ *   and `-wash`, a surface tinted with it.
+ * - `series-1` to `series-5`, and `other`: the groups a chart draws apart, and the rest together.
+ *   Checked, in this order, for neighbors that readers with color-blindness can tell apart, on
+ *   the surface of each mode. They leave out yellow, amber, and magenta, which say a budget is
+ *   worth a look, needs fixing, or something can't be undone.
+ */
+@theme {
+  --color-page: #f8f9f8;
+  --color-surface: #ffffff;
+  --color-sunken: #f3f6f5;
+  --color-panel: #edf3f1;
+  --color-line: #dde4e3;
+  --color-line-strong: #c3cfcd;
+  --color-ink: #0d1b1e;
+  --color-soft: #5a6c71;
+  --color-faint: #687a7e;
+  --color-accent: #00806b;
+  --color-light-start: #00c98f;
+  --color-light-end: #00b8dc;
+  --color-track: #e6eceb;
+  --color-near: #c98a1b;
+  --color-near-text: #7a520a;
+  --color-near-wash: #fcf4e1;
+  --color-limit: #a8226f;
+  --color-limit-wash: #f8e8f0;
+  --color-gauge: #55676b;
+  --color-pace: #a9b8b9;
+  --color-look: #e4b40c;
+  --color-look-text: #6b5300;
+  --color-look-wash: #fdf6d6;
+  --color-fix: #e2701b;
+  --color-fix-text: #9a4206;
+  --color-fix-wash: #fdeee1;
+  --color-series-1: #2a78d6;
+  --color-series-2: #eb6834;
+  --color-series-3: #1baf7a;
+  --color-series-4: #6250d6;
+  --color-series-5: #008300;
+  --color-other: #9aa9b5;
+  --font-display: "Space Grotesk Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, "SF Mono", Menlo, monospace;
+
+  /* A gauge's fill rising from empty to where it stands, once, as signing in's glimpse appears. */
+  --animate-fill: fill 1.1s cubic-bezier(0.22, 1, 0.36, 1) 0.15s both;
+  @keyframes fill {
+    from {
+      transform: scaleX(0);
+    }
+  }
+}
+
+/* attune.inc is light only; this is its night, the dark of its map, with the mark's light on it. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-page: #0b1417;
+    --color-surface: #101d21;
+    --color-sunken: #142429;
+    --color-panel: #15282d;
+    --color-line: #1f3338;
+    --color-line-strong: #2e464c;
+    --color-ink: #eef4f3;
+    --color-soft: #9fb2b1;
+    --color-faint: #809594;
+    --color-accent: #2fc7a3;
+    --color-track: #1d3035;
+    --color-near: #d99a2b;
+    --color-near-text: #efc66f;
+    --color-near-wash: #33290f;
+    --color-limit: #e46aae;
+    --color-limit-wash: #3a1a2c;
+    --color-gauge: #b3c4c3;
+    --color-pace: #4f666a;
+    --color-look: #e8c43c;
+    --color-look-text: #f0d46c;
+    --color-look-wash: #2f290d;
+    --color-fix: #f0852f;
+    --color-fix-text: #f7a666;
+    --color-fix-wash: #3a2310;
+    --color-series-1: #3987e5;
+    --color-series-2: #d95926;
+    --color-series-3: #199e70;
+    --color-series-4: #9085e9;
+    --color-series-5: #0ca30c;
+    --color-other: #5b7184;
+  }
+}
+
+/* The Attune mark's light: green into cyan, left to right. */
+@utility bg-light {
+  background-image: linear-gradient(90deg, var(--color-light-start), var(--color-light-end));
+}
+
+/*
+ * Slanted stripes in the text color, spaced from the left of what they fill, so a gauge's pace
+ * lines up from row to row.
+ */
+@utility bg-stripes {
+  background-image: repeating-linear-gradient(
+    115deg,
+    currentColor 0 1.5px,
+    transparent 1.5px 4.5px
+  );
+}
+
+/*
+ * The mark's light as a faint dawn at the top of a surface, such as signing in's glimpse of the
+ * app: green into cyan, fading well before the surface's content.
+ */
+@utility bg-dawn {
+  background-image:
+    radial-gradient(
+      60% 100% at 35% 0%,
+      color-mix(in srgb, var(--color-light-start) 16%, transparent),
+      transparent 70%
+    ),
+    radial-gradient(
+      60% 100% at 65% 0%,
+      color-mix(in srgb, var(--color-light-end) 14%, transparent),
+      transparent 70%
+    );
+}
+
+@layer base {
+  /*
+   * Room for the scrollbar on every page, whether or not it scrolls, so moving between a short
+   * page and a long one doesn't shift the whole page sideways as the bar comes and goes.
+   */
+  html {
+    scrollbar-gutter: stable;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100svh;
+    background: var(--color-page);
+    color: var(--color-ink);
+    font: 400 0.875rem/1.5 var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* Underlined, as Tailwind's reset leaves no link: a link that reads as plain text goes unclicked. */
+  a {
+    color: inherit;
+    text-decoration-line: underline;
+    text-decoration-color: var(--color-line-strong);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 0.2em;
+  }
+
+  a:hover {
+    text-decoration-color: var(--color-accent);
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--color-light-start) 25%, transparent);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+    border-radius: 3px;
+  }
+}
+
+@layer components {
+  /*
+   * A row of spend against a limit: a budget's, or one split's. Every row on the page shares
+   * these columns, whatever its depth in a tree, so the gauges line up and their limits read as
+   * one line down the page. On a narrow screen the name takes a line of its own.
+   */
+  .spend-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 3rem auto 1.75rem;
+    grid-template-areas:
+      "name name name menu"
+      "gauge percent amount amount";
+    align-items: center;
+    column-gap: 0.75rem;
+    row-gap: 0.375rem;
+  }
+
+  /* A split's row under its budget: on a phone, one line of its name and numbers, no gauge. */
+  .split-row {
+    grid-template-columns: minmax(0, 1fr) 3rem auto;
+    grid-template-areas: "name percent amount";
+  }
+
+  @media (min-width: 48rem) {
+    .spend-row {
+      grid-template-columns: minmax(0, 1fr) minmax(7rem, 15rem) 3rem 12rem 1.75rem;
+      grid-template-areas: "name gauge percent amount menu";
+    }
+  }
+}
+
+@layer components {
+  /*
+   * A meter on the Meters page: its id, its price, how many budgets count it, and its actions.
+   * Every row shares these columns, so prices read down the page. Until the page is wide enough
+   * for the settings list beside it and the columns, the id takes a line of its own.
+   */
+  .meter-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto 1.75rem;
+    grid-template-areas:
+      "name name menu"
+      "price budgets budgets";
+    align-items: start;
+    column-gap: 0.75rem;
+    row-gap: 0.5rem;
+  }
+
+  /* Wide enough for its columns beside the app's sidebar and Settings' own list. */
+  @media (min-width: 80rem) {
+    .meter-row {
+      grid-template-columns: minmax(0, 1fr) minmax(12rem, 16rem) 7rem 1.75rem;
+      grid-template-areas: "name price budgets menu";
+      /* On one line, the price, budgets and menu sit level with the two-line name; the name stays
+         at the top when the price's history opens and the row grows past it. */
+      align-items: center;
+    }
+  }
+}

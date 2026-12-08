@@ -1,0 +1,28 @@
+# Ambient effects are capabilities: time comes from the Clock, the environment is read once in
+# main's config assembly, and the HTTP client and the mailer are built once. Each allowed use carries an
+# `#[expect(clippy::disallowed_methods, reason = "...")]`.
+disallowed-methods = [
+  { path = "std::time::SystemTime::now", reason = "read the time through the Clock capability" },
+  { path = "std::time::Instant::now", reason = "only the request log's timer and the load gate measure durations" },
+  { path = "tokio::time::Instant::now", reason = "only the request log's timer and the load gate measure durations" },
+  { path = "std::env::var", reason = "read the environment once, in main's config assembly" },
+  { path = "std::env::var_os", reason = "read the environment once, in main's config assembly" },
+  { path = "std::env::vars", reason = "read the environment once, in main's config assembly" },
+  { path = "std::env::vars_os", reason = "read the environment once, in main's config assembly" },
+  { path = "reqwest::Client::new", reason = "build the HTTP client once, in main, and hold it in AppState" },
+  { path = "lettre::AsyncSmtpTransport::relay", reason = "build the mailer once, from its configuration (mail::Smtp::new), and hold it in AppState" },
+  { path = "lettre::AsyncSmtpTransport::starttls_relay", reason = "build the mailer once, from its configuration (mail::Smtp::new), and hold it in AppState" },
+  { path = "lettre::AsyncSmtpTransport::builder_dangerous", reason = "build the mailer once, from its configuration (mail::Smtp::new), and hold it in AppState" },
+]
+# Every failure is a typed snafu enum that names what failed, the binary's commands' too.
+disallowed-types = [
+  { path = "snafu::Whatever", reason = "use a snafu error enum that names each failure" },
+]
+
+# Names that are words in prose, not code.
+doc-valid-idents = ["OpenAPI", "OAuth", ".."]
+
+# A budget's refusal (`Denied`) is the largest error, at 144 bytes: it names the budget by id and
+# by name, its split, window, limit, spend, and meter. It is moved a few times on its way out of a
+# refused reservation, which is rare, so it isn't boxed.
+large-error-threshold = 160

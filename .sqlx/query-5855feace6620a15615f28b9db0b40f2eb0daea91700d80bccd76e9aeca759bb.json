@@ -1,0 +1,66 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH before AS (\n                 SELECT id, settings FROM github_installations\n                 WHERE tenant_id = $1 AND id = $2\n                 FOR UPDATE\n               )\n               UPDATE github_installations i SET settings = $3\n               FROM before WHERE i.tenant_id = $1 AND i.id = before.id\n               RETURNING before.settings AS before, i.account_id, i.account_login, i.account_kind",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "before",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "github_installations",
+            "name": "settings"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "account_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_installations",
+            "name": "account_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "account_login",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_installations",
+            "name": "account_login"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "account_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_installations",
+            "name": "account_kind"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "5855feace6620a15615f28b9db0b40f2eb0daea91700d80bccd76e9aeca759bb"
+}

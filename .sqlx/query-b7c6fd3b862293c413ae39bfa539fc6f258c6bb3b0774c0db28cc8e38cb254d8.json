@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n             SELECT 1 FROM memberships m JOIN sessions s ON s.person_id = m.person_id\n             WHERE m.tenant_id = $1 AND s.hosted_domain = $2 AND s.expires_at > $3\n           ) AS \"signed_in!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "signed_in!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b7c6fd3b862293c413ae39bfa539fc6f258c6bb3b0774c0db28cc8e38cb254d8"
+}

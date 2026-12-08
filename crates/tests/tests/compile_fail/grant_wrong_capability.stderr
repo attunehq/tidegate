@@ -1,0 +1,31 @@
+error[E0308]: mismatched types
+ --> tests/compile_fail/grant_wrong_capability.rs:8:31
+  |
+8 |     drop(ledger.define_budget(grant, definition));
+  |                 ------------- ^^^^^ expected `&Grant<Define>`, found `&Grant<Read>`
+  |                 |
+  |                 arguments to this method are incorrect
+  |
+  = note: expected reference `&Grant<tidegate_domain::access::Define>`
+             found reference `&Grant<tidegate_domain::access::Read>`
+note: method defined here
+ --> $WORKSPACE/crates/store/src/ledger/budgets.rs
+  |
+  |     pub async fn define_budget(
+  |                  ^^^^^^^^^^^^^
+
+error[E0308]: mismatched types
+  --> tests/compile_fail/grant_wrong_capability.rs:17:25
+   |
+17 |     drop(ledger.reserve(grant, key, request));
+   |                 ------- ^^^^^ expected `&Grant<Spend>`, found `&Grant<Read>`
+   |                 |
+   |                 arguments to this method are incorrect
+   |
+   = note: expected reference `&Grant<tidegate_domain::access::Spend>`
+              found reference `&Grant<tidegate_domain::access::Read>`
+note: method defined here
+  --> $WORKSPACE/crates/store/src/ledger/reserve.rs
+   |
+   |     pub async fn reserve(
+   |                  ^^^^^^^

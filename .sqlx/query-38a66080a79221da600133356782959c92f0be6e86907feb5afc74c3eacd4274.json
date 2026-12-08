@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO default_prices (meter_id, starts_at, microdollars, units, tier_meters,\n                                         tier_from, tier_microdollars, tier_units)\n             SELECT meter_id, starts_at, microdollars, units, tier_meters, tier_from,\n                    tier_microdollars, tier_units\n             FROM jsonb_populate_recordset(null::default_prices, $1)\n             ON CONFLICT (meter_id, starts_at) DO UPDATE\n               SET microdollars = excluded.microdollars, units = excluded.units,\n                   tier_meters = excluded.tier_meters, tier_from = excluded.tier_from,\n                   tier_microdollars = excluded.tier_microdollars,\n                   tier_units = excluded.tier_units",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "38a66080a79221da600133356782959c92f0be6e86907feb5afc74c3eacd4274"
+}

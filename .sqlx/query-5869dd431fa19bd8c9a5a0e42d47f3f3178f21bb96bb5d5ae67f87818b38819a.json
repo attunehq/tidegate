@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE outbox\n             SET due_at = coalesce($2, due_at), failed_at = $3, last_error = $4\n             WHERE id = $1 AND sent_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5869dd431fa19bd8c9a5a0e42d47f3f3178f21bb96bb5d5ae67f87818b38819a"
+}

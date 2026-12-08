@@ -1,0 +1,79 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.role, m.budget_alerts AS setting, p.email,\n                      EXISTS (SELECT 1 FROM person_identities i\n                              WHERE i.person_id = m.person_id) AS \"signed_in!\",\n                      a.address AS \"address?\", (a.confirmed_at IS NOT NULL) AS \"confirmed!\"\n               FROM memberships m\n               JOIN people p ON p.id = m.person_id\n               LEFT JOIN alert_addresses a ON a.tenant_id = m.tenant_id\n               WHERE m.tenant_id = $1 AND m.person_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "role",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "setting",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "budget_alerts"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "email",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "people",
+            "name": "email"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "signed_in!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "address?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_addresses",
+            "name": "address"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "confirmed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      null,
+      true,
+      null
+    ]
+  },
+  "hash": "686362e532f93af41531b4e42bab0063f6ce6de115be2f9a95e1226044cd4adf"
+}

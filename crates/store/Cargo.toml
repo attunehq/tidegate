@@ -1,0 +1,24 @@
+[package]
+name = "tidegate-store"
+description = "Tidegate's Postgres store: the pool, migrations, the tenant transaction, the ledger, and accounts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+sqlx.workspace = true
+tidegate-domain.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

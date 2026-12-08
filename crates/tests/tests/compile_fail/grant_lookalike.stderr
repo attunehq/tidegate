@@ -1,0 +1,24 @@
+error[E0308]: mismatched types
+  --> tests/compile_fail/grant_lookalike.rs:17:22
+   |
+17 |     drop(ledger.apps(lookalike));
+   |                 ---- ^^^^^^^^^ expected `Grant<Read>`, found `Grant<tidegate_domain::access::Read>`
+   |                 |
+   |                 arguments to this method are incorrect
+   |
+   = note: `Grant<tidegate_domain::access::Read>` and `Grant<Read>` have similar names, but are actually distinct types
+note: `Grant<tidegate_domain::access::Read>` is defined in the current crate
+  --> tests/compile_fail/grant_lookalike.rs:9:1
+   |
+ 9 | pub struct Grant<C> {
+   | ^^^^^^^^^^^^^^^^^^^
+note: `Grant<Read>` is defined in crate `tidegate_domain`
+  --> $WORKSPACE/crates/domain/src/access.rs
+   |
+   | pub struct Grant<C: Capability> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: method defined here
+  --> $WORKSPACE/crates/store/src/ledger/mod.rs
+   |
+   |     pub async fn apps(&mut self, _grant: &Grant<Read>) -> Result<Vec<AppDefinition>, LedgerError> {
+   |                  ^^^^

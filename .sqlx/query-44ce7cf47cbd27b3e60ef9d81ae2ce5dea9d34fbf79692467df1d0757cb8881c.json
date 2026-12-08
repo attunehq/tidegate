@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH old AS (\n                 SELECT name, status FROM budgets WHERE tenant_id = $1 AND id = $2\n                 FOR NO KEY UPDATE\n               ), holder AS (\n                 SELECT b.id, b.name FROM budgets b, old\n                 WHERE old.status <> 'archived'\n                   AND b.tenant_id = $1 AND b.name_key = $4\n                   AND b.status <> 'archived' AND b.id <> $2\n               ), changed AS (\n                 UPDATE budgets b SET name = $3, name_key = $4\n                 FROM old\n                 WHERE b.tenant_id = $1 AND b.id = $2 AND old.name <> $3\n                   AND NOT EXISTS (SELECT 1 FROM holder)\n               )\n               SELECT (SELECT name FROM old) AS before, (SELECT id FROM holder LIMIT 1) AS holder,\n                      (SELECT name FROM holder LIMIT 1) AS holder_name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "before",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "holder",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "holder_name",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "44ce7cf47cbd27b3e60ef9d81ae2ce5dea9d34fbf79692467df1d0757cb8881c"
+}

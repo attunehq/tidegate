@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE changes SET actor = jsonb_set(actor, '{label}', to_jsonb($2::text))\n           WHERE actor->>'_tag' = 'Person'\n             AND actor->>'user' = $1\n             AND actor ? 'label'\n             AND actor->>'label' IS DISTINCT FROM $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "22e283736767504f5f529e946f6b0521c7e65797c4a655914ec61ac94d9b39b3"
+}

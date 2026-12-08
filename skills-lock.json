@@ -1,0 +1,72 @@
+{
+  "skills": {
+    "babysit": {
+      "computedHash": "c3f649796cd1779c54081a0fea53eff09b89b7bbcca5b5e79a40601815266574",
+      "skillPath": "skills/babysit/SKILL.md",
+      "source": "jssblck/agents",
+      "sourceType": "github"
+    },
+    "code-craft": {
+      "commit": "7bdcbbd7aee3f8e39e1dc37c320859dcf71ab10d",
+      "computedHash": "d8f16bdec44e5d1249e673ad97ed1b5a930664b1e0efb152d98de11ce20bdbd2",
+      "skillPath": "skills/code-craft/SKILL.md",
+      "source": "jssblck/agents",
+      "sourceType": "github"
+    },
+    "database-craft": {
+      "computedHash": "14e62f66de8165c2018f86c8ff28622f7b5f40cfd886a957890809e7afd88705",
+      "skillPath": "skills/database-craft/SKILL.md",
+      "source": "jssblck/agents",
+      "sourceType": "github"
+    },
+    "gh-stack": {
+      "computedHash": "5cea81cc6d1e5ba35fa7600ee395bcc36dd46153345ababdbee5afa51df88d33",
+      "skillPath": "skills/gh-stack/SKILL.md",
+      "source": "jssblck/agents",
+      "sourceType": "github"
+    },
+    "github-image-upload": {
+      "computedHash": "bf5e28a68b5e9ee8a4ed3ad9d3ca68f72ba60d706e9cc782088a3327d073aabd",
+      "skillPath": "skills/github-image-upload/SKILL.md",
+      "source": "jssblck/agents",
+      "sourceType": "github"
+    },
+    "merge-open-prs": {
+      "computedHash": "d131dff3d82b8317bd1e219ed93ba59420d3421e15787e7f64455bae736966ff",
+      "skillPath": "skills/merge-open-prs/SKILL.md",
+      "source": "jssblck/agents",
+      "sourceType": "github"
+    },
+    "project-bootstrap": {
+      "computedHash": "2192badec454775e4829c97cdba94687a3d04f1087ba68f16daba0f468a41da7",
+      "skillPath": "skills/project-bootstrap/SKILL.md",
+      "source": "jssblck/agents",
+      "sourceType": "github"
+    },
+    "resolve-pr-conflicts": {
+      "computedHash": "24fdfebcc7d259cfba83b0350f9cd223a6880b9ab3e7ca96ff9435b67030a24c",
+      "skillPath": "skills/resolve-pr-conflicts/SKILL.md",
+      "source": "jssblck/agents",
+      "sourceType": "github"
+    },
+    "ship-it": {
+      "computedHash": "217472ec5626d8234e1dfde7d134ef6ef969512d11ad8a78ba566a52e943d516",
+      "skillPath": "skills/ship-it/SKILL.md",
+      "source": "jssblck/agents",
+      "sourceType": "github"
+    },
+    "tag-release": {
+      "computedHash": "3e58a84bdb036b4c1e61fcfef195a85f86c5fe5d40e61db9cc12e754cf2040af",
+      "skillPath": "skills/tag-release/SKILL.md",
+      "source": "jssblck/agents",
+      "sourceType": "github"
+    },
+    "testing-craft": {
+      "computedHash": "fd106f71737e8810e8abecb7fd33c82ef672b7e4e512ffc828c86dd34ee6dc2a",
+      "skillPath": "skills/testing-craft/SKILL.md",
+      "source": "jssblck/agents",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

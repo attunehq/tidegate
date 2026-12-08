@@ -1,0 +1,64 @@
+{
+  "name": "tidegate",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Spend budgets and reporting for usage-priced third-party APIs.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "imports": {
+    "#extensions": "./web/extensions.tsx"
+  },
+  "scripts": {
+    "build": "vite build",
+    "contract": "vitest run --project contract",
+    "signoff": "tools/signoff.sh",
+    "check": "pnpm run fmt:check && pnpm run lint && pnpm run typecheck && pnpm run test && pnpm run contract && pnpm run build",
+    "dev": "eph up --role app",
+    "e2e": "vitest run --project e2e",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check",
+    "lint": "oxlint && node tools/check-suppressions.ts",
+    "test": "vitest run --project unit",
+    "typecheck": "tsc-rs --noEmit && tsc-rs --noEmit -p web"
+  },
+  "dependencies": {
+    "@base-ui/react": "1.9.0",
+    "@fontsource-variable/geist": "5.3.0",
+    "@fontsource-variable/geist-mono": "5.3.0",
+    "@fontsource-variable/space-grotesk": "5.3.0",
+    "@tanstack/react-query": "5.104.5",
+    "@tanstack/react-router": "1.170.45",
+    "class-variance-authority": "0.7.1",
+    "clsx": "2.1.1",
+    "effect": "4.0.6",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "tailwind-merge": "3.7.0"
+  },
+  "devDependencies": {
+    "@babel/core": "7.29.7",
+    "@effect/vitest": "4.0.6",
+    "@rolldown/plugin-babel": "0.2.4",
+    "@tailwindcss/vite": "4.3.3",
+    "@types/node": "26.6.5",
+    "@types/pg": "8.23.1",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.1.2",
+    "babel-plugin-react-compiler": "1.0.0",
+    "oxfmt": "0.74.0",
+    "oxlint": "1.89.0",
+    "oxlint-tsgolint": "7.0.2004",
+    "pg": "8.23.1",
+    "playwright-core": "1.64.0",
+    "tailwindcss": "4.3.3",
+    "tsc-rs": "0.8.0",
+    "typescript": "7.0.2",
+    "vite": "8.3.4",
+    "vitest": "5.0.5"
+  },
+  "engines": {
+    "node": "26.x"
+  },
+  "packageManager": "pnpm@12.14.0"
+}

@@ -1,0 +1,78 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH pins AS (\n                 SELECT * FROM unnest($3::text[], $4::bigint[]) AS p (budget_id, window_start)\n               ), chosen AS (\n                 SELECT r.id, r.reserved_at FROM reservations r\n                 WHERE r.tenant_id = $1 AND r.reserved_at < $2\n                   AND r.reserved_at >= $6 AND (r.reserved_at > $6 OR r.id > $7)\n                   AND NOT EXISTS (\n                     SELECT 1 FROM charges c\n                     JOIN pins p ON p.budget_id = c.budget_id AND c.window_start >= p.window_start\n                     WHERE c.tenant_id = r.tenant_id AND c.reservation_id = r.id\n                   )\n                 ORDER BY r.reserved_at, r.id\n                 LIMIT $5\n                 FOR UPDATE OF r SKIP LOCKED\n               ), held AS (\n                 SELECT b.id FROM budgets b\n                 WHERE b.tenant_id = $1 AND b.id IN (\n                   SELECT c.budget_id FROM charges c JOIN chosen\n                     ON c.tenant_id = $1 AND c.reservation_id = chosen.id\n                 )\n                 ORDER BY b.id COLLATE \"C\"\n                 FOR KEY SHARE OF b\n               ), lines AS (\n                 SELECT l.reservation_id, l.meter_id FROM reservation_lines l\n                 JOIN chosen ON l.tenant_id = $1 AND l.reservation_id = chosen.id\n                 ORDER BY l.reservation_id, l.meter_id\n                 FOR UPDATE OF l\n               ), charges_gone AS (\n                 DELETE FROM charges c USING chosen, held\n                 WHERE c.tenant_id = $1 AND c.reservation_id = chosen.id AND c.budget_id = held.id\n                 RETURNING c.budget_id, c.window_start, c.split, c.amount\n               ), posted AS (\n                 INSERT INTO spend AS s (tenant_id, budget_id, window_start, split, quantity)\n                 SELECT $1, budget_id, window_start, split, -sum(amount)::bigint FROM charges_gone\n                 GROUP BY budget_id, window_start, split\n                 ORDER BY budget_id COLLATE \"C\", window_start, split\n                 ON CONFLICT (tenant_id, budget_id, window_start, split)\n                   DO UPDATE SET quantity = s.quantity + excluded.quantity\n                 RETURNING s.budget_id, s.window_start, s.split\n               ), lines_gone AS (\n                 DELETE FROM reservation_lines l USING lines\n                 WHERE l.tenant_id = $1 AND l.reservation_id = lines.reservation_id\n                   AND l.meter_id = lines.meter_id\n                 RETURNING 1\n               ), gone AS (\n                 DELETE FROM reservations r USING chosen\n                 WHERE r.tenant_id = $1 AND r.id = chosen.id\n                 RETURNING 1\n               )\n               SELECT (SELECT count(*) FROM gone) AS \"reservations!\",\n                      (SELECT count(*) FROM lines_gone) AS \"lines!\",\n                      (SELECT count(*) FROM charges_gone) AS \"charges!\",\n                      (SELECT reserved_at FROM chosen ORDER BY reserved_at DESC, id DESC LIMIT 1)\n                        AS \"last_at?\",\n                      (SELECT id FROM chosen ORDER BY reserved_at DESC, id DESC LIMIT 1)\n                        AS \"last_id?\",\n                      ARRAY(SELECT budget_id FROM posted) AS \"budgets!\",\n                      ARRAY(SELECT window_start FROM posted) AS \"window_starts!\",\n                      ARRAY(SELECT split::text FROM posted) AS \"splits!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "reservations!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "lines!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "charges!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "last_at?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "last_id?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "budgets!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "window_starts!",
+        "type_info": "Int8Array",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "splits!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "TextArray",
+        "Int8Array",
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "1175944675f80bbb31a1ed96970bf5abcd0261d3b8549f5dfe1394a69223292f"
+}

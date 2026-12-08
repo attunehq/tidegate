@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_jobs SET\n           plan = COALESCE($4, plan),\n           meter_id = COALESCE($5, meter_id),\n           outcome = COALESCE($6, outcome),\n           reason = COALESCE($7, reason),\n           cancelled = cancelled OR $8,\n           settled = settled OR $9,\n           last_error = $10,\n           tries = 0,\n           lease = NULL,\n           leased_until = NULL,\n           due_at = CASE WHEN version <> $3 OR $11 THEN $12::bigint ELSE NULL END\n         WHERE tenant_id = $1 AND id = $2 AND lease = $13\n         RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_jobs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Bool",
+        "Text",
+        "Bool",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6e52ef9698781f77f1f1fdedb5c95f79a63b30179e186ce759d33ae4dec1d19f"
+}

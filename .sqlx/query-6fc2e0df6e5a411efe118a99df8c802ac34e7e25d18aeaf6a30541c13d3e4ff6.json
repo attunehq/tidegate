@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM github_durations\n             WHERE (tenant_id, installation_id, repository, workflow_name, job) IN (\n               SELECT tenant_id, installation_id, repository, workflow_name, job\n               FROM github_durations WHERE updated_at < $1 LIMIT $2\n             )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6fc2e0df6e5a411efe118a99df8c802ac34e7e25d18aeaf6a30541c13d3e4ff6"
+}

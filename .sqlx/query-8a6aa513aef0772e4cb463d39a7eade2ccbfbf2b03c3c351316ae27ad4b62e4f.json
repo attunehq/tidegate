@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO memberships (tenant_id, person_id, role)\n         SELECT $1, id, 'admin' FROM people\n         WHERE id = $2 AND google_subject IS DISTINCT FROM $3\n         FOR KEY SHARE",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8a6aa513aef0772e4cb463d39a7eade2ccbfbf2b03c3c351316ae27ad4b62e4f"
+}

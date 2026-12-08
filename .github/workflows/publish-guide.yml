@@ -1,0 +1,40 @@
+name: Publish guide
+
+# The user guide renders at attune.inc/tidegate/docs. Attune's site fetches
+# docs/user-guide from this repository's main when it builds, so a guide change
+# here needs a rebuild there to publish. This workflow POSTs the site's deploy
+# hook when the guide changes on main, and the site rebuilds with the new guide.
+# The hook URL is the repository secret VERCEL_DEPLOY_HOOK_URL.
+#
+# The guide/site contract (frontmatter and links between pages) is checked on
+# pull requests by src/guide.test.ts, in `pnpm check`.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/user-guide/**"
+      - ".github/workflows/publish-guide.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Publish guide
+    # Only Attune's repository has the hook; a fork's guide publishes nowhere.
+    if: github.repository == 'attunehq/tidegate'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger the site rebuild
+        env:
+          DEPLOY_HOOK: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DEPLOY_HOOK" ]; then
+            echo "::error::The VERCEL_DEPLOY_HOOK_URL secret is not set, so the guide cannot publish."
+            exit 1
+          fi
+          # The response names Vercel's job, which the public log has no use for.
+          curl -fsS -o /dev/null -X POST "$DEPLOY_HOOK"
+          echo "The site is rebuilding with the new guide."

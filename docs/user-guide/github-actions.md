@@ -1,0 +1,204 @@
+---
+title: "GitHub Actions"
+summary: "Cap CI spend by metering GitHub Actions jobs with Tidegate's GitHub App or workflow action and stopping jobs that exceed a budget."
+order: 11
+---
+
+# GitHub Actions
+
+GitHub bills each workflow job per minute based on its runner type, rounding each job up to the
+next whole minute. Tidegate caps CI minutes the same way it caps any other API spend: each job
+reserves estimated minutes before running, budgets grant or deny it, and Tidegate settles the
+actual minutes once the job finishes.
+
+Your organization already includes pre-priced meters for all GitHub Actions runners at GitHub's
+list rates ([Meters](meters.md#github-actions-github)). You can meter jobs in two ways:
+
+- **Tidegate's GitHub App:** installed once on your GitHub organization, it automatically meters
+  every job across all repositories it has access to and cancels workflow runs when a budget is
+  exhausted. Because it runs outside your workflows, no workflow edit can bypass it and your
+  repositories don't need any changes.
+- **The workflow action** ([`attunehq/tidegate-action`](https://github.com/attunehq/tidegate-action)):
+  added as the first step of each job you want to cap. Nothing needs to be installed at the org
+  level, but every workflow must include the step and a workflow edit can remove it.
+
+Use the GitHub App if your Tidegate deployment has it enabled (check **Settings > GitHub**). You
+can safely run both while migrating; Tidegate deduplicates jobs so each one is counted only once.
+
+## The GitHub App
+
+GitHub sends Tidegate webhook events for every job in repositories where the App is installed.
+Tidegate reserves estimated minutes when a job is queued, cancels the workflow run if a budget
+denies it, and settles the billed duration once the job completes. Each job becomes a regular
+[reservation](reservations.md) that counts against your [budgets](budgets.md) and appears on the
+Spend page.
+
+### Connecting GitHub
+
+Go to **Settings > GitHub**:
+
+1. Follow the link to **install the App** on your GitHub organization (or personal account), and
+   select either all repositories or the specific ones you want to meter.
+2. GitHub redirects you back to Tidegate, where you can **connect** the installation by choosing
+   the [app](apps.md) and [environment](environments.md) its jobs should spend under.
+
+Connecting requires a Tidegate admin whose linked GitHub account is an owner of the target GitHub
+organization (or the personal account itself). Link your GitHub account first under
+**Settings > Your account**. Tidegate verifies ownership with GitHub because connecting gives your
+budgets the power to cancel that GitHub organization's workflow runs.
+
+Each GitHub installation connects to a single Tidegate organization. Connecting automatically
+creates a spender [API key](keys.md) named after the GitHub account that Tidegate uses internally
+to record job reservations. It appears on the Keys page with its last-used timestamp (and both the
+key and connection appear in [History](history.md)), though its secret is never exposed.
+
+### Which meter a job counts on
+
+Each job is charged to the meter matching its runner:
+
+- **Standard GitHub runners** (`ubuntu-latest`, `ubuntu-24.04-arm`, `windows-2025`,
+  `macos-15-xlarge`, etc.) map automatically to their corresponding meter, such as
+  `github.actions-linux.minutes`.
+- **Larger runners** use custom labels your organization chose (like `ubuntu-8core`) that don't
+  indicate runner size. Map each custom label to its meter (such as `github.linux-8-core.minutes`)
+  in the connection's settings. Until mapped, those jobs aren't metered, and the GitHub settings page
+  lists unmapped labels along with how many jobs ran on them in the past week.
+- **Self-hosted runners** aren't billed by GitHub and are skipped by default unless you map
+  `self-hosted` to a meter in the connection's settings.
+- **Public repositories:** GitHub doesn't bill standard runners on public repos, so Tidegate skips
+  them unless you enable counting them in settings. Larger runners on public repos are billed and
+  counted automatically.
+
+Jobs whose meter has been deleted, or that hit a dollar budget on an unpriced meter, are skipped.
+
+### Estimates
+
+Because a job's duration isn't known upfront, Tidegate learns from recent runs: for each distinct
+job (by repository, workflow, job name, and matrix values), it reserves the second-longest
+duration from the last 10 completed runs, preventing a single hung job from inflating every future
+estimate. Jobs Tidegate hasn't seen finish yet use the connection's default estimate (10 minutes,
+configurable in settings).
+
+When the job finishes, Tidegate settles the reservation with the billable minutes GitHub reports
+(from runner start to finish, rounded up to a whole minute). If a job runs longer than estimated,
+settling can push a budget past its limit and cause subsequent jobs to be denied.
+
+### What a denial stops
+
+When a budget denies a job, Tidegate cancels the entire workflow run (GitHub's API only cancels
+whole runs, not individual jobs). Because it's a standard cancellation, cleanup steps with
+`if: always()` still run. Cancellation lands a few seconds after queuing, so if a runner picks up
+the job immediately, GitHub may still bill its first minute.
+
+### The page
+
+Each connection on **Settings > GitHub** shows a 7-day breakdown of jobs: reserved, denied (with
+cancelled runs), reserved by the action, not metered, and failed. A failed job means Tidegate gave
+up on an action, such as a cancellation GitHub rejected; your Tidegate operator can inspect the
+details.
+
+Admins can update a connection's settings (default estimate, public-repo standard runners, and
+runner label mappings) or disconnect it. Disconnecting revokes its API key, and revoking that key
+on the Keys page disconnects it as well. Past reservations remain, while future jobs stop being
+metered or cancelled. If the App is uninstalled from GitHub, the page reflects that.
+
+### What it can miss
+
+GitHub does not automatically retry failed webhook deliveries. If Tidegate misses a job's queued
+event, it still reserves the job when the completion webhook arrives (so spend is counted, though
+the run wasn't blocked). If all webhooks for a job are lost, it isn't recorded. Your Tidegate
+operator can redeliver missed webhooks from the GitHub App's settings.
+
+## The action
+
+1. Create a spender [API key](keys.md) and save it as an Actions secret (for example,
+   `TIDEGATE_KEY`) on your repository or GitHub organization.
+2. Add the action as the first step of each job you want to cap, and match `timeout-minutes` to
+   the reserved `minutes`:
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: attunehq/tidegate-action@v1
+        with:
+          organization: org_0123456789abcdef01234567
+          key: ${{ secrets.TIDEGATE_KEY }}
+          minutes: 30
+          if-unavailable: allow
+      - uses: actions/checkout@v4
+      # ...
+```
+
+The action detects the job's runner and reserves `minutes` against its meter. If denied by a
+budget, the step fails (naming the budget) and dependent jobs are skipped. When the job ends
+(whether it passes, fails, or is cancelled), the action settles the actual minutes used, rounded
+up to match GitHub's billing.
+
+Setting `timeout-minutes` equal to `minutes` ensures a job can never run longer than it reserved,
+so granted jobs won't overshoot your budget. Denied jobs still incur the ~1 minute GitHub bills to
+boot the runner and execute the check.
+
+The `if-unavailable` input is required: choose `allow` to let jobs run or `deny` to fail them if
+Tidegate is unreachable or no API key is available (for example, on pull requests from forks,
+which don't receive secrets). Configuration errors (such as a revoked key, an undefined meter, or a
+larger runner missing a `meter` input) always fail the job regardless of `if-unavailable`, so
+misconfigurations can't silently disable metering.
+
+The action requires `actions: read` permission to look up the job's runner and start time. It
+skips standard runners in public repositories unless you set `count-free-minutes: true`, and skips
+self-hosted runners unless you specify a `meter`. For larger runners with custom labels, pass the
+target meter via `meter` (for example, `github.linux-8-core.minutes`).
+
+### With the App
+
+Both the GitHub App and the workflow action use the same reservation ID, meter, and labels for a
+given job. If both are active, whichever runs second sees the existing reservation and backs off,
+so every job is counted once (the GitHub settings page tracks those jobs as "reserved by the
+action").
+
+## What each job carries
+
+Each job's reservation ID is `github-actions:<job_id>` and includes these labels for filtering,
+splitting budgets, and [Spend](spend.md) breakdowns:
+
+| Label               | Description                                                  |
+| ------------------- | ------------------------------------------------------------ |
+| `github.repository` | Repository name, such as `attunehq/tidegate`.                |
+| `github.workflow`   | Workflow file path, such as `.github/workflows/ci.yml`.      |
+| `github.job`        | Job name as displayed in GitHub, including matrix values.    |
+| `github.actor`      | GitHub username that triggered the run.                      |
+| `github.event`      | Triggering event, such as `push` or `pull_request`.          |
+| `github.branch`     | Branch name (head branch for pull requests, or the git ref). |
+
+With the workflow action, you can add up to 10 custom labels via the `labels` input as `key=value`
+lines (custom keys cannot start with `github.`).
+
+## Budgets for CI
+
+Create a [dollar budget](budgets.md) covering all GitHub meters to cap total CI spend regardless
+of which runners your jobs use. Useful ways to slice it:
+
+- **Per person, per day:** split by `github.actor` with a daily window so every developer, bot, or
+  coding agent gets an individual daily cap and a runaway loop can't exhaust everyone else's CI.
+- **Per repository, per month:** filter by `github.repository`.
+- **Per workflow:** filter by `github.workflow` to isolate expensive pipelines like nightly builds.
+
+## What it doesn't do
+
+Like any client-side Tidegate check, the workflow action is advisory: if a job omits it, it isn't
+counted. On pull requests from branches in the same repository, GitHub runs the PR's version of
+the workflow file, meaning a PR could remove the step. The GitHub App cannot be bypassed by
+workflow edits, though it only sees events GitHub delivers for installed repositories. In either
+setup, keep GitHub's built-in Actions spending limit enabled with "Stop usage" as a hard backstop,
+and use Tidegate for fine-grained limits GitHub doesn't support: per person, per workflow, and per
+day.
+
+Spend is calculated at GitHub's list prices. Because GitHub doesn't charge for the free minutes
+included in your plan each month, Tidegate's totals will be higher than your GitHub invoice until
+those included minutes are used up.

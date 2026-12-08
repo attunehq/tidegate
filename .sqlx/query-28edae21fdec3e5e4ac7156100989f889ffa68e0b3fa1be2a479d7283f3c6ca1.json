@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH gone AS (\n                     DELETE FROM budget_alerts\n                     WHERE tenant_id = $1 AND budget_id = $2\n                       AND (kind, percent) NOT IN (\n                         SELECT * FROM unnest($3::text[], $4::integer[])\n                       )\n                   )\n                   INSERT INTO budget_alerts (tenant_id, budget_id, kind, percent)\n                   SELECT $1, $2, a.kind, a.percent\n                   FROM unnest($3::text[], $4::integer[]) AS a (kind, percent)\n                   ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "Int4Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "28edae21fdec3e5e4ac7156100989f889ffa68e0b3fa1be2a479d7283f3c6ca1"
+}

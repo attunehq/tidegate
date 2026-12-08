@@ -1,0 +1,78 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT l.reservation_id, l.meter_id, l.estimate, l.actual, c.amount AS \"seen?\"\n               FROM reservation_lines l\n               LEFT JOIN charges c\n                 ON c.tenant_id = l.tenant_id AND c.reservation_id = l.reservation_id\n                 AND c.meter_id = l.meter_id AND c.budget_id = $2\n               WHERE l.tenant_id = $1 AND l.reservation_id = ANY($3::text[])",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "reservation_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "reservation_lines",
+            "name": "reservation_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "meter_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "reservation_lines",
+            "name": "meter_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "estimate",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "reservation_lines",
+            "name": "estimate"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "actual",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "reservation_lines",
+            "name": "actual"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "seen?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "charges",
+            "name": "amount"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "c1e56d13622ae8e4765da3afa1f2dc8329209f88ddaef6d3dbe031075141a91a"
+}

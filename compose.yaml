@@ -1,0 +1,85 @@
+# Tidegate on one machine, as its image runs: Postgres, the migrations, then the server on
+# http://localhost:8080, signing people in with Google.
+#
+#   GOOGLE_CLIENT_ID=... GOOGLE_CLIENT_SECRET=... docker compose up --build
+#
+# `docker compose down` stops it; `down --volumes` also deletes the database. TIDEGATE_PORT
+# serves it on another port. The mail it sends, budget alerts and alert addresses' confirmations,
+# goes to Mailpit, which keeps it to read at http://localhost:8025 (MAILPIT_PORT) and sends it
+# nowhere; point the SMTP_ variables at a real server to send it (docs/deploy.md).
+
+name: tidegate
+
+x-database: &database
+  DATABASE_URL: postgres://tidegate:tidegate@postgres:5432/tidegate
+
+services:
+  postgres:
+    image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    environment:
+      POSTGRES_USER: tidegate
+      POSTGRES_PASSWORD: tidegate
+      POSTGRES_DB: tidegate
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "tidegate", "-d", "tidegate"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # Catches the server's mail, to read in its page, rather than sending it.
+  mailpit:
+    image: axllent/mailpit:v1.27.0@sha256:fb84cfb1c3a33007cfdee8ba5a77b8c6c894de5b1a368372ddc5c965cf5c0b6d
+    ports:
+      - "${MAILPIT_PORT:-8025}:8025"
+
+  # The schema, migrated before the server starts, as a deploy's migration step would.
+  migrate:
+    build: .
+    image: tidegate:local
+    command: ["migrate"]
+    environment: *database
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  tidegate:
+    image: tidegate:local
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      mailpit:
+        condition: service_started
+    ports:
+      - "${TIDEGATE_PORT:-8080}:8080"
+    environment:
+      <<: *database
+      PUBLIC_ORIGIN: http://localhost:${TIDEGATE_PORT:-8080}
+      # Signing in needs a Google OAuth client whose redirect URIs include
+      # http://localhost:8080/auth/callback (docs/deploy.md). Without one the stack still runs,
+      # and serves everything but signing in. `pnpm dev` signs in through a stand-in instead.
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-unset.apps.googleusercontent.com}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-unset}
+      # A GitHub OAuth App whose callback is http://localhost:8080/auth/github/callback, both or
+      # neither; empty, as left out, leaves GitHub off.
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      # Mail, to Mailpit unless these name another SMTP server.
+      SMTP_HOST: ${SMTP_HOST:-mailpit}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_TLS: ${SMTP_TLS:-none}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      MAIL_FROM: ${MAIL_FROM:-Tidegate <alerts@tidegate.localhost>}
+      # Stops promptly on one machine, where no load balancer needs time to notice.
+      SHUTDOWN_DRAIN_MS: "0"
+    # The binary asks the server's own /ready, since the image has no shell or curl.
+    healthcheck:
+      test: ["CMD", "/app/tidegate", "check-ready"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  postgres:

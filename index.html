@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Tidegate</title>
+    <meta name="description" content="Spend limits and metering for paid APIs." />
+    <!-- How a link to Tidegate unfurls in chat and social apps. No og:url, so the tags hold
+         wherever Tidegate is hosted. The image is on Attune's site. -->
+    <meta property="og:site_name" content="Attune" />
+    <meta property="og:title" content="Tidegate" />
+    <meta
+      property="og:description"
+      content="Reserve API call costs before making them. Tidegate enforces spend budgets and tracks usage across your services."
+    />
+    <meta property="og:image" content="https://attune.inc/img/tidegate/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <!-- Attune's mark, from web/public, which the web app's build serves at the root: the tab's
+         icon (an ICO for browsers without SVG icons and for anything that asks for /favicon.ico;
+         the SVG sits on a paper tile wherever the dark scheme's query is ignored, as attune.inc's
+         does), and the home-screen icon. -->
+    <link rel="icon" href="/favicon.ico" sizes="32x32" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/web/main.tsx"></script>
+  </body>
+</html>

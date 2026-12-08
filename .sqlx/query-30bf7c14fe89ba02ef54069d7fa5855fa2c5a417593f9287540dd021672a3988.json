@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM person_identities WHERE person_id = $1 AND provider = $2 AND subject <> $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "30bf7c14fe89ba02ef54069d7fa5855fa2c5a417593f9287540dd021672a3988"
+}

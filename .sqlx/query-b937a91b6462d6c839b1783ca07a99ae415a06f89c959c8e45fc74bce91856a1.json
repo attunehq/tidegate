@@ -1,0 +1,80 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH updated AS (\n                 UPDATE memberships SET budget_alerts = $3\n                 WHERE tenant_id = $1 AND person_id = $2\n                 RETURNING person_id, role, budget_alerts\n               )\n               SELECT u.role, u.budget_alerts AS setting, p.email,\n                      EXISTS (SELECT 1 FROM person_identities i\n                              WHERE i.person_id = u.person_id) AS \"signed_in!\",\n                      a.address AS \"address?\", (a.confirmed_at IS NOT NULL) AS \"confirmed!\"\n               FROM updated u\n               JOIN people p ON p.id = u.person_id\n               LEFT JOIN alert_addresses a ON a.tenant_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "role",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "setting",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "budget_alerts"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "email",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "people",
+            "name": "email"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "signed_in!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "address?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_addresses",
+            "name": "address"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "confirmed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      null,
+      true,
+      null
+    ]
+  },
+  "hash": "b937a91b6462d6c839b1783ca07a99ae415a06f89c959c8e45fc74bce91856a1"
+}

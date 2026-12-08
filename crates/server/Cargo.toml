@@ -1,0 +1,40 @@
+[package]
+name = "tidegate-server"
+description = "Tidegate's HTTP server: the API, MCP, OAuth, sign-in, and the tidegate binary."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[[bin]]
+name = "tidegate"
+path = "src/main.rs"
+test = false
+doctest = false
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+jiff.workspace = true
+lettre.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+snafu.workspace = true
+sqlx.workspace = true
+tidegate-domain.workspace = true
+tidegate-store.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+url.workspace = true
+utoipa.workspace = true
+
+[lints]
+workspace = true

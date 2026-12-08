@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH RECURSIVE spent (environment) AS (\n                 SELECT min(environment) FROM reservations WHERE tenant_id = $1\n                 UNION ALL\n                 SELECT (SELECT min(r.environment) FROM reservations r\n                         WHERE r.tenant_id = $1 AND r.environment > spent.environment)\n                 FROM spent WHERE spent.environment IS NOT NULL\n               )\n               SELECT $2::text COLLATE \"C\" AS \"environment!\"\n               UNION SELECT environment FROM api_keys WHERE tenant_id = $1\n               UNION SELECT environment FROM budgets\n                 WHERE tenant_id = $1 AND environment IS NOT NULL\n               UNION SELECT environment FROM spent WHERE environment IS NOT NULL\n               ORDER BY 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "environment!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9190e870244fbc277ed816e50cf3edf620c2d950b6c9183abd65ae584d0ea0a1"
+}

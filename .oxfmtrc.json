@@ -1,0 +1,13 @@
+{
+  "$schema": "./node_modules/oxfmt/configuration_schema.json",
+  "ignorePatterns": [
+    ".agents/**",
+    ".claude/**",
+    "skills-lock.json",
+    "pnpm-lock.yaml",
+    "Cargo.toml",
+    "crates/**",
+    ".sqlx/**",
+    "target/**"
+  ]
+}

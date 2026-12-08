@@ -1,0 +1,86 @@
+# The dev services, one set per Git worktree, on ports eph picks, so worktrees and other projects
+# never clash. `pnpm dev` (`eph up --role app`) starts Postgres, Mailpit, the stand-in for Google,
+# the server, and Vite; `eph status` shows their ports, `eph logs <service>` their output, and
+# `eph down` stops them. `eph env` prints DATABASE_URL, and MAILPIT_URL, where the mail the server
+# sends is read. Open the web app at `web`'s port.
+#
+# Comments must be on their own line. A `#` after a value becomes part of the value.
+
+[roles_order]
+dep=
+app=dep
+
+# Postgres: the server's database, and the tests', which make their own in it
+# (`tools/test-database.ts`).
+[postgres]
+image=postgres:17
+port=5432
+env.POSTGRES_USER=tidegate
+env.POSTGRES_PASSWORD=tidegate
+env.POSTGRES_DB=tidegate
+volume=pgdata:/var/lib/postgresql/data
+healthcheck=pg_isready -U tidegate -d tidegate
+role=dep
+
+# 127.0.0.1, not localhost, which resolves to ::1 first: Colima forwards IPv6 connections less
+# reliably, and about one in 20,000 got no answer, which failed a Rust test every few runs.
+[env]
+DATABASE_URL=postgres://tidegate:tidegate@127.0.0.1:${postgres.port}/tidegate
+
+# Mailpit: an SMTP server that keeps every mail it is sent, to read in its web page, so budget
+# alerts and alert addresses' confirmations work in development without mailing anyone.
+[mailpit]
+image=axllent/mailpit:v1.27.0
+port.smtp=1025
+port.ui=8025
+role=dep
+
+[env]
+MAILPIT_URL=http://localhost:${mailpit.port.ui}
+
+# The stand-in for Google, GitHub, and Slack (`tools/dev-identity.ts`), which asks who to sign in
+# as, so signing in needs no client of either and no secret, and which channel to add, keeping
+# what Tidegate posts there at its `/slack` page.
+[identity]
+run=node tools/dev-identity.ts
+port=auto
+env.PORT=${identity.port}
+role=app
+
+# The server, from this checkout (`cargo run`), migrated and seeded with the development
+# organization (`tools/seed-development.ts`) and a month of its sample data (`tidegate-bench
+# sample`, which on later starts only fills in the history since the last) before it starts; the
+# server starts even if the sample fails, which says why. It builds from the committed query data
+# (`.sqlx`), since its database isn't migrated until it has built. Browsers reach it through
+# Vite, so Vite's origin is its public origin. `eph down tidegate && eph up tidegate` rebuilds and
+# restarts it after a change.
+[tidegate]
+run=cargo run --quiet --bin tidegate -- serve
+pre-start=cargo run --quiet --bin tidegate -- migrate && node tools/seed-development.ts && { cargo run --quiet --bin tidegate-bench -- sample || echo 'The sample data did not load; starting without it.'; }
+port=auto
+env.SQLX_OFFLINE=true
+env.PORT=${tidegate.port}
+env.DATABASE_URL=postgres://tidegate:tidegate@127.0.0.1:${postgres.port}/tidegate
+env.PUBLIC_ORIGIN=http://localhost:${web.port}
+env.GOOGLE_CLIENT_ID=tidegate-development.apps.googleusercontent.com
+env.GOOGLE_CLIENT_SECRET=development
+env.GITHUB_CLIENT_ID=Ov23development
+env.GITHUB_CLIENT_SECRET=development
+env.SLACK_CLIENT_ID=1000.development
+env.SLACK_CLIENT_SECRET=development
+env.IDENTITY_PROVIDER_ORIGIN=http://127.0.0.1:${identity.port}
+env.SMTP_HOST=127.0.0.1
+env.SMTP_PORT=${mailpit.port.smtp}
+env.SMTP_TLS=none
+env.MAIL_FROM=Tidegate <alerts@tidegate.localhost>
+env.SHUTDOWN_DRAIN_MS=0
+role=app
+
+# The web app, from Vite, which reloads it as it changes, and sends the server's addresses on to
+# the server (`vite.config.ts`).
+[web]
+run=pnpm exec vite
+port=auto
+env.PORT=${web.port}
+env.TIDEGATE_SERVER=http://127.0.0.1:${tidegate.port}
+role=app

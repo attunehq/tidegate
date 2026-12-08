@@ -1,0 +1,196 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT b.tenant_id, t.name AS organization, b.id, b.name, b.meter_id,\n                  CASE WHEN b.meter_id IS NULL\n                    THEN ARRAY(SELECT bm.meter_id FROM budget_meters bm\n                               WHERE bm.tenant_id = b.tenant_id AND bm.budget_id = b.id\n                               ORDER BY bm.meter_id)\n                    ELSE ARRAY[b.meter_id]\n                  END AS \"meters!\",\n                  b.limit_quantity, b.app_id, b.environment, b.labels, b.split_by,\n                  b.window_length, b.anchor, b.first_charged_at, b.status,\n                  (SELECT jsonb_agg(jsonb_build_object('kind', a.kind, 'percent', a.percent))\n                   FROM budget_alerts a\n                   WHERE a.tenant_id = b.tenant_id AND a.budget_id = b.id) AS \"alerts!\"\n           FROM budgets b JOIN tenants t ON t.id = b.tenant_id\n           WHERE b.status = 'active' AND t.purged_at IS NULL\n             AND EXISTS (SELECT 1 FROM budget_alerts a\n                         WHERE a.tenant_id = b.tenant_id AND a.budget_id = b.id)\n           ORDER BY b.tenant_id, b.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tenant_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "organization",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tenants",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "meter_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "meter_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "meters!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "limit_quantity",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "limit_quantity"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "app_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "app_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "environment",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "environment"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "labels",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "labels"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "split_by",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "split_by"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "window_length",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "window_length"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "anchor",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "anchor"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "first_charged_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "first_charged_at"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "alerts!",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "8b17988c96754dc684a3ca6f7b40901d5836b3f298b36f3ccede87e1c38768e1"
+}

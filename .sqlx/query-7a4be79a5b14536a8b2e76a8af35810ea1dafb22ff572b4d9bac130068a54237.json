@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH added AS (\n               INSERT INTO person_identities (provider, subject, person_id, created_at)\n               VALUES ($1, $2, $3, $4) ON CONFLICT (provider, subject) DO NOTHING\n               RETURNING person_id\n             )\n             SELECT person_id AS \"person_id!\" FROM added\n             UNION ALL\n             SELECT person_id FROM person_identities WHERE provider = $1 AND subject = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "person_id!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7a4be79a5b14536a8b2e76a8af35810ea1dafb22ff572b4d9bac130068a54237"
+}

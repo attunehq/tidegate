@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE changes SET change = jsonb_set(change, '{subject}', to_jsonb($2::text))\n           WHERE change->>'_tag' = 'Deployment'\n             AND change->>'subject' = $1\n             AND $1 <> $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "86fb9b35b1420a4966b26200410ed422034e6bd8b0b159b39f5496cab6c5beed"
+}

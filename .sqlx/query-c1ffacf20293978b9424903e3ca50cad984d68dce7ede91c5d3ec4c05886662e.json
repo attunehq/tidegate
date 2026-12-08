@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE people p SET name = COALESCE($3, p.name),\n               email = CASE WHEN p.email LIKE $4\n                 AND NOT EXISTS (SELECT FROM people o WHERE o.email = $5 AND o.id <> p.id)\n                 THEN $5 ELSE p.email END\n             FROM person_identities i\n             WHERE i.provider = $1 AND i.subject = $2 AND p.id = i.person_id\n               AND p.google_subject IS DISTINCT FROM $6 || p.id\n             RETURNING p.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "people",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c1ffacf20293978b9424903e3ca50cad984d68dce7ede91c5d3ec4c05886662e"
+}

@@ -1,0 +1,90 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH due AS (\n                 SELECT o.id FROM slack_outbox o\n                 JOIN slack_channels c\n                   ON c.tenant_id = o.tenant_id AND c.workspace_id = o.workspace_id\n                   AND c.channel_id = o.channel_id\n                 WHERE o.sent_at IS NULL AND o.failed_at IS NULL AND o.due_at <= $1\n                   AND c.problem IS NULL\n                 ORDER BY o.due_at, o.id\n                 LIMIT $2\n                 FOR UPDATE OF o SKIP LOCKED\n               )\n               UPDATE slack_outbox o SET attempts = o.attempts + 1, due_at = $1 + $3::bigint\n               FROM due, slack_channels c\n               WHERE o.id = due.id AND c.tenant_id = o.tenant_id\n                 AND c.workspace_id = o.workspace_id AND c.channel_id = o.channel_id\n               RETURNING o.id, o.tenant_id, o.kind, o.attempts, c.webhook, o.payload",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "slack_outbox",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "slack_outbox",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "slack_outbox",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "slack_outbox",
+            "name": "attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "webhook",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "slack_channels",
+            "name": "webhook"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "payload",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "slack_outbox",
+            "name": "payload"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "fbbb40887e19e5470eadd7edcd7416f3c7b94e41bdf0c414f2746b95bad7a88f"
+}

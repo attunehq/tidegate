@@ -1,0 +1,55 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (SELECT name FROM tenants WHERE id = $1) AS organization,\n                  (SELECT email FROM people WHERE id = $2) AS inviter_email,\n                  (SELECT name FROM people WHERE id = $2) AS inviter_name,\n                  count(*) FILTER (WHERE recipient = $3) AS \"to_address!\",\n                  count(*) FILTER (WHERE requested_by = $2) AS \"from_inviter!\"\n           FROM outbox\n           WHERE kind = 'invitation' AND created_at > $4 - $5::bigint",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "organization",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "inviter_email",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "inviter_name",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "to_address!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "from_inviter!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "8b0e634d5fd890eaffbf262a7ed940dc58b2dfd5dd693b667ad01ce8552772c6"
+}

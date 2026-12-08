@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM oauth_clients c WHERE c.created_at <= $1\n             AND NOT EXISTS (SELECT 1 FROM oauth_codes WHERE client_id = c.id)\n             AND NOT EXISTS (SELECT 1 FROM oauth_grants WHERE client_id = c.id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "55d4b9f15425e52d28f63ae64b7fe4d729a0aa27f405540c1f2c23a6c9e626e0"
+}

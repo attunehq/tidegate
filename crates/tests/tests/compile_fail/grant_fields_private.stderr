@@ -1,0 +1,15 @@
+error[E0451]: fields `actor`, `role`, `app`, `environment` and `_capability` of struct `Grant` are private
+  --> tests/compile_fail/grant_fields_private.rs:10:9
+   |
+ 9 |     Grant {
+   |     ----- in this type
+10 |         actor: Actor::person("user_a"),
+   |         ^^^^^ private field
+11 |         role: Role::Person(PersonRole::Admin),
+   |         ^^^^ private field
+12 |         app: None,
+   |         ^^^ private field
+13 |         environment: EnvironmentId::production(),
+   |         ^^^^^^^^^^^ private field
+14 |         _capability: PhantomData,
+   |         ^^^^^^^^^^^ private field

@@ -1,0 +1,67 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH held AS (\n                 SELECT budget_id FROM budget_meters\n                 WHERE tenant_id = $1 AND meter_id = $2 AND price_from = $3\n                 ORDER BY budget_id LIMIT 1\n               ), gone AS (\n                 DELETE FROM prices WHERE tenant_id = $1 AND meter_id = $2 AND starts_at = $3\n                   AND NOT EXISTS (SELECT 1 FROM held)\n                 RETURNING microdollars, units, tier_meters, tier_from, tier_microdollars,\n                           tier_units\n               )\n               SELECT (SELECT budget_id FROM held) AS held,\n                      (SELECT microdollars FROM gone) AS microdollars,\n                      (SELECT units FROM gone) AS units,\n                      (SELECT tier_meters FROM gone) AS tier_meters,\n                      (SELECT tier_from FROM gone) AS tier_from,\n                      (SELECT tier_microdollars FROM gone) AS tier_microdollars,\n                      (SELECT tier_units FROM gone) AS tier_units",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "held",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "microdollars",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "units",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "tier_meters",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "tier_from",
+        "type_info": "Int8Array",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "tier_microdollars",
+        "type_info": "Int8Array",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "tier_units",
+        "type_info": "Int8Array",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "a961c9b40a516fd248ed36710965206eb45cf4f50c448a369728cbe52877387d"
+}

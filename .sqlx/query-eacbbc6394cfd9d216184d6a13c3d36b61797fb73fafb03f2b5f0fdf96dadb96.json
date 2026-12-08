@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_installations SET uninstalled_at = $2\n         WHERE id = $1 AND uninstalled_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "eacbbc6394cfd9d216184d6a13c3d36b61797fb73fafb03f2b5f0fdf96dadb96"
+}

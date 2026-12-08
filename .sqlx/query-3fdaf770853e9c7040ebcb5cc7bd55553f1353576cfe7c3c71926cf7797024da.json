@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT kept_since FROM retention WHERE tenant_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kept_since",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "retention",
+            "name": "kept_since"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "3fdaf770853e9c7040ebcb5cc7bd55553f1353576cfe7c3c71926cf7797024da"
+}

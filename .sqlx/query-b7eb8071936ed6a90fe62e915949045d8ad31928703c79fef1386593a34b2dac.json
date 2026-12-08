@@ -1,0 +1,93 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT i.settings, k.hash,\n                  r.workflow AS \"workflow?\", r.event AS \"event?\", r.actor AS \"actor?\",\n                  d.minutes AS \"minutes?\"\n           FROM github_installations i\n           JOIN api_keys k ON k.tenant_id = i.tenant_id AND k.id = i.key_id\n           LEFT JOIN github_runs r ON r.tenant_id = i.tenant_id AND r.id = $3\n           LEFT JOIN github_durations d\n             ON d.tenant_id = i.tenant_id AND d.installation_id = i.id\n             AND d.repository = $4 AND d.workflow_name = $5 AND d.job = $6\n           WHERE i.tenant_id = $1 AND i.id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "settings",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "github_installations",
+            "name": "settings"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "hash",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "api_keys",
+            "name": "hash"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "workflow?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_runs",
+            "name": "workflow"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "event?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_runs",
+            "name": "event"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "actor?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_runs",
+            "name": "actor"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "minutes?",
+        "type_info": "Int8Array",
+        "origin": {
+          "Table": {
+            "table": "github_durations",
+            "name": "minutes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "b7eb8071936ed6a90fe62e915949045d8ad31928703c79fef1386593a34b2dac"
+}

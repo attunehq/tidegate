@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO slack_outbox\n             (tenant_id, workspace_id, channel_id, payload, kind, created_at, due_at)\n           SELECT p.tenant_id, p.workspace_id, p.channel_id, p.payload, p.kind, $6, $6\n           FROM unnest($1::text[], $2::text[], $3::text[], $4::jsonb[], $5::text[])\n             AS p (tenant_id, workspace_id, channel_id, payload, kind)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "JsonbArray",
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ea3b3733e50b6fa3c4a4a28c2b96e74d7a05821de7b6fb410a4cb804a18f0a24"
+}

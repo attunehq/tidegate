@@ -1,0 +1,20 @@
+name: Report a bug
+description: Something in Tidegate doesn't work the way it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues here are public. Leave out API keys, tokens, and your customers' data. To report a security problem, email [support@tidegate.attune.inc](mailto:support@tidegate.attune.inc) instead.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: Error messages, request ids, screenshots, or anything else that helps us reproduce it.

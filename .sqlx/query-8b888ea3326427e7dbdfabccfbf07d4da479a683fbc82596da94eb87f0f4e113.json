@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tenants (id, name, admins, last_change, defaults) VALUES ($1, $2, 1, 0, $3)\n         ON CONFLICT (id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8b888ea3326427e7dbdfabccfbf07d4da479a683fbc82596da94eb87f0f4e113"
+}

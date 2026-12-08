@@ -1,0 +1,117 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH current AS (\n             SELECT 1 FROM tenants WHERE id = $1 AND last_change = $17 FOR KEY SHARE\n           ), caller AS (\n             SELECT 1 FROM api_keys WHERE tenant_id = $1 AND hash = $2 FOR KEY SHARE\n           ), existing AS (\n             SELECT 1 FROM reservations WHERE tenant_id = $1 AND id = $3\n           ), want AS (\n             SELECT budget_id, meter_id, amount::numeric AS amount\n             FROM unnest($8::text[], $9::text[], $10::text[]) AS c (budget_id, meter_id, amount)\n           ), plan AS (\n             SELECT p.budget_id, p.window_start, p.split, p.unanchored, n.amount,\n                    b.limit_quantity AS lim, b.status\n             FROM unnest($11::text[], $12::bigint[], $13::text[], $14::bool[])\n                  AS p (budget_id, window_start, split, unanchored)\n             JOIN (SELECT budget_id, sum(amount) AS amount FROM want GROUP BY budget_id) n\n               USING (budget_id)\n             JOIN budgets b\n               ON b.tenant_id = $1 AND b.id = p.budget_id AND b.status <> 'archived'\n           ), seen AS (\n             SELECT p.*, coalesce(s.quantity, 0) AS spent\n             FROM plan p LEFT JOIN spend s ON s.tenant_id = $1 AND s.budget_id = p.budget_id\n               AND s.window_start = p.window_start AND s.split = p.split::jsonb\n           ), room AS (\n             SELECT coalesce(bool_and(status = 'active' AND spent::numeric + amount <= lim), true)\n                      AS ok\n             FROM seen\n           ), made AS (\n             INSERT INTO reservations (tenant_id, id, app_id, environment, labels, reserved_at)\n             SELECT $1, $3, $4, $5, $6, $7 FROM current, caller\n             WHERE NOT EXISTS (SELECT 1 FROM existing)\n             ON CONFLICT (tenant_id, id) DO NOTHING\n             RETURNING id\n           ), to_anchor AS (\n             SELECT b.tenant_id, b.id, b.first_charged_at\n             FROM budgets b JOIN plan p ON b.tenant_id = $1 AND b.id = p.budget_id\n             WHERE p.unanchored AND EXISTS (SELECT 1 FROM made) AND (SELECT ok FROM room)\n             ORDER BY b.id COLLATE \"C\" FOR NO KEY UPDATE OF b\n           ), anchored AS (\n             UPDATE budgets b SET first_charged_at = $7\n             FROM to_anchor k\n             WHERE b.tenant_id = k.tenant_id AND b.id = k.id AND k.first_charged_at IS NULL\n             RETURNING b.id, b.first_charged_at\n           ), placed AS (\n             SELECT p.budget_id,\n                    coalesce(a.first_charged_at, k.first_charged_at, p.window_start)\n                      AS window_start,\n                    p.split, p.amount, p.lim\n             FROM plan p\n             LEFT JOIN anchored a ON a.id = p.budget_id\n             LEFT JOIN to_anchor k ON k.id = p.budget_id\n           ), posted AS (\n             INSERT INTO spend AS s (tenant_id, budget_id, window_start, split, quantity)\n             SELECT $1, p.budget_id, p.window_start, p.split::jsonb, p.amount::bigint\n             FROM placed p, made, room\n             WHERE room.ok\n             ORDER BY p.budget_id COLLATE \"C\", p.window_start, p.split::jsonb\n             ON CONFLICT (tenant_id, budget_id, window_start, split) DO UPDATE\n               SET quantity = s.quantity + excluded.quantity\n               WHERE s.quantity::numeric + excluded.quantity\n                 <= (SELECT q.lim FROM placed q WHERE q.budget_id = s.budget_id)\n             RETURNING s.budget_id\n           ), granted AS (\n             SELECT count(*) = (SELECT count(*) FROM plan) AS ok FROM posted\n           ), lines AS (\n             INSERT INTO reservation_lines (tenant_id, reservation_id, meter_id, estimate)\n             SELECT $1, made.id, l.meter_id, l.estimate\n             FROM made, granted, unnest($15::text[], $16::bigint[]) AS l (meter_id, estimate)\n             WHERE granted.ok\n           ), charged AS (\n             INSERT INTO charges\n               (tenant_id, reservation_id, meter_id, budget_id, window_start, split, amount)\n             SELECT $1, made.id, w.meter_id, w.budget_id, p.window_start, p.split::jsonb,\n                    w.amount::bigint\n             FROM made, granted, want w JOIN placed p USING (budget_id)\n             WHERE granted.ok\n           )\n           SELECT EXISTS (SELECT 1 FROM current) AS \"current!\",\n                  (SELECT count(*) FROM caller) AS \"callers!\",\n                  EXISTS (SELECT 1 FROM existing) AS \"existed!\",\n                  (SELECT ok FROM room) AS \"room!\",\n                  (SELECT count(*) FROM made) AS \"made!\",\n                  ARRAY(SELECT budget_id FROM posted ORDER BY budget_id COLLATE \"C\")\n                    AS \"posted!\",\n                  ARRAY(SELECT budget_id FROM placed ORDER BY budget_id COLLATE \"C\")\n                    AS \"budgets!\",\n                  ARRAY(SELECT window_start FROM placed ORDER BY budget_id COLLATE \"C\")\n                    AS \"windows!\",\n                  ARRAY(SELECT status FROM seen ORDER BY budget_id COLLATE \"C\")\n                    AS \"statuses!\",\n                  ARRAY(SELECT lim FROM seen ORDER BY budget_id COLLATE \"C\") AS \"limits!\",\n                  ARRAY(SELECT least(spent, 9007199254740991)::bigint FROM seen\n                        ORDER BY budget_id COLLATE \"C\") AS \"spent!\",\n                  abort_unless(\n                    NOT $18 OR (EXISTS (SELECT 1 FROM made) AND (SELECT ok FROM granted)),\n                    'the reservation was not granted whole'\n                  ) AS \"whole!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "current!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "callers!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "existed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "room!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "made!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "posted!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "budgets!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "windows!",
+        "type_info": "Int8Array",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "statuses!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "limits!",
+        "type_info": "Int8Array",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "spent!",
+        "type_info": "Int8Array",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "whole!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int8",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Int8Array",
+        "TextArray",
+        "BoolArray",
+        "TextArray",
+        "Int8Array",
+        "Int8",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "68f97de222ba8fb25dd652ce23ce8423669538ac1022ec7529c86e7792546032"
+}

@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH defined AS (\n                 INSERT INTO budgets\n                   (tenant_id, id, name, name_key, meter_id, limit_quantity, app_id, environment,\n                    labels, split_by, window_length, anchor, backfill_allowed, reconcile_due,\n                    due_at, reconciled_at)\n                 VALUES ($1, $2, $17, $18, $3, $4, $5, $6, $7, $8, $9, $10,\n                         $10::bigint IS NOT NULL, true, $13::bigint + $14, $13)\n                 ON CONFLICT DO NOTHING\n                 RETURNING id\n               ), counted AS (\n                 INSERT INTO budget_meters (tenant_id, budget_id, meter_id, price_from)\n                 SELECT $1, defined.id, m.meter_id, m.price_from\n                 FROM defined, unnest($11::text[], $12::bigint[]) AS m (meter_id, price_from)\n               ), alerted AS (\n                 INSERT INTO budget_alerts (tenant_id, budget_id, kind, percent)\n                 SELECT $1, defined.id, a.kind, a.percent\n                 FROM defined, unnest($15::text[], $16::integer[]) AS a (kind, percent)\n               )\n               SELECT EXISTS (SELECT 1 FROM defined) AS \"defined!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "defined!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Jsonb",
+        "Int8",
+        "TextArray",
+        "Int8Array",
+        "Int8",
+        "Int8",
+        "TextArray",
+        "Int4Array",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2111fce6fcc1a4a590494905fe2e1ffbb33089f1993b5d1c1ad17cc000cbdd62"
+}

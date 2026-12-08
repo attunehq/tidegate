@@ -1,0 +1,57 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.ord AS \"ord!\", b.status, b.limit_quantity,\n                      coalesce(s.quantity, 0)::text AS \"spent!\"\n               FROM unnest($2::text[], $3::bigint[], $4::text[]) WITH ORDINALITY\n                    AS p (budget_id, window_start, split, ord)\n               JOIN budgets b ON b.tenant_id = $1 AND b.id = p.budget_id\n                 AND b.status <> 'archived'\n               LEFT JOIN spend s ON s.tenant_id = $1 AND s.budget_id = p.budget_id\n                 AND s.window_start = p.window_start AND s.split = p.split::jsonb\n               ORDER BY p.ord",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ord!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "limit_quantity",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "budgets",
+            "name": "limit_quantity"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "spent!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "Int8Array",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "f28a8dfc816f2dbba6e3f85ef5bfd5dff64d1d93b57d03caad201e645dc4e2f8"
+}

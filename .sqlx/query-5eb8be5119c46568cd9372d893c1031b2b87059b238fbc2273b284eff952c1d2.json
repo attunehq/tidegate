@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO outbox\n           (tenant_id, recipient, subject, body, kind, requested_by, created_at, due_at)\n         SELECT m.tenant_id, m.recipient, m.subject, m.body, m.kind, m.requested_by, $7, $7\n         FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])\n           AS m (tenant_id, recipient, subject, body, kind, requested_by)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5eb8be5119c46568cd9372d893c1031b2b87059b238fbc2273b284eff952c1d2"
+}

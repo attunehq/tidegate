@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE changes SET change = jsonb_set(change, '{email}', to_jsonb($2::text))\n           WHERE change->>'_tag' = 'MemberRoleChanged'\n             AND change->>'person' = $1\n             AND change->>'email' IS DISTINCT FROM $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bccc890fa41d192e9ba64154d83ffd2a777c67429ceb9b9cfea3228a7b8fcb9a"
+}

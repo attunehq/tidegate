@@ -1,0 +1,11 @@
+allowBuilds:
+  # The bundler Vite keeps for some transforms: the postinstall verifies its platform binary.
+  esbuild: true
+  # The type checker: the postinstall only rewrites its bin as a shell launcher to skip Node
+  # startup. The Node launcher it keeps execs the same native binary.
+  tsc-rs: false
+
+overrides:
+  # @effect/platform-node accepts any 4.x of its shared half, whose latest needs a newer Effect
+  # than the one pinned here. Keep the two at Effect's version, and raise them together.
+  "@effect/platform-node-shared": 4.0.6

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM outbox WHERE coalesce(sent_at, failed_at) < $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8ed5a96bf9a5b7084e5d7d48cb262e24e1669f3dc2256d23bc0414ac329535d0"
+}

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE slack_outbox\n             SET due_at = coalesce($2, due_at), failed_at = $3, last_error = $4\n             WHERE id = $1 AND sent_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "abc498ab06124bb57910de23a2ae14d1428127e4fbcc4fec9c73a8c94a3faf46"
+}

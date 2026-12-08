@@ -1,0 +1,66 @@
+//! Tidegate's tests: one binary, a module per area. Domain tests are pure; store and server
+//! tests each get a fresh database on the shared Postgres server named by `DATABASE_URL`.
+
+mod support;
+
+mod domain_access;
+mod domain_config;
+mod domain_credentials;
+mod domain_defaults;
+mod domain_ending;
+mod domain_errors;
+mod domain_github;
+mod domain_github_app;
+mod domain_google;
+mod domain_ids;
+mod domain_load;
+mod domain_maps;
+mod domain_model;
+mod domain_num;
+mod domain_oauth;
+mod domain_policy;
+mod domain_rules;
+mod domain_sign_in;
+mod domain_site;
+mod domain_slack;
+mod slack_support;
+mod store_access;
+mod store_accounts;
+mod store_admission;
+mod store_alerts;
+mod store_concurrency;
+mod store_defaults;
+mod store_ending;
+mod store_github_app;
+mod store_invitations;
+mod store_ledger;
+mod store_ledger_fixture;
+mod store_migrations;
+mod store_operating;
+mod store_organizations;
+mod store_pool;
+mod store_reconcile;
+mod store_retention;
+mod store_slack;
+mod store_statements;
+mod store_support;
+mod store_tenants;
+mod store_tiers;
+
+mod server_api;
+mod server_app;
+mod server_cli;
+mod server_github;
+mod server_github_app;
+mod server_github_sign_in;
+mod server_google;
+mod server_http;
+mod server_load;
+mod server_mcp;
+mod server_mcp_store;
+mod server_oauth;
+mod server_openapi;
+mod server_shutdown;
+mod server_sign_in;
+mod server_slack;
+mod server_support;

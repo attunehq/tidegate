@@ -1,0 +1,67 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n                 ARRAY(SELECT id FROM meters WHERE tenant_id = $1 AND id = ANY($2::text[])\n                       ORDER BY id) AS \"known!\",\n                 ($3::text IS NULL\n                  OR EXISTS (SELECT 1 FROM apps WHERE tenant_id = $1 AND id = $3)) AS \"app_known!\",\n                 coalesce(p.meters, '{}') AS \"price_meters!\",\n                 coalesce(p.starts, '{}') AS \"price_starts!\",\n                 coalesce(p.microdollars, '{}') AS \"price_microdollars!\",\n                 coalesce(p.units, '{}') AS \"price_units!\",\n                 coalesce(p.listed, '{}') AS \"price_listed!\"\n               FROM (\n                 SELECT array_agg(meter_id ORDER BY meter_id, starts_at) AS meters,\n                        array_agg(starts_at ORDER BY meter_id, starts_at) AS starts,\n                        array_agg(microdollars ORDER BY meter_id, starts_at) AS microdollars,\n                        array_agg(units ORDER BY meter_id, starts_at) AS units,\n                        array_agg(listed ORDER BY meter_id, starts_at) AS listed\n                 FROM tenant_prices WHERE tenant_id = $1 AND meter_id = ANY($2::text[])\n               ) p",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "known!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "app_known!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "price_meters!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "price_starts!",
+        "type_info": "Int8Array",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "price_microdollars!",
+        "type_info": "Int8Array",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "price_units!",
+        "type_info": "Int8Array",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "price_listed!",
+        "type_info": "BoolArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "bfff3eb222099082ea66a9e1c4cf311237ddcd538403b832d2a043795543ac7d"
+}

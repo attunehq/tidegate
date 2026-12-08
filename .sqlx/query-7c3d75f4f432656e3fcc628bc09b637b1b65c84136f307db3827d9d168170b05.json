@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH installation AS (\n             SELECT tenant_id, id FROM github_installations WHERE id = $1\n           ), job AS (\n             INSERT INTO github_jobs\n               (tenant_id, installation_id, id, run_id, run_attempt, repository, public_repo,\n                workflow_name, name, branch, labels, started_at, completed_at, ran, due_at,\n                seen_at)\n             SELECT tenant_id, id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14\n             FROM installation\n             ON CONFLICT (tenant_id, id) DO UPDATE SET\n               started_at = EXCLUDED.started_at,\n               completed_at = EXCLUDED.completed_at,\n               ran = EXCLUDED.ran,\n               version = github_jobs.version + 1,\n               due_at = EXCLUDED.due_at,\n               seen_at = EXCLUDED.seen_at\n             WHERE github_jobs.completed_at IS NULL AND EXCLUDED.completed_at IS NOT NULL\n             RETURNING tenant_id, installation_id\n           ), timed AS (\n             INSERT INTO github_durations\n               (tenant_id, installation_id, repository, workflow_name, job, minutes, updated_at)\n             SELECT tenant_id, installation_id, $5, $7, $8, ARRAY[$15::bigint], $14 FROM job\n             WHERE $15::bigint > 0\n             ON CONFLICT (tenant_id, installation_id, repository, workflow_name, job)\n             DO UPDATE SET minutes = (ARRAY[$15::bigint] || github_durations.minutes)[1:10],\n                           updated_at = EXCLUDED.updated_at\n           )\n           SELECT EXISTS (SELECT FROM installation) AS \"connected!\",\n                  EXISTS (SELECT FROM job) AS \"changed!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "connected!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "changed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Text",
+        "Bool",
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int8",
+        "Int8",
+        "Bool",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "7c3d75f4f432656e3fcc628bc09b637b1b65c84136f307db3827d9d168170b05"
+}

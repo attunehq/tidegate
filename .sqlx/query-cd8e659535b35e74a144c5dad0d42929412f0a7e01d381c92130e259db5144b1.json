@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT installation_id,\n                      count(*) FILTER (WHERE outcome = 'granted') AS \"granted!\",\n                      count(*) FILTER (WHERE outcome = 'denied') AS \"denied!\",\n                      count(*) FILTER (WHERE outcome = 'covered') AS \"covered!\",\n                      count(*) FILTER (WHERE outcome = 'skipped') AS \"skipped!\",\n                      count(*) FILTER (WHERE due_at IS NULL AND last_error IS NOT NULL) AS \"failed!\"\n               FROM github_jobs\n               WHERE tenant_id = $1 AND seen_at >= $2\n               GROUP BY installation_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "installation_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_jobs",
+            "name": "installation_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "granted!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "denied!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "covered!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "skipped!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "failed!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "cd8e659535b35e74a144c5dad0d42929412f0a7e01d381c92130e259db5144b1"
+}

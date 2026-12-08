@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH next AS (\n               UPDATE tenants SET last_change = last_change + $2 WHERE id = $1\n               RETURNING last_change\n             )\n             INSERT INTO changes (tenant_id, sequence, at, actor, change)\n             SELECT $1, next.last_change - $2 + c.ord, $3, $4, c.change\n             FROM next, jsonb_array_elements($5) WITH ORDINALITY AS c (change, ord)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8",
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "eae51025d50c94910d6560b7bafd40e44ae8cfad1b6c38dade21843722519f67"
+}

@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH pruned AS (\n             DELETE FROM alert_firings\n             WHERE tenant_id = $1 AND budget_id = $2 AND window_start < $3\n           ), inserted AS (\n             INSERT INTO alert_firings\n               (tenant_id, budget_id, kind, percent, window_start, split, limit_quantity,\n                fired_at)\n             SELECT $1, $2, f.kind, f.percent, $4, f.split, $5, $6\n             FROM jsonb_to_recordset($7) AS f (kind text, percent integer, split jsonb)\n             JOIN budgets b\n               ON b.tenant_id = $1 AND b.id = $2 AND b.status = 'active'\n               AND b.limit_quantity = $5\n             JOIN budget_alerts a\n               ON a.tenant_id = $1 AND a.budget_id = $2 AND a.kind = f.kind\n               AND a.percent = f.percent\n             WHERE NOT EXISTS (\n               SELECT 1 FROM alert_firings r\n               WHERE r.tenant_id = $1 AND r.budget_id = $2 AND r.fired_at > $6 - $8::bigint\n             )\n             ON CONFLICT DO NOTHING\n             RETURNING kind, percent, split\n           )\n           SELECT kind, percent, split FROM inserted",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_firings",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "percent",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "alert_firings",
+            "name": "percent"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "split",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "alert_firings",
+            "name": "split"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "a937801d4e98d5d587f4067553e481499d5ba469cb6aed4ebe92fd1a4a7229b1"
+}

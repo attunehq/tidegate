@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH installation AS (\n             SELECT tenant_id, id FROM github_installations WHERE id = $1\n           ), run AS (\n             INSERT INTO github_runs (tenant_id, installation_id, id, workflow, event, actor, seen_at)\n             SELECT tenant_id, id, $2, $3, $4, $5, $6 FROM installation\n             ON CONFLICT (tenant_id, id) DO UPDATE SET seen_at = EXCLUDED.seen_at\n             RETURNING id\n           )\n           SELECT EXISTS (SELECT FROM installation) AS \"connected!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "connected!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "04214657e1bc99f87a6897c786c4348e07c2effb39c25a7a4938114520a6c65c"
+}

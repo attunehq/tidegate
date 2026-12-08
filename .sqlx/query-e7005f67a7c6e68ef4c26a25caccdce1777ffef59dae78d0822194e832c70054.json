@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH post AS (\n                 SELECT tenant_id, workspace_id, channel_id FROM slack_outbox WHERE id = $1\n               ), marked AS (\n                 UPDATE slack_channels c SET problem = $3\n                 FROM post p\n                 WHERE c.tenant_id = p.tenant_id AND c.workspace_id = p.workspace_id\n                   AND c.channel_id = p.channel_id AND c.webhook = $2\n                 RETURNING c.tenant_id, c.workspace_id, c.channel_id\n               ), given_up AS (\n                 UPDATE slack_outbox o\n                 SET failed_at = $4,\n                     last_error = CASE WHEN o.id = $1 THEN $5\n                                       ELSE 'its channel stopped taking posts' END\n                 FROM marked m\n                 WHERE o.tenant_id = m.tenant_id AND o.workspace_id = m.workspace_id\n                   AND o.channel_id = m.channel_id AND o.sent_at IS NULL\n                   AND o.failed_at IS NULL\n                 RETURNING o.id\n               )\n               UPDATE slack_outbox SET failed_at = $4, last_error = $5\n               WHERE id = $1 AND sent_at IS NULL AND failed_at IS NULL\n                 AND NOT EXISTS (SELECT 1 FROM marked)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e7005f67a7c6e68ef4c26a25caccdce1777ffef59dae78d0822194e832c70054"
+}

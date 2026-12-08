@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH both_rows AS (\n                 SELECT person_id, role FROM memberships\n                 WHERE tenant_id = $1 AND person_id IN ($2, $3)\n                 ORDER BY person_id FOR UPDATE\n               ), allowed AS (\n                 SELECT 1 FROM both_rows WHERE person_id = $2 AND role = 'admin'\n               ), target AS (\n                 SELECT role AS before FROM both_rows, allowed WHERE person_id = $3\n               ), counted AS (\n                 UPDATE tenants SET admins = admins - 1 FROM target\n                 WHERE id = $1 AND target.before = 'admin' AND admins > 1\n                 RETURNING 1\n               ), removed AS (\n                 DELETE FROM memberships m USING target\n                 WHERE m.tenant_id = $1 AND m.person_id = $3\n                   AND (target.before <> 'admin' OR EXISTS (SELECT 1 FROM counted))\n                 RETURNING 1\n               )\n               SELECT EXISTS (SELECT 1 FROM allowed) AS \"allowed!\",\n                      (SELECT before FROM target) AS before,\n                      EXISTS (SELECT 1 FROM removed) AS \"removed!\",\n                      (SELECT p.email FROM people p WHERE p.id = $3) AS email",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "allowed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "before",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "removed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "email",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "5258a68814dbf66bba42aeaf6ed31997c914db182b370fbbb838ef0dcf018bc7"
+}

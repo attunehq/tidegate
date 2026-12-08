@@ -1,0 +1,90 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.person_id AS \"person?\", p.email AS \"email?\", m.role AS \"role?\",\n                  m.budget_alerts AS setting,\n                  EXISTS (SELECT 1 FROM person_identities i\n                          WHERE i.person_id = m.person_id) AS \"signed_in!\",\n                  a.address AS \"address?\", (a.confirmed_at IS NOT NULL) AS \"confirmed!\"\n           FROM tenants t\n           LEFT JOIN memberships m ON m.tenant_id = t.id\n           LEFT JOIN people p ON p.id = m.person_id\n           LEFT JOIN alert_addresses a ON a.tenant_id = t.id\n           WHERE t.id = $1\n           ORDER BY p.email",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "person?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "person_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "email?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "people",
+            "name": "email"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "role?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "setting",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "budget_alerts"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "signed_in!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "address?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_addresses",
+            "name": "address"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "confirmed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "5ba7bf0964603da7cfcbfd6c20430a1c4af217cf02ef2559a1f8d8afa346930c"
+}

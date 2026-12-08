@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_jobs SET\n           tries = tries + 1,\n           last_error = $4,\n           lease = NULL,\n           leased_until = NULL,\n           due_at = CASE WHEN version <> $3 THEN $5::bigint ELSE $6 END\n         WHERE tenant_id = $1 AND id = $2 AND lease = $7\n         RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_jobs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8",
+        "Text",
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "496f20a1c6cd524105d67db98f8e710b8d3d5109751de290c22fc0ed2b1c874f"
+}

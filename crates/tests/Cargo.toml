@@ -1,0 +1,61 @@
+[package]
+name = "tidegate-tests"
+description = "Every test of Tidegate's Rust crates, in one test binary."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+autotests = false
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[dev-dependencies]
+aws-lc-rs.workspace = true
+axum.workspace = true
+base64.workspace = true
+jiff.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tidegate-domain.workspace = true
+tidegate-server.workspace = true
+tidegate-store.workspace = true
+# Paused time, so the load gate's tests reach its deadlines at once.
+tokio = { workspace = true, features = ["test-util"] }
+tower.workspace = true
+tracing.workspace = true
+trybuild.workspace = true
+url.workspace = true
+
+# The workspace's lints, with the panicking shortcuts tests rely on allowed: a failed assertion
+# is how a test fails. Cargo can't extend `workspace = true`, so the table is repeated here.
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+struct_field_names = "allow"
+todo = "deny"
+unimplemented = "deny"
+let_underscore_must_use = "deny"
+unused_result_ok = "deny"
+map_err_ignore = "deny"
+wildcard_enum_match_arm = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+unnecessary_wraps = "deny"
+inline_always = "deny"

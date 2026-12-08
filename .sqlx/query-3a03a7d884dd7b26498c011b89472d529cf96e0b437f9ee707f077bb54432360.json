@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO oauth_codes\n               (hash, client_id, tenant_id, person_id, redirect_uri, code_challenge, expires_at)\n             SELECT $1, $2, tenant_id, person_id, $5, $6, $7 FROM memberships\n             WHERE tenant_id = $3 AND person_id = $4\n             RETURNING hash",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "hash",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "oauth_codes",
+            "name": "hash"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3a03a7d884dd7b26498c011b89472d529cf96e0b437f9ee707f077bb54432360"
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO retention (tenant_id, keep_days, set_at)\n         SELECT id, $2, $3 FROM tenants WHERE id = $1\n         ON CONFLICT (tenant_id) DO UPDATE SET keep_days = $2, set_at = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f0204aab6a187c88b1b471d4153d2c69c355dd6f9ef6f58124e39a1538a22a5f"
+}

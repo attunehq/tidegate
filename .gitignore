@@ -1,0 +1,11 @@
+node_modules
+coverage
+*.log
+*.tsbuildinfo
+.DS_Store
+
+# The web app's build.
+dist
+
+# The Rust server's build.
+/target

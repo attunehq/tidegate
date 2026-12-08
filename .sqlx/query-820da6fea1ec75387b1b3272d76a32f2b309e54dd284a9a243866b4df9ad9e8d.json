@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH chosen AS (\n                 SELECT reservation_id, meter_id FROM charges\n                 WHERE tenant_id = $1 AND budget_id = $2\n                 ORDER BY window_start, split, reservation_id, meter_id\n                 LIMIT $3\n                 FOR UPDATE\n               ), gone AS (\n                 DELETE FROM charges c USING chosen\n                 WHERE c.tenant_id = $1 AND c.budget_id = $2\n                   AND c.reservation_id = chosen.reservation_id AND c.meter_id = chosen.meter_id\n                 RETURNING c.window_start, c.split, c.amount\n               ), posted AS (\n                 INSERT INTO spend AS s (tenant_id, budget_id, window_start, split, quantity)\n                 SELECT $1, $2, window_start, split, -sum(amount)::bigint FROM gone\n                 GROUP BY window_start, split\n                 ORDER BY window_start, split\n                 ON CONFLICT (tenant_id, budget_id, window_start, split)\n                   DO UPDATE SET quantity = s.quantity + excluded.quantity\n               )\n               SELECT count(*) AS \"count!\" FROM gone",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "820da6fea1ec75387b1b3272d76a32f2b309e54dd284a9a243866b4df9ad9e8d"
+}

@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM apps WHERE tenant_id = $1 AND id = $2) AS \"app!\",\n                      EXISTS (SELECT 1 FROM reservations WHERE tenant_id = $1 AND app_id = $2)\n                        AS \"spent!\",\n                      EXISTS (SELECT 1 FROM api_keys WHERE tenant_id = $1 AND app_id = $2)\n                        AS \"keys!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "app!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "spent!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "keys!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "ed025aac871856570a9f24b52c66847b1883bbbd22c96b53b5676967e3942bca"
+}

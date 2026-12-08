@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM changes WHERE tenant_id = $1 AND sequence IN (\n               SELECT sequence FROM changes WHERE tenant_id = $1 ORDER BY sequence LIMIT $2\n             )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2fc834616bd7996e0b294bc5fefe626a9568abf48936456a95dfa203947033d2"
+}
