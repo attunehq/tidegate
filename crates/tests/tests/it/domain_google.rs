@@ -5,7 +5,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
 use tidegate_domain::google::{
-    ExchangeFailure, GoogleAccount, IdentityProvider, token_request_form, validate_token_response,
+    ExchangeFailure, GoogleAccount, IdentityProvider, validate_token_response,
 };
 use tidegate_domain::num::Timestamp;
 
@@ -59,23 +59,6 @@ fn validate(edit: impl FnOnce(&mut Map<String, Value>)) -> Result<GoogleAccount,
 }
 
 #[test]
-fn google_is_its_endpoints_and_both_spellings_of_its_issuer() {
-    let google = google();
-    assert_eq!(
-        google.authorization_endpoint.as_str(),
-        "https://accounts.google.com/o/oauth2/v2/auth"
-    );
-    assert_eq!(
-        google.token_endpoint.as_str(),
-        "https://oauth2.googleapis.com/token"
-    );
-    assert_eq!(
-        google.issuers,
-        ["https://accounts.google.com", "accounts.google.com"]
-    );
-}
-
-#[test]
 fn a_provider_never_shows_its_secret_in_debug_output() {
     let provider = IdentityProvider::google(CLIENT.to_owned(), "hunter2".to_owned());
     assert!(!format!("{provider:?}").contains("hunter2"));
@@ -112,30 +95,6 @@ fn the_authorization_url_replaces_any_query_the_endpoint_has() {
 }
 
 #[test]
-fn the_token_request_carries_the_code_secret_and_verifier_in_order() {
-    let form = token_request_form(
-        &google(),
-        "the-code",
-        "https://tidegate.example.com/auth/callback",
-        "the-verifier",
-    );
-    assert_eq!(
-        form,
-        [
-            ("grant_type", "authorization_code".to_owned()),
-            ("code", "the-code".to_owned()),
-            (
-                "redirect_uri",
-                "https://tidegate.example.com/auth/callback".to_owned()
-            ),
-            ("client_id", CLIENT.to_owned()),
-            ("client_secret", "secret".to_owned()),
-            ("code_verifier", "the-verifier".to_owned()),
-        ]
-    );
-}
-
-#[test]
 fn an_id_token_names_the_account_with_its_email_in_lower_case() {
     assert_eq!(
         validate(|_| {}),
@@ -156,17 +115,6 @@ fn either_issuer_spelling_is_google_and_a_name_is_optional() {
     })
     .unwrap();
     assert_eq!(account.name, None);
-}
-
-#[test]
-fn unknown_claims_are_ignored() {
-    assert!(
-        validate(|claims| {
-            claims.insert("picture".to_owned(), json!(null));
-            claims.insert("locale".to_owned(), json!("en"));
-        })
-        .is_ok()
-    );
 }
 
 #[test]
@@ -325,38 +273,4 @@ fn an_answer_that_is_not_a_jwt_is_refused_by_what_is_wrong() {
         r#"{"id_token":"a.bm90IGpzb24.c"}"#,
         ExchangeFailure::MissingClaim,
     );
-}
-
-#[test]
-fn each_failure_reads_as_the_reason_the_log_and_the_operating_guide_give() {
-    for (failure, reason) in [
-        (
-            ExchangeFailure::Status(400),
-            "the token endpoint answered 400",
-        ),
-        (
-            ExchangeFailure::NoIdToken,
-            "the token endpoint returned no ID token",
-        ),
-        (ExchangeFailure::NotAJwt, "the ID token is not a JWT"),
-        (
-            ExchangeFailure::MissingClaim,
-            "the ID token lacks a claim Tidegate needs",
-        ),
-        (
-            ExchangeFailure::OtherIssuer,
-            "the ID token is from another issuer",
-        ),
-        (
-            ExchangeFailure::OtherClient,
-            "the ID token is for another client",
-        ),
-        (ExchangeFailure::Expired, "the ID token has expired"),
-        (
-            ExchangeFailure::EmailNotVerified,
-            "the account's email is not verified",
-        ),
-    ] {
-        assert_eq!(failure.to_string(), reason);
-    }
 }

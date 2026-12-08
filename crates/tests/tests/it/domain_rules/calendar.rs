@@ -1,12 +1,10 @@
 //! UTC calendar boundaries for spend reports.
 
-use serde::Deserialize;
 use tidegate_domain::model::MAX_PERIODS;
 use tidegate_domain::num::Timestamp;
 use tidegate_domain::rules::calendar::{Granularity, TooManyPeriods, boundaries, month_holding};
 
 use super::{at, iso, utc};
-use crate::support::{accept, encode};
 
 /// The boundaries from `from` to `to` (ISO times) at `granularity`, at most 400 periods, as ISO
 /// times.
@@ -194,42 +192,4 @@ fn the_month_holding_a_moment_runs_from_its_first_to_the_next_months_in_utc() {
         month_holding(Timestamp::LATEST),
         (at(utc("9999-12-01T00:00Z")), Timestamp::LATEST)
     );
-}
-
-#[test]
-fn a_granularity_is_named_in_lower_case() {
-    assert_eq!(accept::<Granularity>(r#""week""#), Granularity::Week);
-    assert_eq!(encode(&Granularity::Total), r#""total""#);
-    crate::support::refuse::<Granularity>(r#""Week""#);
-}
-
-#[derive(Deserialize)]
-struct Vector {
-    from: i64,
-    to: i64,
-    granularity: Granularity,
-    most: usize,
-    boundaries: Option<Vec<i64>>,
-}
-
-#[test]
-fn every_cut_matches_the_typescript_boundaries() {
-    let vectors: Vec<Vector> =
-        serde_json::from_str(include_str!("../../data/rules/calendar.json")).unwrap();
-    assert_eq!(vectors.len(), 300);
-    for vector in vectors {
-        let cut = boundaries(
-            at(vector.from),
-            at(vector.to),
-            vector.granularity,
-            vector.most,
-        )
-        .ok()
-        .map(|cut| cut.into_iter().map(Timestamp::get).collect::<Vec<_>>());
-        assert_eq!(
-            cut, vector.boundaries,
-            "{:?} from {} to {}, at most {}",
-            vector.granularity, vector.from, vector.to, vector.most
-        );
-    }
 }

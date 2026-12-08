@@ -1,11 +1,5 @@
 //! The ledger's pure rules: windows, prices and costs, splits, budget state and spend
 //! report arithmetic, calendar periods, and history pages.
-//!
-//! The vectors come from the TypeScript tests (`src/windows.test.ts`, `src/prices.test.ts`,
-//! `src/calendar.test.ts`, and the deleted TypeScript server's ledger tests). The files under
-//! `tests/data/rules/` were made by running the TypeScript `windowAt`, `cost`, and `boundaries`
-//! over seeded random inputs (a throwaway script, outside the repository), so the Rust rules are
-//! checked against the very functions they replace.
 
 mod alerts;
 mod budget;

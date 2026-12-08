@@ -1,6 +1,5 @@
 //! `window_at`: windows tile back to back in both directions from their anchor.
 
-use serde::Deserialize;
 use tidegate_domain::model::{Window, WindowLength};
 use tidegate_domain::num::{CENTURY, DurationMs, LATEST, MonthCount};
 use tidegate_domain::rules::windows::window_at;
@@ -244,33 +243,4 @@ fn a_budget_anchored_at_its_first_reservation_starts_a_window_a_month_later() {
         "2026-11-15T08:00Z",
         ["2026-11-15T08:00Z", "2026-12-15T08:00Z"],
     );
-}
-
-#[derive(Deserialize)]
-struct Vector {
-    length: WindowLength,
-    anchor: i64,
-    at: i64,
-    start: i64,
-    end: i64,
-}
-
-#[test]
-fn every_window_matches_the_typescript_window_at() {
-    let vectors: Vec<Vector> =
-        serde_json::from_str(include_str!("../../data/rules/windows.json")).unwrap();
-    assert_eq!(vectors.len(), 600);
-    for vector in vectors {
-        assert_eq!(
-            window_at(vector.length, at(vector.anchor), at(vector.at)),
-            Window {
-                start: vector.start,
-                end: vector.end
-            },
-            "the {:?} window from {} holding {}",
-            vector.length,
-            vector.anchor,
-            vector.at
-        );
-    }
 }

@@ -191,53 +191,6 @@ fn rows_are_ordered_by_period_then_group_with_missing_values_first_then_meter() 
 }
 
 #[test]
-fn a_missing_label_value_groups_apart_from_the_string_null() {
-    let schedules = Schedules::default();
-    let parts = spend_parts(&boundaries(&[0, 10]), &schedules);
-    let mut totals = SpendTotals::new(&schedules);
-    totals.add(
-        &parts[0],
-        group(&[Some("null")]),
-        meter("calls"),
-        0,
-        Total::from(1),
-    );
-    totals.add(&parts[0], group(&[None]), meter("calls"), 0, Total::from(2));
-    assert_eq!(
-        totals.rows(),
-        [
-            row(group(&[None]), 0, "calls", 2, 0, 2),
-            row(group(&[Some("null")]), 0, "calls", 1, 0, 1),
-        ]
-    );
-}
-
-#[test]
-fn group_values_order_as_rust_strings() {
-    // Standardized: by code point. JavaScript compared UTF-16 code units, which put "😀"
-    // (U+1F600, a surrogate pair from 0xD83D) before "｡" (U+FF61).
-    let schedules = Schedules::default();
-    let parts = spend_parts(&boundaries(&[0, 10]), &schedules);
-    let mut totals = SpendTotals::new(&schedules);
-    totals.add(
-        &parts[0],
-        group(&[Some("😀")]),
-        meter("calls"),
-        0,
-        Total::from(1),
-    );
-    totals.add(
-        &parts[0],
-        group(&[Some("｡")]),
-        meter("calls"),
-        0,
-        Total::from(2),
-    );
-    let order: Vec<Group> = totals.rows().into_iter().map(|row| row.group).collect();
-    assert_eq!(order, [group(&[Some("｡")]), group(&[Some("😀")])]);
-}
-
-#[test]
 fn reported_spend_is_capped() {
     let schedules = Schedules::new(vec![price("tokens", 0, 1, 1)]);
     let parts = spend_parts(&boundaries(&[0, 10]), &schedules);

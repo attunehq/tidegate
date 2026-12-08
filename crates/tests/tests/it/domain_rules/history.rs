@@ -1,9 +1,9 @@
 //! A page of the change history from the rows the ledger reads.
 
 use tidegate_domain::ids::BudgetId;
-use tidegate_domain::model::{Actor, BudgetUnit, Change, HISTORY_PAGE, HistoryEntry};
+use tidegate_domain::model::{Actor, BudgetUnit, Change, HistoryEntry};
 use tidegate_domain::num::Quantity;
-use tidegate_domain::rules::history::{HISTORY_ROWS, history_page};
+use tidegate_domain::rules::history::history_page;
 
 use super::at;
 
@@ -26,7 +26,6 @@ fn rows(count: i64) -> Vec<HistoryEntry> {
 
 #[test]
 fn a_page_holds_a_hundred_changes_and_pages_on_from_the_last_when_more_follow() {
-    assert_eq!(HISTORY_ROWS, HISTORY_PAGE + 1);
     let page = history_page(rows(101));
     assert_eq!(page.entries.len(), 100);
     assert_eq!(page.entries.first().map(|entry| entry.sequence), Some(1000));

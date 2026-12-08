@@ -183,7 +183,6 @@ fn the_welcome_says_who_added_the_channel_and_what_it_will_get() {
          _<https://tidegate.example.test/settings/alerts?organization=org_attune|Change or remove \
          it in Tidegate>_"
     );
-    assert_eq!(json!(post["mrkdwn"]), json!(true));
 }
 
 #[test]

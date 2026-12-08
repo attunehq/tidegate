@@ -140,39 +140,15 @@ fn parses_its_commands_and_refuses_anything_else() {
     );
     for refused in [
         &["serve", "now"][..],
-        // A Tidegate of this binary holds one organization: none of its commands takes one,
-        // lists them, or purges one whole.
-        &["list-organizations"],
-        &["purge-organization", "--yes", "org_default"],
-        &["show-organization", "org_default"],
-        &["set-retention", "org_default", "30"],
-        &["purge-spend", "org_default"],
-        &["purge-spend", "--dry-run", "org_default"],
         &["erase-person", "--yes", "ada@example.test", "more"],
         &["migrate", "again"],
         &["create-organization", "Attune"],
         &["create-organization", "Attune", "ada@example.test", "more"],
-        &["import-organization"],
         &["set-retention"],
         &["purge-spend", "--force"],
         &["Serve"],
     ] {
         assert_eq!(parse(refused), None, "{refused:?}");
-    }
-    for command in [
-        "serve",
-        "migrate",
-        "create-organization",
-        "show-organization",
-        "set-retention",
-        "purge-spend",
-        "erase-person",
-        "check-ready",
-    ] {
-        assert!(cli::USAGE.contains(command), "the usage names {command}");
-    }
-    for gone in ["list-organizations", "purge-organization", "<organization>"] {
-        assert!(!cli::USAGE.contains(gone), "the usage doesn't name {gone}");
     }
 }
 

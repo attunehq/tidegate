@@ -170,12 +170,6 @@ pub async fn new_organization(pool: &PgPool) -> TenantId {
     .await
 }
 
-/// [`new_organization`], in a database whose schema is older than version 6, whose
-/// organizations had no admin count or last change, which version 6 fills in.
-pub async fn new_organization_before_version_6(pool: &PgPool) -> TenantId {
-    organization(pool, "INSERT INTO tenants (id, name) VALUES ($1, 'Test')").await
-}
-
 /// A new organization made by `insert`, with the admin and the member in it.
 async fn organization(pool: &PgPool, insert: &'static str) -> TenantId {
     let suffix: u64 = rand::rng().random();

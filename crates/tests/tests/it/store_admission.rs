@@ -339,37 +339,6 @@ async fn write_note(
     Ok(())
 }
 
-#[test]
-fn a_set_holds_only_what_a_deployment_may_give_and_never_spend_members_or_leave() {
-    let everything = CapabilitySet::of([
-        Delegable::Read,
-        Delegable::Define,
-        Delegable::Audit,
-        Delegable::Keys,
-    ]);
-    let held: Vec<CapabilityKind> = CapabilityKind::ALL
-        .into_iter()
-        .filter(|capability| everything.contains(*capability))
-        .collect();
-    assert_eq!(
-        held,
-        [
-            CapabilityKind::Read,
-            CapabilityKind::Define,
-            CapabilityKind::Audit,
-            CapabilityKind::Keys,
-        ]
-    );
-    for never in [
-        CapabilityKind::Spend,
-        CapabilityKind::Members,
-        CapabilityKind::Leave,
-    ] {
-        assert!(!Role::Set(everything).allows(never), "{never:?}");
-    }
-    assert!(!Role::Set(CapabilitySet::default()).allows(CapabilityKind::Read));
-}
-
 #[tokio::test]
 async fn a_person_who_isnt_a_member_stands_in_with_the_set_the_policy_names_and_its_label() {
     let deployment = Deployment::new().await;

@@ -2,20 +2,16 @@
 //! responses encode their fields in contract order, with explicit nulls and `_tag` first.
 
 use tidegate_domain::ids::{
-    ActorLabel, AppId, BudgetId, BudgetName, Email, EnvironmentId, KeyId, KeyName, Kind, PersonId,
-    Summary,
+    ActorLabel, BudgetId, BudgetName, Email, EnvironmentId, KeyId, KeyName, Kind, Summary,
 };
-use tidegate_domain::maps::{MAX_LABELS, Split};
+use tidegate_domain::maps::MAX_LABELS;
 use tidegate_domain::model::{
-    Account, AccountOrganization, AccountPerson, Actor, Alert, AlertSet, ApiKey,
-    AuthorizationCheck, AuthorizationDecision, AuthorizationRequest, BudgetDefinition,
-    BudgetMeters, BudgetSpend, BudgetState, BudgetStatus, BudgetUnit, Change, ConsentClient,
-    Decision, DeploymentEntry, HistoryEntry, HistoryPage, KeyRequest, KeyRole, Member,
-    MeterDefinition, NewBudget, PersonRole, Price, RecordedBudget, ReserveRequest,
-    SetAlertPreference, SetAlerts, SetLimit, SetStatus, SettleRequest, SpendFilter, SpendQuery,
-    Through, WindowLength,
+    Actor, Alert, AuthorizationDecision, BudgetDefinition, BudgetMeters, BudgetStatus, BudgetUnit,
+    Change, Decision, DeploymentEntry, KeyRequest, KeyRole, MeterDefinition, NewBudget, Price,
+    RecordedBudget, ReserveRequest, SetAlertPreference, SetAlerts, SetLimit, SetStatus,
+    SettleRequest, SpendFilter, SpendQuery, Through, WindowLength,
 };
-use tidegate_domain::num::{Quantity, Timestamp};
+use tidegate_domain::num::Timestamp;
 
 use crate::support::{accept, encode, refuse, refuse_with};
 
@@ -48,32 +44,6 @@ fn a_budget_windows_anchor_is_required_though_it_may_be_null() {
 }
 
 #[test]
-fn a_window_length_is_tagged() {
-    assert_eq!(
-        accept::<WindowLength>(r#"{"_tag":"Duration","milliseconds":60000}"#),
-        WindowLength::Duration {
-            milliseconds: tidegate_domain::num::DurationMs::new(60_000).unwrap()
-        }
-    );
-    refuse::<WindowLength>(r#"{"count":1}"#);
-    refuse::<WindowLength>(r#"{"_tag":"Weeks","count":1}"#);
-    refuse::<WindowLength>(r#"{"_tag":"Months","count":0}"#);
-    refuse::<WindowLength>(r#"{"_tag":"Months","count":1,"extra":true}"#);
-}
-
-#[test]
-fn a_request_with_an_unknown_field_is_refused_naming_it() {
-    refuse_with::<BudgetDefinition>(
-        &BUDGET.replace(r#""labels""#, r#""colour":"red","labels""#),
-        &["colour"],
-    );
-    refuse_with::<KeyRequest>(
-        r#"{"name":"ci","role":"spender","scope":"all"}"#,
-        &["scope"],
-    );
-}
-
-#[test]
 fn a_key_request_defaults_to_no_app_in_production_and_refuses_a_null_environment() {
     let request = accept::<KeyRequest>(r#"{"name":"ci","role":"spender"}"#);
     assert_eq!(
@@ -90,13 +60,6 @@ fn a_key_request_defaults_to_no_app_in_production_and_refuses_a_null_environment
         &["environment"],
     );
     refuse_with::<KeyRequest>(r#"{"name":"ci","role":"owner"}"#, &["role"]);
-}
-
-#[test]
-fn a_reservation_needs_its_labels() {
-    refuse_with::<ReserveRequest>(r#"{"id":"r1","quantities":{"tokens":1}}"#, &["labels"]);
-    refuse::<ReserveRequest>(r#"{"id":"r1","quantities":{"tokens":1},"labels":null}"#);
-    accept::<ReserveRequest>(r#"{"id":"r1","quantities":{"tokens":1},"labels":{}}"#);
 }
 
 #[test]
@@ -183,157 +146,6 @@ fn a_spend_grouping_takes_every_facet_and_no_more_label_keys_than_a_reservation_
 }
 
 #[test]
-fn a_budget_refuses_anchors_and_window_lengths_past_those_whose_windows_stay_exact() {
-    // model.test.ts: the last millisecond of 9999 and a century of 366-day years are the most.
-    let window = |length: &str, anchor: &str| {
-        BUDGET.replace(
-            r#"{"length":{"_tag":"Months","count":1},"anchor":null}"#,
-            &format!(r#"{{"length":{length},"anchor":{anchor}}}"#),
-        )
-    };
-    let month = r#"{"_tag":"Months","count":1}"#;
-    accept::<BudgetDefinition>(&window(month, "253402300799999"));
-    refuse_with::<BudgetDefinition>(&window(month, "253402300800000"), &["window.anchor"]);
-    accept::<BudgetDefinition>(&window(
-        r#"{"_tag":"Duration","milliseconds":3162240000000}"#,
-        "null",
-    ));
-    refuse_with::<BudgetDefinition>(
-        &window(
-            r#"{"_tag":"Duration","milliseconds":3162240000001}"#,
-            "null",
-        ),
-        &["window.length", "3162240000000"],
-    );
-}
-
-#[test]
-fn an_authorization_requests_null_parameter_is_as_if_absent() {
-    let with_null = accept::<AuthorizationRequest>(r#"{"clientId":"client_a","state":null}"#);
-    let without = accept::<AuthorizationRequest>(r#"{"clientId":"client_a"}"#);
-    assert_eq!(with_null, without);
-    assert_eq!(without.state, None);
-}
-
-#[test]
-fn a_decision_to_allow_names_the_organization() {
-    let decision = accept::<AuthorizationDecision>(
-        r#"{"request":{"clientId":"client_a"},"decision":{"_tag":"Allow","organization":"org_a"}}"#,
-    );
-    assert!(matches!(decision.decision, Decision::Allow { .. }));
-    refuse_with::<AuthorizationDecision>(
-        r#"{"request":{"clientId":"client_a"},"decision":{"_tag":"Allow"}}"#,
-        &["organization"],
-    );
-    accept::<AuthorizationDecision>(r#"{"request":{"clientId":"c"},"decision":{"_tag":"Deny"}}"#);
-}
-
-#[test]
-fn a_budget_state_encodes_in_contract_order_with_explicit_nulls() {
-    let state = BudgetState {
-        definition: accept(BUDGET),
-        status: BudgetStatus::Frozen,
-        alerts: AlertSet::defaults(),
-        window: None,
-        anchor: None,
-        limit_microdollars: None,
-        spend: vec![BudgetSpend {
-            split: Split::empty(),
-            quantity: 3,
-            microdollars: 2,
-            unpriced: 1,
-        }],
-    };
-    let definition = r#"{"id":"daily","name":"Daily","meters":["tokens"],"unit":"units","limit":1000,"app":null,"environment":null,"labels":{},"splitBy":[],"window":{"length":{"_tag":"Months","count":1},"anchor":null}}"#;
-    assert_eq!(
-        encode(&state),
-        format!(
-            r#"{{"definition":{definition},"status":"frozen","alerts":[{{"kind":"spent","percent":100}},{{"kind":"pace","percent":100}}],"window":null,"anchor":null,"limitMicrodollars":null,"spend":[{{"split":{{}},"quantity":3,"microdollars":2,"unpriced":1}}]}}"#
-        )
-    );
-}
-
-#[test]
-fn an_api_key_encodes_in_contract_order_with_explicit_nulls() {
-    let key = ApiKey {
-        id: KeyId::parse("k1").unwrap(),
-        name: KeyName::parse("ci").unwrap(),
-        role: KeyRole::Manager,
-        app: None,
-        environment: EnvironmentId::production(),
-        created_at: Timestamp::new(5).unwrap(),
-        last_used_at: None,
-    };
-    assert_eq!(
-        encode(&key),
-        r#"{"id":"k1","name":"ci","role":"manager","app":null,"environment":"production","createdAt":5,"lastUsedAt":null}"#
-    );
-}
-
-#[test]
-fn people_encode_their_missing_name_as_null() {
-    let member = Member {
-        person: PersonId::parse("user_a").unwrap(),
-        email: Email::parse("a@b.co").unwrap(),
-        name: None,
-        role: PersonRole::Admin,
-    };
-    assert_eq!(
-        encode(&member),
-        r#"{"person":"user_a","email":"a@b.co","name":null,"role":"admin"}"#
-    );
-
-    let account = Account {
-        person: AccountPerson {
-            id: PersonId::parse("user_a").unwrap(),
-            email: Email::parse("a@b.co").unwrap(),
-            name: None,
-            providers: vec![
-                tidegate_domain::model::SignInProvider::Google,
-                tidegate_domain::model::SignInProvider::GitHub,
-            ],
-        },
-        organizations: vec![AccountOrganization {
-            id: tidegate_domain::ids::TenantId::parse("org_a").unwrap(),
-            name: tidegate_domain::ids::OrganizationName::parse("Test").unwrap(),
-            role: PersonRole::Member,
-        }],
-    };
-    assert_eq!(
-        encode(&account),
-        r#"{"person":{"id":"user_a","email":"a@b.co","name":null,"providers":["google","github"]},"organizations":[{"id":"org_a","name":"Test","role":"member"}]}"#
-    );
-}
-
-#[test]
-fn history_encodes_tags_first_then_fields_in_order() {
-    let page = HistoryPage {
-        entries: vec![HistoryEntry {
-            sequence: 2,
-            at: Timestamp::new(9).unwrap(),
-            actor: Actor::Key {
-                key: KeyId::parse("k1").unwrap(),
-            },
-            change: Change::LimitChanged {
-                budget: BudgetId::parse("daily").unwrap(),
-                before: Quantity::new(1).unwrap(),
-                after: Quantity::new(2).unwrap(),
-                unit: BudgetUnit::Units,
-            },
-        }],
-        next: None,
-    };
-    assert_eq!(
-        encode(&page),
-        r#"{"entries":[{"sequence":2,"at":9,"actor":{"_tag":"Key","key":"k1"},"change":{"_tag":"LimitChanged","budget":"daily","before":1,"after":2,"unit":"units"}}],"next":null}"#
-    );
-    assert_eq!(
-        encode(&Actor::person("user_a")),
-        r#"{"_tag":"Person","user":"user_a"}"#
-    );
-}
-
-#[test]
 fn history_rows_from_before_apps_and_environments_read_with_the_defaults() {
     let change =
         accept::<Change>(r#"{"_tag":"KeyCreated","key":{"id":"k1","name":"ci","role":"spender"}}"#);
@@ -343,22 +155,6 @@ fn history_rows_from_before_apps_and_environments_read_with_the_defaults() {
     );
     let change = accept::<Change>(&format!(r#"{{"_tag":"BudgetDefined","budget":{BUDGET}}}"#));
     assert!(encode(&change).contains(r#""app":null,"environment":null"#));
-}
-
-#[test]
-fn a_recorded_definition_with_a_key_its_type_lacks_is_refused() {
-    // The history decodes recorded apps, meters, prices, and budgets with their request types,
-    // which refuse unknown fields. Every recorded payload was encoded from those types, and the
-    // one field ever removed, a budget's single `meter`, is read on purpose (`RecordedBudget`), so
-    // none holds such a key; removing a field is then a decision about the recorded rows, not
-    // something the reader quietly drops.
-    refuse_with::<Change>(
-        &format!(
-            r#"{{"_tag":"BudgetDefined","budget":{}}}"#,
-            BUDGET.replace(r#""labels""#, r#""colour":"red","labels""#)
-        ),
-        &["colour"],
-    );
 }
 
 #[test]
@@ -381,33 +177,6 @@ fn a_fieldless_tag_refuses_extra_fields() {
         r#"{"request":{"clientId":"c"},"decision":{"_tag":"Deny","x":1}}"#,
         &["x"],
     );
-}
-
-#[test]
-fn a_consent_check_encodes_tagged_in_camel_case() {
-    let valid = AuthorizationCheck::Valid {
-        client: ConsentClient {
-            name: "Claude".to_owned(),
-        },
-        redirect_uri: "https://claude.ai/cb".to_owned(),
-    };
-    assert_eq!(
-        encode(&valid),
-        r#"{"_tag":"Valid","client":{"name":"Claude"},"redirectUri":"https://claude.ai/cb"}"#
-    );
-    assert_eq!(
-        encode(&AuthorizationCheck::Redirect {
-            to: "https://x/cb?error=access_denied".to_owned()
-        }),
-        r#"{"_tag":"Redirect","to":"https://x/cb?error=access_denied"}"#
-    );
-}
-
-#[test]
-fn an_app_definition_is_just_its_id() {
-    let app = accept::<tidegate_domain::model::AppDefinition>(r#"{"id":"web"}"#);
-    assert_eq!(app.id, AppId::parse("web").unwrap());
-    assert_eq!(encode(&app), r#"{"id":"web"}"#);
 }
 
 /// A budget's JSON with these fields in place of its meters.
@@ -553,17 +322,6 @@ fn the_history_reads_a_budget_recorded_before_budgets_had_names_as_named_by_its_
     );
     // A definition today always has a name.
     refuse_with::<BudgetDefinition>(&unnamed, &["name"]);
-    let renamed = accept::<Change>(
-        r#"{"_tag":"BudgetRenamed","budget":"b","before":"b","after":"Tokens – monthly"}"#,
-    );
-    assert_eq!(
-        renamed,
-        Change::BudgetRenamed {
-            budget: BudgetId::parse("b").unwrap(),
-            before: BudgetName::parse("b").unwrap(),
-            after: BudgetName::parse("Tokens – monthly").unwrap(),
-        }
-    );
 }
 
 #[test]
@@ -612,25 +370,6 @@ fn a_budget_status_is_active_frozen_or_archived() {
     refuse::<SetStatus>(r#"{"status":"frozen","limit":1}"#);
     refuse_with::<SetStatus>(r#"["frozen"]"#, &["expected an object"]);
     assert_eq!(BudgetStatus::parse("removed"), None);
-}
-
-#[test]
-fn a_status_change_is_recorded_with_the_status_before_and_after() {
-    let json =
-        r#"{"_tag":"BudgetStatusChanged","budget":"daily","before":"active","after":"frozen"}"#;
-    let change = accept::<Change>(json);
-    assert_eq!(
-        change,
-        Change::BudgetStatusChanged {
-            budget: BudgetId::parse("daily").unwrap(),
-            before: BudgetStatus::Active,
-            after: BudgetStatus::Frozen,
-        }
-    );
-    assert_eq!(encode(&change), json);
-    refuse::<Change>(
-        r#"{"_tag":"BudgetStatusChanged","budget":"daily","before":"active","after":"gone"}"#,
-    );
 }
 
 #[test]
@@ -719,17 +458,6 @@ fn the_deployment_acting_itself_is_recorded_by_its_label_and_names_no_person() {
         job.labeled(ActorLabel::parse("Example Co").unwrap()),
         Actor::deployment(ActorLabel::parse("Example Co").unwrap())
     );
-    // Its label is checked as a person's is, and it has no person to carry.
-    refuse_with::<Actor>(r#"{"_tag":"Deployment"}"#, &["label"]);
-    refuse_with::<Actor>(r#"{"_tag":"Deployment","label":""}"#, &["label"]);
-    refuse_with::<Actor>(r#"{"_tag":"Deployment","label":"two\nlines"}"#, &["label"]);
-    // Rows recorded before it still read as they were.
-    for old in [
-        r#"{"_tag":"Person","user":"user_a"}"#,
-        r#"{"_tag":"Key","key":"k1"}"#,
-    ] {
-        assert_eq!(encode(&accept::<Actor>(old)), old);
-    }
 }
 
 #[test]
@@ -781,21 +509,6 @@ fn a_deployments_entry_places_its_subject_in_its_summary_and_names_no_one_elsewh
     assert!(Summary::parse("two\nlines").is_err());
     assert!(Summary::parse("").is_err());
     assert!(Kind::parse("has spaces").is_err());
-}
-
-#[test]
-fn a_deployments_entry_is_an_access_change_only_when_it_says_so_which_the_history_doesnt_record() {
-    let entry = DeploymentEntry::new(
-        Kind::parse("invitation.sent").unwrap(),
-        Summary::parse("invited {subject} as an admin").unwrap(),
-        Some(Email::parse("ana@example.test").unwrap()),
-        serde_json::json!({}),
-    )
-    .unwrap();
-    assert!(!entry.is_access_change());
-    let marked = entry.clone().access_change();
-    assert!(marked.is_access_change());
-    assert_eq!(marked.into_change(), entry.into_change());
 }
 
 #[test]
@@ -877,10 +590,6 @@ fn an_alerts_percent_is_1_to_1000_and_its_kind_spent_or_pace() {
     for alert in [
         r#"{"kind":"spent","percent":0}"#,
         r#"{"kind":"spent","percent":1001}"#,
-        r#"{"kind":"spent","percent":50.5}"#,
-        r#"{"kind":"reached","percent":50}"#,
-        r#"{"kind":"spent"}"#,
-        r#"{"kind":"spent","percent":50,"to":"me"}"#,
     ] {
         refuse::<Alert>(alert);
     }

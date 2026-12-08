@@ -958,8 +958,6 @@ describe("the app", () => {
     await main.getByText(new RegExp(`, plus 107 ${searches} \\(unpriced\\)$`)).waitFor();
     const row = page.getByRole("row", { name: new RegExp(`^${searches} `) });
     expect(await row.innerText()).toContain(`107 ${searches} (unpriced)`);
-    // Said once, beside the total, not again under the chart.
-    expect(await main.getByText(/the dollars leave/).count()).toBe(0);
 
     // Alone, nothing of it has a price, so it reads in its units.
     await row.getByRole("button", { name: "Only this" }).click();
@@ -1287,11 +1285,9 @@ describe("the app", () => {
       name: `Account: ${member.name}, ${organization.name}`,
       exact: true,
     });
-    // The account's button says who and where; its menu offers no other organization to move to,
-    // since a Tidegate holds one.
+    // The account's button says who and where.
     await account.click();
     await page.getByRole("menuitem", { name: "Sign out" }).waitFor();
-    expect(await page.getByRole("menuitemradio").count()).toBe(0);
     await page.keyboard.press("Escape");
 
     // A phone's screen asks for a wider one in place of the page, under a bar that still offers

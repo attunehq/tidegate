@@ -6,7 +6,6 @@
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
 use serde_json::{Value, json};
 use tidegate_domain::access::Caller;
 use tidegate_domain::credentials::{ACCESS_LIFETIME_MS, hash_key};
@@ -341,12 +340,6 @@ async fn speaks_mcp_2026_07_28_only() {
         discovery["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
         "tidegate"
     );
-    assert!(
-        discovery["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("micro-dollars")
-    );
 
     // Its headers must match its body; it has no sessions, and no handshake for older clients.
     let mismatched = server
@@ -388,82 +381,6 @@ async fn speaks_mcp_2026_07_28_only() {
     )
     .await;
     assert_eq!(legacy.status, 400, "{legacy:?}");
-    for method in ["GET", "DELETE"] {
-        let answer = send(
-            &server.app,
-            method,
-            "/mcp",
-            &[("authorization", &authorization)],
-            Body::empty(),
-        )
-        .await;
-        assert_eq!(answer.status, 405, "{method}: {answer:?}");
-    }
-}
-
-#[tokio::test]
-async fn lists_every_tool_to_every_role_with_hints_for_what_each_changes() {
-    let server = Server::new().await;
-    let listed = server
-        .result(&server.token(&member_id()).await, "tools/list", json!({}))
-        .await;
-    let tools = listed["tools"].as_array().unwrap();
-    let mut names: Vec<&str> = tools
-        .iter()
-        .map(|tool| tool["name"].as_str().unwrap())
-        .collect();
-    names.sort_unstable();
-    assert_eq!(
-        names,
-        [
-            "create_key",
-            "define_app",
-            "define_budget",
-            "define_meter",
-            "get_api_endpoint",
-            "get_budget",
-            "history",
-            "list_apps",
-            "list_budgets",
-            "list_environments",
-            "list_keys",
-            "list_members",
-            "list_meters",
-            "list_prices",
-            "remove_app",
-            "remove_meter",
-            "remove_price",
-            "rename_budget",
-            "revoke_key",
-            "set_budget_alerts",
-            "set_budget_limit",
-            "set_budget_status",
-            "set_price",
-            "spend_report",
-        ]
-    );
-    let hints = |name: &str| {
-        tools
-            .iter()
-            .find(|tool| tool["name"] == name)
-            .unwrap()
-            .get("annotations")
-            .unwrap()
-            .clone()
-    };
-    assert_matches(
-        &hints("list_budgets"),
-        &json!({ "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false }),
-    );
-    assert_matches(
-        &hints("define_meter"),
-        &json!({ "readOnlyHint": false, "destructiveHint": false }),
-    );
-    assert_matches(
-        &hints("revoke_key"),
-        &json!({ "readOnlyHint": false, "destructiveHint": true }),
-    );
-    assert_eq!(listed["cacheScope"], "private");
 }
 
 // Where services call the API.

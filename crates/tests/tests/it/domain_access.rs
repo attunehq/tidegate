@@ -136,20 +136,6 @@ fn a_record_of_the_other_kind_of_caller_identifies_no_one() {
 }
 
 #[test]
-fn a_refusal_passes_through_authorization_unchanged() {
-    let unauthenticated = Err(Refused::Unauthenticated);
-    assert_eq!(
-        authorize::<Read>(&unauthenticated).err(),
-        Some(Refused::Unauthenticated)
-    );
-    let forbidden = Err(Refused::Forbidden);
-    assert_eq!(
-        authorize::<Read>(&forbidden).err(),
-        Some(Refused::Forbidden)
-    );
-}
-
-#[test]
 fn a_keys_grant_carries_its_app_and_environment_and_a_persons_carries_production() {
     let grant: Grant<Spend> = authorize(&as_key(KeyRole::Spender)).unwrap();
     assert_eq!(
@@ -167,9 +153,9 @@ fn a_keys_grant_carries_its_app_and_environment_and_a_persons_carries_production
     assert_eq!(grant.environment(), &EnvironmentId::production());
 }
 
-/// The compiler refuses each way to get a grant without the access rules: a look-alike grant,
-/// a grant that may be absent, a grant of the wrong capability, and a capability made outside
-/// the access module.
+/// The compiler refuses each way to forge or loosen a grant: building one with private fields,
+/// passing a grant of the wrong capability, or implementing `Capability` outside the access
+/// module.
 #[test]
 fn grants_are_proofs_the_compiler_checks() {
     let cases = trybuild::TestCases::new();

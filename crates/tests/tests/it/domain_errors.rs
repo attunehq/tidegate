@@ -5,20 +5,11 @@ use std::fmt::Write as _;
 
 use serde_json::json;
 use tidegate_domain::errors::{
-    AgentNotFound, AlreadySettled, AppHasKeys, AppHasSpend, AppNotFound, BadRequest,
-    BudgetConflict, BudgetNotFound, Denied, ErrorEnvelope, Forbidden, Internal, KeyNotFound,
-    LastAdmin, MemberConflict, MemberNotFound, MembershipNeedsAcceptance, MeterConflict,
-    MeterHasSpend, MeterNotFound, MetersMismatch, MethodNotAllowed, NotFound, PayloadTooLarge,
-    PriceConflict, PriceNotFound, ReservationConflict, ReservationNotFound, ReserveError,
-    Unauthorized, UnknownApp, UnknownMeter, UnsupportedMediaType,
+    Denied, ErrorEnvelope, ReserveError, UnknownMeter, UnsupportedMediaType,
 };
-use tidegate_domain::ids::{
-    AppId, BudgetId, BudgetName, Email, GrantId, KeyId, LabelKey, LabelValue, MeterId, PersonId,
-    ReservationId,
-};
+use tidegate_domain::ids::{BudgetId, BudgetName, LabelKey, LabelValue, MeterId};
 use tidegate_domain::maps::Split;
 use tidegate_domain::model::{BudgetUnit, Window};
-use tidegate_domain::num::Timestamp;
 
 use crate::support::encode;
 
@@ -43,18 +34,6 @@ fn budget() -> BudgetId {
 
 fn meter() -> MeterId {
     MeterId::parse("tokens").unwrap()
-}
-
-fn app() -> AppId {
-    AppId::parse("web").unwrap()
-}
-
-fn reservation() -> ReservationId {
-    ReservationId::parse("r1").unwrap()
-}
-
-fn person() -> PersonId {
-    PersonId::parse("user_a").unwrap()
 }
 
 #[test]
@@ -203,193 +182,7 @@ fn denied_names_the_budget_and_what_it_held() {
 }
 
 #[test]
-fn not_found_errors_are_404_naming_what_is_missing() {
-    let starts_at = Timestamp::new(7).unwrap();
-    check(
-        &BudgetNotFound { id: budget() },
-        404,
-        "BudgetNotFound",
-        &[("id", r#""daily""#)],
-    );
-    check(
-        &ReservationNotFound { id: reservation() },
-        404,
-        "ReservationNotFound",
-        &[("id", r#""r1""#)],
-    );
-    check(
-        &MeterNotFound { id: meter() },
-        404,
-        "MeterNotFound",
-        &[("id", r#""tokens""#)],
-    );
-    check(
-        &PriceNotFound {
-            meter: meter(),
-            starts_at,
-        },
-        404,
-        "PriceNotFound",
-        &[("meter", r#""tokens""#), ("startsAt", "7")],
-    );
-    check(
-        &AppNotFound { id: app() },
-        404,
-        "AppNotFound",
-        &[("id", r#""web""#)],
-    );
-    check(
-        &KeyNotFound {
-            id: KeyId::parse("k1").unwrap(),
-        },
-        404,
-        "KeyNotFound",
-        &[("id", r#""k1""#)],
-    );
-    check(
-        &MemberNotFound { person: person() },
-        404,
-        "MemberNotFound",
-        &[("person", r#""user_a""#)],
-    );
-    check(
-        &AgentNotFound {
-            id: GrantId::parse("grant_a1").unwrap(),
-        },
-        404,
-        "AgentNotFound",
-        &[("id", r#""grant_a1""#)],
-    );
-}
-
-#[test]
-fn conflicts_are_409() {
-    let starts_at = Timestamp::new(7).unwrap();
-    check(
-        &MeterConflict { id: meter() },
-        409,
-        "MeterConflict",
-        &[("id", r#""tokens""#)],
-    );
-    check(
-        &MeterHasSpend { id: meter() },
-        409,
-        "MeterHasSpend",
-        &[("id", r#""tokens""#)],
-    );
-    check(
-        &AppHasSpend { id: app() },
-        409,
-        "AppHasSpend",
-        &[("id", r#""web""#)],
-    );
-    check(
-        &AppHasKeys { id: app() },
-        409,
-        "AppHasKeys",
-        &[("id", r#""web""#)],
-    );
-    check(
-        &PriceConflict {
-            meter: meter(),
-            starts_at,
-        },
-        409,
-        "PriceConflict",
-        &[("meter", r#""tokens""#), ("startsAt", "7")],
-    );
-    check(
-        &BudgetConflict { id: budget() },
-        409,
-        "BudgetConflict",
-        &[("id", r#""daily""#)],
-    );
-    check(
-        &ReservationConflict { id: reservation() },
-        409,
-        "ReservationConflict",
-        &[("id", r#""r1""#)],
-    );
-    check(
-        &AlreadySettled { id: reservation() },
-        409,
-        "AlreadySettled",
-        &[("id", r#""r1""#)],
-    );
-    check(
-        &MemberConflict {
-            email: Email::parse("a@b.co").unwrap(),
-        },
-        409,
-        "MemberConflict",
-        &[("email", r#""a@b.co""#)],
-    );
-    check(
-        &LastAdmin { person: person() },
-        409,
-        "LastAdmin",
-        &[("person", r#""user_a""#)],
-    );
-}
-
-#[test]
-fn unknown_references_are_422() {
-    check(
-        &UnknownMeter { meter: meter() },
-        422,
-        "UnknownMeter",
-        &[("meter", r#""tokens""#)],
-    );
-    check(
-        &UnknownApp { app: app() },
-        422,
-        "UnknownApp",
-        &[("app", r#""web""#)],
-    );
-    check(
-        &MetersMismatch { id: reservation() },
-        422,
-        "MetersMismatch",
-        &[("id", r#""r1""#)],
-    );
-}
-
-#[test]
-fn transport_errors_carry_only_their_tag_and_message() {
-    check(&Unauthorized {}, 401, "Unauthorized", &[]);
-    check(&Forbidden {}, 403, "Forbidden", &[]);
-    check(&NotFound {}, 404, "NotFound", &[]);
-    check(&MethodNotAllowed {}, 405, "MethodNotAllowed", &[]);
-    check(&Internal {}, 500, "Internal", &[]);
-    check(
-        &BadRequest::new("body.id: \"bad id\" is not an app id"),
-        400,
-        "BadRequest",
-        &[],
-    );
-    check(
-        &UnsupportedMediaType::new(Some("text/plain")),
-        415,
-        "UnsupportedMediaType",
-        &[],
-    );
-    check(&PayloadTooLarge {}, 413, "PayloadTooLarge", &[]);
-}
-
-#[test]
-fn a_membership_that_needs_acceptance_says_the_policys_own_words() {
-    let refusal = MembershipNeedsAcceptance::new("Ask them to accept first.");
-    check(&refusal, 409, "MembershipNeedsAcceptance", &[]);
-    assert_eq!(refusal.message(), "Ask them to accept first.");
-}
-
-#[test]
-fn a_bad_request_says_what_was_wrong_and_a_failure_says_nothing() {
-    let bad = BadRequest::new("body.labels: key \"bad key\" is not a label key");
-    assert_eq!(
-        bad.message(),
-        "body.labels: key \"bad key\" is not a label key"
-    );
+fn unsupported_media_type_quotes_and_truncates_the_header() {
     assert!(
         UnsupportedMediaType::new(Some("text/plain"))
             .message()

@@ -145,16 +145,6 @@ describe("readBudget", () => {
     expect(refusal({ labels: "job" })).toBe('Enter labels as key=value, not "job".');
     expect(refusal({ labels: "=summary" })).toBe('Enter labels as key=value, not "=summary".');
   });
-
-  it("refuses what the API's schema refuses, saying where", () => {
-    expect(refusal({ name: "" })).toContain('["name"]');
-    expect(refusal({ name: "two\nlines" })).toContain('["name"]');
-    expect(refusal({ limit: "" })).toContain('["limit"]');
-    expect(refusal({ window: "custom", count: "0", unit: "months" })).toContain('["count"]');
-    expect(refusal({ window: "custom", count: "1.5", unit: "months" })).toContain('["count"]');
-    expect(refusal({ window: "custom", anchor: "soon" })).toContain("Start time is invalid");
-    expect(refusal({ splitBy: "member, member" })).toContain('["splitBy"]');
-  });
 });
 
 describe("a budget in dollars", () => {

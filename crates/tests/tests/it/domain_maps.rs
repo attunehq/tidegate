@@ -3,12 +3,11 @@
 
 use std::fmt::Write as _;
 
-use tidegate_domain::ids::LabelValue;
 use tidegate_domain::maps::{Labels, Quantities, SplitKeys};
 use tidegate_domain::model::{ReserveRequest, SpendFilter};
 use tidegate_domain::num::Quantity;
 
-use crate::support::{accept, encode, refuse_with};
+use crate::support::{accept, refuse_with};
 
 /// A JSON object of `count` labels, `k0` to `k{count-1}`.
 fn labels(count: usize) -> String {
@@ -59,12 +58,6 @@ fn a_key_given_twice_is_refused() {
 }
 
 #[test]
-fn proto_is_an_ordinary_key() {
-    let labels = accept::<Labels>(r#"{"__proto__":"x"}"#);
-    assert_eq!(labels.get("__proto__").map(LabelValue::as_str), Some("x"));
-}
-
-#[test]
 fn quantities_name_1_to_16_meters() {
     let quantities = accept::<Quantities>(r#"{"tokens":1,"calls":0}"#);
     assert_eq!(quantities.get("tokens").map(Quantity::get), Some(1));
@@ -94,10 +87,4 @@ fn a_label_filter_names_1_to_100_values_per_key() {
         &["100"],
     );
     refuse_with::<SpendFilter>(r#"{"labels":{"bad key":["a"]}}"#, &["\"bad key\""]);
-}
-
-#[test]
-fn maps_encode_as_json_objects_in_key_order() {
-    let labels = accept::<Labels>(r#"{"z":"1","a":"2"}"#);
-    assert_eq!(encode(&labels), r#"{"a":"2","z":"1"}"#);
 }

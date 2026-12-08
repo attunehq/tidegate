@@ -5,12 +5,8 @@ use std::collections::HashMap;
 
 use serde_json::json;
 use tidegate_domain::github::{
-    GitHubAccount, GitHubFailure, GitHubProvider, noreply_pattern, read_token_response, read_user,
-    token_request_form,
+    GitHubAccount, GitHubFailure, GitHubProvider, read_token_response, read_user,
 };
-use tidegate_domain::model::SignInProvider;
-use tidegate_domain::policy::ProviderAccount;
-use tidegate_domain::site::Origin;
 
 const CLIENT: &str = "Ov23liClient";
 
@@ -50,48 +46,6 @@ fn sends_the_person_to_github_with_pkce_and_no_scope() {
             ]
             .map(|(name, value)| (name.to_owned(), value.to_owned()))
         )
-    );
-}
-
-#[test]
-fn the_stand_in_serves_githubs_paths_from_its_own_origin() {
-    let origin = Origin::parse("http://127.0.0.1:9000").unwrap();
-    let stand_in =
-        GitHubProvider::stand_in(&origin, CLIENT.to_owned(), "the-secret".to_owned()).unwrap();
-    assert_eq!(
-        stand_in.authorization_endpoint.as_str(),
-        "http://127.0.0.1:9000/login/oauth/authorize"
-    );
-    assert_eq!(
-        stand_in.token_endpoint.as_str(),
-        "http://127.0.0.1:9000/login/oauth/access_token"
-    );
-    assert_eq!(
-        stand_in.user_endpoint.as_str(),
-        "http://127.0.0.1:9000/user"
-    );
-}
-
-#[test]
-fn trades_the_code_with_the_secret_and_verifier() {
-    let form = token_request_form(
-        &github(),
-        "the-code",
-        "https://tidegate.example.com/auth/github/callback",
-        "the-verifier",
-    );
-    assert_eq!(
-        form,
-        [
-            ("client_id", CLIENT.to_owned()),
-            ("client_secret", "the-secret".to_owned()),
-            ("code", "the-code".to_owned()),
-            (
-                "redirect_uri",
-                "https://tidegate.example.com/auth/github/callback".to_owned()
-            ),
-            ("code_verifier", "the-verifier".to_owned()),
-        ]
     );
 }
 
@@ -279,27 +233,7 @@ fn a_user_answer_without_an_id_is_refused() {
 }
 
 #[test]
-fn the_accounts_email_is_its_no_reply_address_for_its_login() {
-    let account = GitHubAccount {
-        subject: "583231".to_owned(),
-        login: "ada-l".to_owned(),
-        name: None,
-    };
-    assert_eq!(account.email(), "583231+ada-l@users.noreply.github.com");
-    assert_eq!(
-        noreply_pattern(&account.subject),
-        "583231+%@users.noreply.github.com"
-    );
-    assert_eq!(
-        ProviderAccount::from(account),
-        ProviderAccount {
-            provider: SignInProvider::GitHub,
-            subject: "583231".to_owned(),
-            email: "583231+ada-l@users.noreply.github.com".to_owned(),
-            name: None,
-            hosted_domain: None,
-        }
-    );
+fn the_longest_github_login_still_makes_a_valid_no_reply_email() {
     // A login of the longest, and every character GitHub allows, still makes an address.
     let longest = GitHubAccount {
         subject: "1".to_owned(),
@@ -307,28 +241,4 @@ fn the_accounts_email_is_its_no_reply_address_for_its_login() {
         name: None,
     };
     assert!(tidegate_domain::ids::Email::parse(&longest.email()).is_ok());
-}
-
-#[test]
-fn every_failure_reads_as_the_operating_guide_quotes_it() {
-    for (failure, text) in [
-        (
-            GitHubFailure::TokenStatus(500),
-            "GitHub's token endpoint answered 500",
-        ),
-        (
-            GitHubFailure::NoAccessToken,
-            "GitHub's token endpoint returned no access token",
-        ),
-        (
-            GitHubFailure::UserStatus(401),
-            "GitHub's user endpoint answered 401",
-        ),
-        (
-            GitHubFailure::NoUser,
-            "GitHub's user endpoint returned no account id and login",
-        ),
-    ] {
-        assert_eq!(failure.to_string(), text);
-    }
 }

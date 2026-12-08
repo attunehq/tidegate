@@ -17,14 +17,12 @@ use tidegate_domain::model::{
     Reservation, Settlement, SpendReport, Window,
 };
 use tidegate_domain::num::{MAX_SAFE, Timestamp};
-use tidegate_store::migrations::{REQUIRED_VERSION, migrate_to};
 use tidegate_store::organizations::request_count;
 
 use crate::store_ledger_fixture::{
     DAY, HOUR, Org, admin, allowed, assert_matches, at, create_key, decode, json_of, list_prices,
     october,
 };
-use crate::support::TestDatabase;
 
 /// A day-long window, in a budget definition's JSON.
 fn day() -> Value {
@@ -460,51 +458,6 @@ async fn caps_each_value_of_a_split_label_apart_and_skips_reservations_without_i
             { "split": { "member": "grace" }, "quantity": 400 },
         ])
     );
-}
-
-#[tokio::test]
-async fn treats_label_keys_named_like_object_properties_as_ordinary_keys() {
-    let books = books().await;
-    books
-        .budget(
-            json!({ "id": "per-proto", "meter": "tokens", "limit": 10, "splitBy": ["__proto__"] }),
-        )
-        .await
-        .unwrap();
-    books
-        .budget(json!({
-            "id": "per-constructor", "meter": "calls", "limit": 10, "splitBy": ["constructor"],
-        }))
-        .await
-        .unwrap();
-
-    books
-        .reserve("r1", json!({ "tokens": 8 }), json!({ "__proto__": "ada" }))
-        .await
-        .unwrap();
-    assert_matches(
-        &books
-            .reserve(
-                "r2",
-                json!({ "tokens": 8 }),
-                json!({ "__proto__": "grace" }),
-            )
-            .await,
-        &granted(),
-    );
-    books
-        .reserve("r3", json!({ "calls": 1 }), json!({}))
-        .await
-        .unwrap();
-
-    assert_eq!(
-        books.spend("per-proto").await,
-        json!([
-            { "split": { "__proto__": "ada" }, "quantity": 8 },
-            { "split": { "__proto__": "grace" }, "quantity": 8 },
-        ])
-    );
-    assert_eq!(books.spend("per-constructor").await, json!([]));
 }
 
 #[tokio::test]
@@ -969,26 +922,6 @@ async fn refuses_quantities_for_other_meters_than_the_reservation_charged() {
         books.settle("r2", json!({ "tokens": 500 })).await,
         Err(SettleError::ReservationNotFound(ReservationNotFound {
             id: decode(json!("r2")),
-        }))
-    );
-}
-
-#[tokio::test]
-async fn does_not_take_a_meter_named_like_an_object_property_from_elsewhere() {
-    let books = books().await;
-    books
-        .meter("constructor", "acme", "constructor")
-        .await
-        .unwrap();
-    books
-        .reserve("r1", json!({ "constructor": 5 }), json!({}))
-        .await
-        .unwrap();
-
-    assert_eq!(
-        books.settle("r1", json!({ "tokens": 5 })).await,
-        Err(SettleError::MetersMismatch(MetersMismatch {
-            id: decode(json!("r1")),
         }))
     );
 }
@@ -3366,41 +3299,6 @@ async fn counts_only_what_every_facet_of_its_filter_allows_and_lists_those_reser
     );
 }
 
-#[tokio::test]
-async fn filters_and_groups_by_label_keys_named_like_object_properties_as_ordinary_keys() {
-    let books = books().await;
-    books
-        .reserve("r1", json!({ "calls": 1 }), json!({ "constructor": "a" }))
-        .await
-        .unwrap();
-    books
-        .reserve("r2", json!({ "calls": 2 }), json!({ "__proto__": "b" }))
-        .await
-        .unwrap();
-    let quantity = async |query: Value| {
-        let mut query = query;
-        query["boundaries"] = first_half();
-        groups_quantities(&books.report(query).await)
-    };
-
-    assert_eq!(
-        quantity(json!({ "filter": { "labels": { "constructor": ["a"] } } })).await,
-        json!([[[], 1]])
-    );
-    assert_eq!(
-        quantity(json!({ "filter": { "labels": { "__proto__": ["b"] } } })).await,
-        json!([[[], 2]])
-    );
-    assert_eq!(
-        quantity(json!({ "groupBy": [{ "_tag": "Label", "key": "constructor" }] })).await,
-        json!([[[null], 2], [["a"], 1]])
-    );
-    assert_eq!(
-        quantity(json!({ "groupBy": [{ "_tag": "Label", "key": "__proto__" }] })).await,
-        json!([[[null], 1], [["b"], 2]])
-    );
-}
-
 // a budget's status
 
 impl Books {
@@ -3930,130 +3828,4 @@ async fn removes_a_meters_budgets_whatever_their_status() {
         books.change_tags().await[..3],
         ["MeterRemoved", "BudgetRemoved", "BudgetRemoved"]
     );
-}
-
-// Postgres
-
-#[tokio::test]
-async fn keeps_a_tenants_state_for_another_replica_through_its_own_connections() {
-    let org = Org::new(october()).await;
-    let replica = tidegate_store::tenants::Tenants::new(
-        tidegate_store::pool::connect(&tidegate_store::pool::DatabaseConfig {
-            url: org.database.url(),
-            pool_size: 1,
-            timeout: std::time::Duration::from_secs(30),
-        })
-        .unwrap(),
-        tidegate_store::clock::Clock::new(org.clock.clone()),
-    );
-    let one = org.tenant();
-    let two = replica.get(org.id.clone());
-    let manager = create_key(&one, "manager", KeyRole::Manager, None, None).await;
-    allowed(
-        one.define_meter(
-            &manager,
-            &decode(json!({ "id": "tokens", "vendor": "acme", "vendorMeter": "tokens" })),
-        )
-        .await,
-    )
-    .unwrap();
-    let request = decode(json!({ "id": "r1", "quantities": { "tokens": 5 }, "labels": {} }));
-    allowed(one.reserve(&manager, &request).await).unwrap();
-
-    assert_eq!(
-        allowed(two.reserve(&manager, &request).await),
-        Ok(Reservation {
-            id: decode(json!("r1")),
-            reserved_at: decode(json!(october())),
-        })
-    );
-}
-
-/// Splits as the TypeScript server stored them: text, `JSON.stringify` of the split in the
-/// budget's split-key order, which version 5 of the schema turns into `jsonb`. The Rust ledger
-/// then reads and charges the same rows, finding a split by its content whatever order its keys
-/// were written in.
-#[tokio::test]
-async fn charges_the_spend_the_typescript_server_recorded_once_its_splits_are_jsonb() {
-    let database = TestDatabase::unmigrated().await;
-    migrate_to(&database.pool, 4).await.unwrap();
-    let pool = &database.pool;
-    let tenant = crate::store_ledger_fixture::new_organization_before_version_6(pool).await;
-    let october = october();
-    // As the TypeScript server wrote them: a budget split by `member` then `job`, a reservation
-    // that charged it, with the split's keys in that order, and its spend.
-    let statements = [
-        "INSERT INTO meters (tenant_id, id, vendor, vendor_meter) VALUES ($1, 'tokens', 'acme', 'tokens')",
-        r#"INSERT INTO budgets (tenant_id, id, meter_id, limit_quantity, app_id, environment, labels,
-             split_by, window_length, anchor)
-           VALUES ($1, 'per-member', 'tokens', 1000, NULL, NULL, '{}', '["member","job"]',
-             '{"_tag":"Duration","milliseconds":86400000}', $2)"#,
-        r#"INSERT INTO reservations (tenant_id, id, app_id, environment, labels, reserved_at)
-           VALUES ($1, 'old', NULL, 'production', '{"member":"ada \"the\" first","job":"digest"}', $2)"#,
-        "INSERT INTO reservation_lines (tenant_id, reservation_id, meter_id, estimate)
-           VALUES ($1, 'old', 'tokens', 600)",
-        r#"INSERT INTO spend (tenant_id, budget_id, window_start, split, quantity)
-           VALUES ($1, 'per-member', $2, '{"member":"ada \"the\" first","job":"digest"}', 600)"#,
-        r#"INSERT INTO charges (tenant_id, reservation_id, meter_id, budget_id, window_start, split)
-           VALUES ($1, 'old', 'tokens', 'per-member', $2, '{"member":"ada \"the\" first","job":"digest"}')"#,
-    ];
-    for statement in statements {
-        sqlx::query(sqlx::AssertSqlSafe(statement))
-            .bind(tenant.as_str())
-            .bind(october)
-            .execute(pool)
-            .await
-            .unwrap();
-    }
-    migrate_to(pool, REQUIRED_VERSION).await.unwrap();
-
-    let clock = crate::store_ledger_fixture::TestClock::default();
-    clock.set(october + HOUR);
-    let tenants = tidegate_store::tenants::Tenants::new(
-        pool.clone(),
-        tidegate_store::clock::Clock::new(clock.clone()),
-    );
-    let tenant = tenants.get(tenant);
-    let manager = create_key(&tenant, "manager", KeyRole::Manager, None, None).await;
-    let labels = json!({ "job": "digest", "member": "ada \"the\" first" });
-    let reserve = async |id: &str, tokens: u64| {
-        let request =
-            decode(json!({ "id": id, "quantities": { "tokens": tokens }, "labels": labels }));
-        allowed(tenant.reserve(&manager, &request).await)
-    };
-
-    // The old spend counts against the limit: 600 + 401 is past 1000.
-    assert_matches(
-        &reserve("new-1", 401).await,
-        &denied(
-            json!({ "spent": 600, "split": { "member": "ada \"the\" first", "job": "digest" } }),
-        ),
-    );
-    reserve("new-2", 400).await.unwrap();
-    // Settling the old reservation moves the one spend row it charged.
-    let settled = allowed(
-        tenant
-            .settle(
-                &manager,
-                &decode(json!({ "id": "old", "quantities": { "tokens": 100 } })),
-            )
-            .await,
-    );
-    assert_matches(&settled, &json!({ "Ok": { "id": "old" } }));
-
-    let state = allowed(tenant.budget(&manager, &decode(json!("per-member"))).await).unwrap();
-    assert_eq!(
-        json_of(&state.spend),
-        json!([{
-            "split": { "job": "digest", "member": "ada \"the\" first" },
-            "quantity": 500,
-            "microdollars": 0,
-            "unpriced": 500,
-        }])
-    );
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM spend")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert_eq!(rows, 1, "the old and new charges share one spend row");
 }

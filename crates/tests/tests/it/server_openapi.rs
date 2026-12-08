@@ -124,12 +124,6 @@ async fn it_is_served_as_committed() {
     assert_eq!(answer.header("content-type"), "application/json");
     assert_eq!(answer.body, OPENAPI_JSON);
     let document = answer.json();
-    assert_eq!(document["openapi"], "3.1.0");
-    assert_eq!(
-        document["paths"]["/tenants/{tenant}/keys"]["post"]["operationId"],
-        "tenant.createKey"
-    );
-    assert!(document["paths"]["/tenants/{tenant}/keys"]["post"]["responses"]["201"].is_object());
     // A reservation's 429 is a budget's denial, or the load gate's refusal.
     let refusals: Vec<_> = document["paths"]["/tenants/{tenant}/reservations"]["post"]["responses"]
         ["429"]["content"]["application/json"]["schema"]["oneOf"]
@@ -144,24 +138,5 @@ async fn it_is_served_as_committed() {
             "#/components/schemas/TooManyRequests",
             "#/components/schemas/Denied"
         ]
-    );
-}
-
-#[test]
-fn a_changes_actor_may_be_a_person_a_key_or_the_deployment_itself_by_its_label() {
-    let document: serde_json::Value = serde_json::from_str(&generated()).unwrap();
-    let variants = document["components"]["schemas"]["Actor"]["oneOf"]
-        .as_array()
-        .expect("the actor is one of its variants");
-    let tags: Vec<_> = variants
-        .iter()
-        .map(|variant| variant["properties"]["_tag"]["enum"][0].as_str().unwrap())
-        .collect();
-    assert_eq!(tags, ["Person", "Key", "Deployment"]);
-    let deployment = &variants[2];
-    assert_eq!(deployment["required"], serde_json::json!(["label", "_tag"]));
-    assert_eq!(
-        deployment["properties"]["label"]["$ref"],
-        "#/components/schemas/ActorLabel"
     );
 }

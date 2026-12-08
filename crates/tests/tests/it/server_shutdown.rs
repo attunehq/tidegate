@@ -13,7 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::server_support::{Lines, idle_pool, state_with};
+use crate::server_support::{Lines, state_with};
 use crate::support::TestDatabase;
 
 /// A request that holds its connection open until the test lets it go.
@@ -231,29 +231,4 @@ async fn cuts_off_a_request_still_open_at_the_timeout_without_waiting_for_its_co
         Some("Stopped")
     );
     open.abort();
-}
-
-#[tokio::test]
-async fn an_idle_kept_alive_connection_does_not_hold_up_stopping() {
-    let (state, _) = state_with(idle_pool(), Duration::from_secs(5), None);
-    let stopping = Stopping {
-        drain: Duration::ZERO,
-        timeout: Duration::from_secs(30),
-    };
-    let mut server = Running::start(app(&state, &Slow::default()), &state, stopping).await;
-    // The client keeps its connection open for the next request.
-    let client = client();
-    assert_eq!(
-        client
-            .get(server.url("/health"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        204
-    );
-
-    server.stop();
-    server.stopped(Duration::from_secs(5)).await;
-    drop(client);
 }

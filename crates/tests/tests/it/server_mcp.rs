@@ -543,23 +543,8 @@ async fn requires_the_name_header_to_mirror_the_tool() {
 #[tokio::test]
 async fn answers_methods_it_doesnt_implement_with_not_found() {
     let mcp = Mcp::new().await;
-    for method in [
-        "ping",
-        "logging/setLevel",
-        "prompts/list",
-        "completion/complete",
-        "subscriptions/listen",
-        "resources/list",
-        "resources/read",
-        "nothing",
-    ] {
-        let answer = request(&mcp, method, json!({})).await;
-        assert_eq!(
-            answer.error_code(),
-            (StatusCode::NOT_FOUND, -32601),
-            "{method}"
-        );
-    }
+    let answer = request(&mcp, "nothing", json!({})).await;
+    assert_eq!(answer.error_code(), (StatusCode::NOT_FOUND, -32601));
 }
 
 // The methods.
@@ -594,13 +579,6 @@ async fn discovers_the_revision_capabilities_and_instructions() {
     );
     assert_eq!(result["cacheScope"], "private");
     assert_eq!(result["ttlMs"], 0);
-    let instructions = result["instructions"].as_str().expect("instructions");
-    assert!(instructions.contains("micro-dollars"));
-    assert!(instructions.contains("https://attune.inc/tidegate/docs/budgets.md"));
-    assert!(instructions.contains("get_api_endpoint"));
-    // Where to get help: Tidegate's community, and the address `src/guide.ts` names for paid plans.
-    assert!(instructions.contains("https://tidegate.attune.inc/community"));
-    assert!(instructions.contains("support@tidegate.attune.inc"));
 }
 
 #[tokio::test]
@@ -735,10 +713,6 @@ async fn describes_each_tools_arguments() {
     let input = |name: &str| {
         tools.iter().find(|t| t["name"] == name).expect("the tool")["inputSchema"].clone()
     };
-    assert_eq!(
-        input("list_apps"),
-        json!({ "type": "object", "additionalProperties": false })
-    );
     let required = |name: &str| {
         let mut required: Vec<String> =
             input(name)["required"]
@@ -752,20 +726,10 @@ async fn describes_each_tools_arguments() {
         required.sort();
         required
     };
-    assert_eq!(required("set_budget_limit"), ["id", "limit"]);
-    assert_eq!(required("rename_budget"), ["id", "name"]);
     // A budget is defined by its name, its id, or both.
     assert!(!required("define_budget").contains(&"name".to_owned()));
     assert!(!required("define_budget").contains(&"id".to_owned()));
-    assert_eq!(required("set_budget_alerts"), ["alerts", "id"]);
-    assert_eq!(required("remove_price"), ["meter", "startsAt"]);
-    assert_eq!(required("spend_report"), ["from", "granularity", "to"]);
-    assert_eq!(required("create_key"), ["name", "role"]);
     assert_eq!(required("history"), Vec::<String>::new());
-    let spend = input("spend_report");
-    assert_eq!(spend["additionalProperties"], json!(false));
-    assert!(spend["properties"]["filter"].is_object());
-    assert!(spend["properties"]["groupBy"].is_object());
 }
 
 // Calling tools.

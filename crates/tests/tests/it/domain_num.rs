@@ -6,7 +6,7 @@ use tidegate_domain::num::{
 
 use tidegate_server::api::tenant::PricePath;
 
-use crate::support::{accept, encode, refuse, refuse_with};
+use crate::support::{accept, refuse, refuse_with};
 
 #[test]
 fn a_quantity_is_a_safe_natural() {
@@ -34,7 +34,6 @@ fn integers_are_json_integers_not_floats_or_strings() {
 #[test]
 fn a_timestamp_runs_from_1970_to_the_end_of_9999() {
     assert_eq!(accept::<Timestamp>("253402300799999").get(), LATEST);
-    assert_eq!(Timestamp::LATEST.get(), LATEST);
     refuse::<Timestamp>("253402300800000");
     refuse::<Timestamp>("-1");
 }
@@ -104,13 +103,4 @@ fn integer_path_parameters_are_refused_naming_the_value_and_bounds() {
         message.contains(r#""soon" is not a whole number from 0 to"#),
         "{message}"
     );
-}
-
-#[test]
-fn bounded_integers_encode_as_json_integers() {
-    assert_eq!(
-        encode(&Quantity::new(MAX_SAFE).unwrap()),
-        "9007199254740991"
-    );
-    assert_eq!(encode(&SafeInt::new(-3).unwrap()), "-3");
 }

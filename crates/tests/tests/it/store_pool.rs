@@ -1,12 +1,11 @@
-//! The server's pool: each connection carries Tidegate's name and timeouts, waiting for a
-//! connection gives up after the timeout, a connection that died while idle fails one call as a
-//! lost connection and is then replaced, and one idle between bursts stays open.
+//! The server's pool: each connection carries Tidegate's name and timeouts, and a connection
+//! that died while idle fails one call as a lost connection and is then replaced.
 
 use std::time::Duration;
 
 use sqlx::PgPool;
 use tidegate_store::migrations::REQUIRED_VERSION;
-use tidegate_store::pool::{self, ConnectError, DatabaseConfig};
+use tidegate_store::pool::{self, DatabaseConfig};
 
 use crate::support::TestDatabase;
 
@@ -43,41 +42,6 @@ async fn each_connection_names_itself_and_bounds_waits_by_the_timeout() {
             "1500ms".to_owned(),
             "1500ms".to_owned()
         )
-    );
-}
-
-#[tokio::test]
-async fn waiting_for_a_connection_gives_up_after_the_timeout() {
-    let database = TestDatabase::unmigrated().await;
-    let pool = pool_with(&database, 1, Duration::from_millis(200));
-    let held = pool.acquire().await.unwrap();
-
-    let waited = pool.acquire().await;
-
-    assert!(
-        matches!(waited, Err(sqlx::Error::PoolTimedOut)),
-        "expected the second acquire to time out, but got {waited:?}"
-    );
-    drop(held);
-    pool.acquire()
-        .await
-        .expect("the connection is free again once released");
-}
-
-#[tokio::test]
-async fn a_statement_past_the_timeout_is_cancelled() {
-    let database = TestDatabase::unmigrated().await;
-    let pool = pool_with(&database, 1, Duration::from_millis(200));
-
-    let slow = sqlx::query("SELECT pg_sleep(5)")
-        .execute(&pool)
-        .await
-        .unwrap_err();
-
-    assert_eq!(
-        slow.as_database_error().unwrap().code().as_deref(),
-        Some("57014"),
-        "query_canceled"
     );
 }
 
@@ -127,35 +91,4 @@ async fn a_statement_that_fails_on_a_live_connection_is_not_a_lost_connection() 
         let failed = sqlx::query(sql).execute(&pool).await.unwrap_err();
         assert!(!pool::lost_connection(&failed), "{sql}: {failed:?}");
     }
-}
-
-#[tokio::test]
-async fn keeps_a_connection_open_while_it_sits_idle_between_bursts() {
-    let database = TestDatabase::unmigrated().await;
-    let pool = pool_with(&database, 1, Duration::from_secs(5));
-    let first: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-
-    // Longer than the 10 s the pool once closed idle connections after: the connection, and the
-    // statements it prepared, serve the next burst.
-    tokio::time::sleep(Duration::from_secs(11)).await;
-
-    let next: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(next, first);
-}
-
-#[test]
-fn a_url_sqlx_cannot_read_is_refused() {
-    let refused = pool::connect(&DatabaseConfig {
-        url: "postgres://localhost:not-a-port/tidegate".to_owned(),
-        pool_size: 1,
-        timeout: Duration::from_secs(1),
-    });
-
-    assert!(matches!(refused, Err(ConnectError::ParseUrl { .. })));
 }

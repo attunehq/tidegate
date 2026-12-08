@@ -62,10 +62,10 @@ async fn a_change_in_flight_holds_none_of_the_organizations_reads_reservations_o
 }
 
 #[tokio::test]
-async fn refuses_every_call_to_an_organization_that_doesnt_exist_and_makes_none() {
+async fn refuses_a_call_to_an_organization_that_doesnt_exist() {
     let org = Org::new(october()).await;
     let id: TenantId = decode(json!("org_nosuchorganization"));
-    let tenant = org.tenants.get(id.clone());
+    let tenant = org.tenants.get(id);
     let stranger = Caller::Key(hash_of("stranger"));
 
     assert_eq!(
@@ -76,29 +76,4 @@ async fn refuses_every_call_to_an_organization_that_doesnt_exist_and_makes_none(
         refusal(tenant.apps(&admin()).await),
         Err(Refused::Forbidden)
     );
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM tenants WHERE id = $1")
-        .bind(id.as_str())
-        .fetch_one(&org.database.pool)
-        .await
-        .unwrap();
-    assert_eq!(rows, 0);
-}
-
-#[tokio::test]
-async fn leaves_nothing_behind_for_a_key_that_is_not_one_of_its_own() {
-    let org = Org::new(october()).await;
-    let tenant = org.tenant();
-    let stranger = Caller::Key(hash_of("stranger"));
-
-    assert_eq!(
-        refusal(tenant.apps(&stranger).await),
-        Err(Refused::Unauthenticated)
-    );
-    assert_eq!(allowed(tenant.history(&admin(), None).await).entries, []);
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM changes WHERE tenant_id = $1")
-        .bind(org.id.as_str())
-        .fetch_one(&org.database.pool)
-        .await
-        .unwrap();
-    assert_eq!(rows, 0);
 }

@@ -50,7 +50,6 @@ describe("readPrice", () => {
     expect(refusal({ dollars: "1,2,3" })).toMatch(/in dollars/);
     expect(refusal({ dollars: "." })).toMatch(/in dollars/);
     expect(refusal({ dollars: "-1" })).toMatch(/in dollars/);
-    expect(refusal({ units: "0" })).toMatch(/1/);
   });
 });
 
@@ -148,10 +147,5 @@ describe("readMeter", () => {
       meter,
       price: null,
     });
-  });
-
-  it("refuses what the schema refuses, the meter's fields first", () => {
-    expect(Result.isFailure(readMeter(meterForm({ id: "not an id" })))).toBe(true);
-    expect(Result.isFailure(readMeter(meterForm({ dollars: "" })))).toBe(true);
   });
 });

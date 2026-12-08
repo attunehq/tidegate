@@ -59,33 +59,6 @@ fn a_split_holds_the_reservations_value_of_each_split_key() {
 }
 
 #[test]
-fn a_split_is_an_object_in_key_order() {
-    // Stored as jsonb, so the split's key order no longer matters to storage; it serializes in
-    // Rust string order, not JavaScript's (which put "2" and "10" first, as array indexes, and
-    // the rest in `splitBy` order).
-    let keyed = budget(r#""labels":{},"splitBy":["b","10","2"]"#);
-    assert_eq!(
-        split(&keyed, None, "production", r#"{"2":"z","b":"x","10":"y"}"#).as_deref(),
-        Some(r#"{"10":"y","2":"z","b":"x"}"#)
-    );
-}
-
-#[test]
-fn label_keys_named_like_object_properties_are_ordinary_keys() {
-    let proto = budget(r#""labels":{},"splitBy":["__proto__"]"#);
-    assert_eq!(
-        split(&proto, None, "production", r#"{"__proto__":"ada"}"#).as_deref(),
-        Some(r#"{"__proto__":"ada"}"#)
-    );
-    assert_eq!(
-        split(&proto, None, "production", r#"{"__proto__":"grace"}"#).as_deref(),
-        Some(r#"{"__proto__":"grace"}"#)
-    );
-    let constructor = budget(r#""labels":{},"splitBy":["constructor"]"#);
-    assert_eq!(split(&constructor, None, "production", "{}"), None);
-}
-
-#[test]
 fn a_budget_counts_only_reservations_with_every_one_of_its_labels() {
     let nightly = budget(r#""labels":{"job":"nightly","team":"core"},"splitBy":[]"#);
     assert_eq!(

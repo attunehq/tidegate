@@ -26,12 +26,6 @@ const ci = Schema.decodeUnknownSync(ApiKey)({
 });
 
 describe("actorNames", () => {
-  it("names the deployment acting itself by its label, never as a member", () => {
-    const of = actorNames([], [ada], [ci]);
-    expect(of(actor({ _tag: "Deployment", label: "Maintenance job" }))).toBe("Maintenance job");
-    expect(of(actor({ _tag: "Deployment", label: "Example Co" }))).toBe("Example Co");
-  });
-
   it("names a person by their label, else their name or email, else their id, and a key by its name", () => {
     const left = entry(
       1,

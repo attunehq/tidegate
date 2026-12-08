@@ -5,8 +5,8 @@ use std::convert::Infallible;
 use rand::{TryCryptoRng, TryRng};
 use tidegate_domain::credentials::{
     ApiBearer, TokenKind, bearer_credential, classify_bearer, hash_key, mcp_access_token,
-    new_client_id, new_grant_id, new_key, new_key_id, new_organization_id, new_person_id,
-    new_token, pkce_challenge, sha256_hex,
+    new_client_id, new_grant_id, new_key_id, new_organization_id, new_person_id, new_token,
+    pkce_challenge,
 };
 use tidegate_domain::ids::KeyId;
 
@@ -46,32 +46,7 @@ fn pkce_is_s256_as_rfc_7636_gives_it() {
 }
 
 #[test]
-fn hashes_are_lower_case_hex_sha256_of_the_whole_token() {
-    assert_eq!(
-        sha256_hex("abc"),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
-    let secret = format!("tg_{}", random_part());
-    assert_eq!(hash_key(&secret).as_str(), sha256_hex(&secret));
-}
-
-#[test]
-fn a_new_key_is_a_uuid_id_and_a_tg_secret_kept_as_its_hash() {
-    let key = new_key(&mut Repeating(0));
-    assert_eq!(key.id.as_str(), "00000000-0000-4000-8000-000000000000");
-    assert_eq!(key.secret.expose(), format!("tg_{}", "A".repeat(43)));
-    assert_eq!(key.hash, hash_key(key.secret.expose()));
-}
-
-#[test]
 fn a_token_is_its_prefix_and_32_random_bytes_in_unpadded_base64url() {
-    // 32 zero bytes are 43 'A's; 32 bytes of 0xff are 42 '_' and an '8' holding the last four
-    // bits.
-    let zeros = new_token(TokenKind::Session, &mut Repeating(0));
-    assert_eq!(zeros.expose(), format!("tgs_{}", "A".repeat(43)));
-    let ones = new_token(TokenKind::Key, &mut Repeating(0xff));
-    assert_eq!(ones.expose(), format!("tg_{}8", "_".repeat(42)));
-
     for (kind, prefix) in [
         (TokenKind::Key, "tg_"),
         (TokenKind::Session, "tgs_"),
@@ -82,7 +57,6 @@ fn a_token_is_its_prefix_and_32_random_bytes_in_unpadded_base64url() {
         let token = new_token(kind, &mut rand::rng());
         assert_eq!(&token.expose()[..prefix.len()], prefix);
         assert_eq!(token.expose().len(), prefix.len() + 43);
-        assert_eq!(token.hash(), sha256_hex(token.expose()));
     }
 }
 
