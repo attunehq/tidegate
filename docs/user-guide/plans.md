@@ -12,7 +12,7 @@ billing.
 
 | Plan       | Price           | Monthly requests | Spend retention |
 | ---------- | --------------- | ---------------- | --------------- |
-| Free       | $0              | 500,000          | 30 days         |
+| Free       | $0              | 500,000          | 45 days         |
 | Pro        | $100/month      | 20,000,000       | 1 year          |
 | Enterprise | Custom contract | Per contract     | Per contract    |
 
@@ -61,7 +61,7 @@ request quota, or experiencing a failed payment, never causes Tidegate to reject
 
 ## How long spend is kept
 
-Your plan sets your organization's spend retention window: 30 days on Free, 1 year on Pro, and per
+Your plan sets your organization's spend retention window: 45 days on Free, 1 year on Pro, and per
 contract on Enterprise. See [Data retention](retention.md) for purge details and safeguards; in
 particular, the current month and previous month are always retained in full on every plan.
 
