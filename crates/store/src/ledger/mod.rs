@@ -26,8 +26,9 @@
 //!   budget's state.
 //! - `alerts`: a member's own alert setting, the organization's alert address and its
 //!   confirmation, and the job that checks every active budget's alerts and mails what fired.
-//! - `slack`: the Slack channels an organization's alerts are posted to, and adding one through
-//!   Slack.
+//! - `slack`: the Slack channels an organization's alerts and access changes are posted to, and
+//!   adding one through Slack. An access change's posts are queued as its history is written
+//!   ([`Ledger::write_history`]).
 //! - `github`: an organization's GitHub connections: connecting, their settings, and
 //!   disconnecting.
 //! - `reconcile`: the job that makes each budget's charges agree with its reservation lines.
@@ -66,8 +67,8 @@ use tidegate_domain::errors::{
     UnknownApp, UnknownMeter,
 };
 use tidegate_domain::ids::{
-    AppId, BudgetId, Email, EnvironmentId, KeyHash, KeyId, KeyName, MeterId, PersonId, TenantId,
-    Vendor, VendorMeter,
+    AppId, BudgetId, Email, EnvironmentId, KeyHash, KeyId, KeyName, MeterId, PersonId,
+    SlackChannelId, SlackWorkspaceId, TenantId, Vendor, VendorMeter,
 };
 use tidegate_domain::model::{
     Actor, AddedMember, ApiKey, AppDefinition, Change, DeploymentEntry, EffectivePrice,
@@ -76,8 +77,11 @@ use tidegate_domain::model::{
 };
 use tidegate_domain::num::{MAX_SAFE, SafeInt, Timestamp};
 use tidegate_domain::rules::history::{HISTORY_ROWS, history_page};
+use tidegate_domain::rules::slack::{AccessPost, Named, access_post};
+use tidegate_domain::site::Origin;
 
 use crate::accounts::find_or_make_github_person;
+use crate::slack::{PostKind, QueuedPost, enqueue_posts};
 
 pub use self::alerts::{AlertsChecked, Deliveries, check_alerts, confirm_alert_address};
 pub use self::invitations::{Invitation, Mailed, mail_invitation};
@@ -153,15 +157,37 @@ pub struct Ledger<'c> {
     conn: &'c mut PgConnection,
     tenant: TenantId,
     now: Timestamp,
-    changes: Vec<Change>,
+    changes: Vec<Noted>,
     /// Whether the call's history write fences reservations off first (see
     /// [`Ledger::write_history`]): set by a change a reservation must not slip past, defining a
     /// budget.
     fences: bool,
+    /// Tidegate's origin, which the posts of the call's access changes link to, when the
+    /// deployment posts to Slack; `None`, and they aren't posted ([`Ledger::write_history`]).
+    slack: Option<Origin>,
+}
+
+/// A change the call made, for the history, and whether it changes who has access to the
+/// organization, so the Slack channels that get access changes are told of it.
+struct Noted {
+    /// The change.
+    change: Change,
+    /// Whether it is an access change: one of Tidegate's own ([`Change::changes_access`]), or a
+    /// deployment's entry marked one ([`DeploymentEntry::access_change`]).
+    access: bool,
+}
+
+impl Noted {
+    /// One of Tidegate's own changes, an access change if it is one.
+    fn own(change: Change) -> Self {
+        let access = change.changes_access();
+        Self { change, access }
+    }
 }
 
 impl<'c> Ledger<'c> {
-    /// The ledger of `tenant`, on `conn`, at `now`.
+    /// The ledger of `tenant`, on `conn`, at `now`, posting none of its access changes to
+    /// Slack.
     pub fn new(conn: &'c mut PgConnection, tenant: TenantId, now: Timestamp) -> Self {
         Self {
             conn,
@@ -169,6 +195,17 @@ impl<'c> Ledger<'c> {
             now,
             changes: Vec::new(),
             fences: false,
+            slack: None,
+        }
+    }
+
+    /// The same ledger, posting its access changes to the organization's Slack channels that get
+    /// them, linking to `origin`, when given: the deployment posts to Slack.
+    #[must_use]
+    pub fn posting_to_slack(self, origin: Option<Origin>) -> Self {
+        Self {
+            slack: origin,
+            ..self
         }
     }
 
@@ -1310,7 +1347,7 @@ impl<'c> Ledger<'c> {
     /// Notes a change the call made, for the history. The grant is the proof the call may make
     /// it; the runner writes every change noted, as the grant's actor, just before it commits.
     fn record<C: Capability>(&mut self, _grant: &Grant<C>, change: Change) {
-        self.changes.push(change);
+        self.changes.push(Noted::own(change));
     }
 
     /// Notes that the call's changes fence reservations off: its history write first locks the
@@ -1326,7 +1363,11 @@ impl<'c> Ledger<'c> {
     /// the changes recorded: a deployment's entry is never one of Tidegate's own changes, so it
     /// needs no grant.
     pub(crate) fn note(&mut self, entry: DeploymentEntry) {
-        self.changes.push(entry.into_change());
+        let access = entry.is_access_change();
+        self.changes.push(Noted {
+            change: entry.into_change(),
+            access,
+        });
     }
 
     /// Makes `person` a member with `role`, keeping the tenant's count of admins, and records it
@@ -1375,13 +1416,13 @@ impl<'c> Ledger<'c> {
             return Ok(None);
         }
         let member = member_of(person.as_str(), &row.email, row.name, role.as_str())?;
-        self.changes.push(Change::MemberAdded {
+        self.changes.push(Noted::own(Change::MemberAdded {
             member: MemberDescription {
                 person: member.person.as_str().to_owned(),
                 email: member.email.as_str().to_owned(),
                 role: member.role,
             },
-        });
+        }));
         Ok(Some(member))
     }
 
@@ -1399,8 +1440,10 @@ impl<'c> Ledger<'c> {
                 .meters
                 .iter()
                 .filter(|meter| defined.contains(meter.id.as_str()))
-                .map(|meter| Change::MeterDefined {
-                    meter: meter.clone(),
+                .map(|meter| {
+                    Noted::own(Change::MeterDefined {
+                        meter: meter.clone(),
+                    })
                 }),
         );
         Ok(())
@@ -1447,10 +1490,15 @@ impl<'c> Ledger<'c> {
     /// reservation writing now to commit and holds off every later one until this commits. It
     /// comes after every other row the change locks, so a reservation it waits for never waits
     /// for the change.
+    ///
+    /// First, it queues the posts of the call's access changes ([`Ledger::post_access_changes`]),
+    /// in the same transaction, so every access change recorded is posted once and one that
+    /// fails is posted nowhere.
     pub async fn write_history(&mut self, actor: &Actor) -> Result<(), LedgerError> {
         if self.changes.is_empty() {
             return Ok(());
         }
+        self.post_access_changes(actor).await?;
         if self.fences {
             sqlx::query!(
                 "SELECT 1 AS fenced FROM tenants WHERE id = $1 FOR UPDATE",
@@ -1462,7 +1510,8 @@ impl<'c> Ledger<'c> {
                 doing: "fencing reservations off",
             })?;
         }
-        let changes = std::mem::take(&mut self.changes);
+        let noted = std::mem::take(&mut self.changes);
+        let changes: Vec<&Change> = noted.iter().map(|noted| &noted.change).collect();
         let count = i64::try_from(changes.len()).unwrap_or(i64::MAX);
         sqlx::query!(
             "WITH next AS (
@@ -1483,6 +1532,110 @@ impl<'c> Ledger<'c> {
         .context(QuerySnafu {
             doing: "recording changes",
         })?;
+        Ok(())
+    }
+
+    /// Locks the tenant's row as the history's write will (`FOR NO KEY UPDATE`), until the
+    /// change commits, for a change about to lock a Slack channel's row. Every change that locks
+    /// a channel takes the tenant first, as a change of an admin's membership already has (it
+    /// keeps the tenant's count of admins), so no two changes ever wait on each other for them.
+    /// Reservations only `KEY SHARE` the tenant's row, so they don't wait for it. One statement.
+    pub(super) async fn lock_tenant_for_slack(&mut self) -> Result<(), LedgerError> {
+        sqlx::query!(
+            "SELECT 1 AS locked FROM tenants WHERE id = $1 FOR NO KEY UPDATE",
+            self.tenant.as_str(),
+        )
+        .fetch_optional(&mut *self.conn)
+        .await
+        .context(QuerySnafu {
+            doing: "locking the organization before its Slack channels",
+        })?;
+        Ok(())
+    }
+
+    /// Queues a post of each of the call's access changes, made by `actor`, to each of the
+    /// organization's Slack channels that get access changes and that Slack hasn't stopped
+    /// taking posts for, when the deployment posts to Slack. It locks those channels
+    /// `FOR KEY SHARE` until the change commits, so a channel removed meanwhile waits for it
+    /// rather than failing its post's reference, after the tenant's row
+    /// ([`Ledger::lock_tenant_for_slack`]). Nothing for a call that made no access change; two
+    /// statements when no channel gets them; three when one does.
+    async fn post_access_changes(&mut self, actor: &Actor) -> Result<(), LedgerError> {
+        let Some(origin) = self.slack.clone() else {
+            return Ok(());
+        };
+        if !self.changes.iter().any(|noted| noted.access) {
+            return Ok(());
+        }
+        self.lock_tenant_for_slack().await?;
+        let person = match actor {
+            Actor::Person { user, .. } => Some(user.as_str()),
+            Actor::Key { .. } | Actor::Deployment { .. } => None,
+        };
+        let channels = sqlx::query!(
+            r#"SELECT c.workspace_id, c.channel_id, t.name AS organization,
+                      p.name AS "person_name?", p.email AS "person_email?"
+               FROM slack_channels c
+               JOIN tenants t ON t.id = c.tenant_id
+               LEFT JOIN people p ON p.id = $2
+               WHERE c.tenant_id = $1 AND c.access_changes AND c.problem IS NULL
+               ORDER BY c.workspace_id, c.channel_id
+               FOR KEY SHARE OF c"#,
+            self.tenant.as_str(),
+            person,
+        )
+        .fetch_all(&mut *self.conn)
+        .await
+        .context(QuerySnafu {
+            doing: "reading the Slack channels that get access changes",
+        })?;
+        let Some(first) = channels.first() else {
+            return Ok(());
+        };
+        let context = AccessPost {
+            organization: &first.organization,
+            actor,
+            person: first.person_email.as_deref().map(|email| Named {
+                name: first.person_name.as_deref(),
+                email,
+            }),
+            origin: &origin,
+            tenant: &self.tenant,
+        };
+        let payloads = self
+            .changes
+            .iter()
+            .filter(|noted| noted.access)
+            .filter_map(|noted| access_post(&context, &noted.change))
+            .collect::<Vec<_>>();
+        let ids = channels
+            .iter()
+            .map(|channel| {
+                Ok((
+                    SlackWorkspaceId::parse(&channel.workspace_id)
+                        .map_err(invalid("a Slack workspace's id"))?,
+                    SlackChannelId::parse(&channel.channel_id)
+                        .map_err(invalid("a Slack channel's id"))?,
+                ))
+            })
+            .collect::<Result<Vec<_>, LedgerError>>()?;
+        let queued = payloads
+            .iter()
+            .flat_map(|payload| {
+                ids.iter().map(|(workspace, channel)| QueuedPost {
+                    tenant: &self.tenant,
+                    workspace,
+                    channel,
+                    payload,
+                    kind: PostKind::AccessChange,
+                })
+            })
+            .collect::<Vec<_>>();
+        enqueue_posts(&mut *self.conn, self.now.get(), &queued)
+            .await
+            .context(QuerySnafu {
+                doing: "queueing access changes' Slack posts",
+            })?;
         Ok(())
     }
 

@@ -184,16 +184,18 @@ impl Fixture {
         send(&self.app, method, &uri, &headers, body).await
     }
 
-    /// Starts adding a channel as the admin: Slack's URL, and the cookie the answer set, as
-    /// `name=value`.
+    /// Starts adding a channel that gets `alerts` and no access changes as the admin: Slack's
+    /// URL, and the cookie the answer set, as `name=value`.
     async fn start(&self, alerts: Value) -> (Url, String) {
+        self.start_posts(json!({ "alerts": alerts, "accessChanges": false }))
+            .await
+    }
+
+    /// Starts adding a channel that gets `posts` (the request's body) as the admin: Slack's
+    /// URL, and the cookie the answer set, as `name=value`.
+    async fn start_posts(&self, posts: Value) -> (Url, String) {
         let answer = self
-            .call(
-                "POST",
-                "/slack-installs",
-                &self.admin,
-                Some(json!({ "alerts": alerts })),
-            )
+            .call("POST", "/slack-installs", &self.admin, Some(posts))
             .await;
         assert_eq!(answer.status.as_u16(), 200, "{answer:?}");
         let url = Url::parse(answer.json()["url"].as_str().unwrap()).unwrap();
@@ -233,9 +235,16 @@ impl Fixture {
         code
     }
 
-    /// Adds `channel`, getting `alerts`, as an admin does: start, choose at Slack, come back.
+    /// Adds `channel`, getting `alerts` and no access changes, as an admin does: start, choose
+    /// at Slack, come back.
     async fn add(&self, channel: &'static str, alerts: Value) {
-        let (url, cookie) = self.start(alerts).await;
+        self.add_posts(channel, json!({ "alerts": alerts, "accessChanges": false }))
+            .await;
+    }
+
+    /// Adds `channel`, getting `posts` (the request's body), as an admin does.
+    async fn add_posts(&self, channel: &'static str, posts: Value) {
+        let (url, cookie) = self.start_posts(posts).await;
         let query = format!(
             "code={}&state={}",
             self.code_for(channel),
@@ -308,7 +317,8 @@ async fn an_admin_adds_a_channel_through_slack_and_it_is_greeted() {
         fixture.channels().await,
         json!([{
             "workspaceId": "T0ACME", "workspace": "Acme", "channelId": "C0SRE", "channel": "#c0sre",
-            "alerts": { "_tag": "All" }, "addedAt": october(), "problem": null,
+            "alerts": { "_tag": "All" }, "accessChanges": false, "addedAt": october(),
+            "problem": null,
         }])
     );
 
@@ -521,7 +531,9 @@ async fn an_admin_changes_and_removes_a_channel_and_a_member_may_only_look() {
     let fixture = Fixture::new().await;
     fixture.add("C0SRE", json!({ "_tag": "All" })).await;
     let path = "/slack-channels/T0ACME/C0SRE";
-    let chosen = json!({ "alerts": { "_tag": "Chosen", "budgets": [], "apps": [] } });
+    let chosen = json!({
+        "alerts": { "_tag": "Chosen", "budgets": [], "apps": [] }, "accessChanges": false,
+    });
 
     let by_member = fixture
         .call("PUT", path, &fixture.member, Some(chosen.clone()))
@@ -534,7 +546,10 @@ async fn an_admin_changes_and_removes_a_channel_and_a_member_may_only_look() {
             "PUT",
             path,
             &fixture.admin,
-            Some(json!({ "alerts": { "_tag": "Chosen", "budgets": ["nightly"], "apps": [] } })),
+            Some(json!({
+                "alerts": { "_tag": "Chosen", "budgets": ["nightly"], "apps": [] },
+                "accessChanges": false,
+            })),
         )
         .await;
     let unknown_channel = fixture
@@ -571,7 +586,7 @@ async fn a_deployment_without_slack_says_so_and_refuses_to_start_an_addition() {
             "POST",
             "/slack-installs",
             &fixture.admin,
-            Some(json!({ "alerts": { "_tag": "All" } })),
+            Some(json!({ "alerts": { "_tag": "All" }, "accessChanges": false })),
         )
         .await;
     let callback = fixture
@@ -587,4 +602,94 @@ async fn a_deployment_without_slack_says_so_and_refuses_to_start_an_addition() {
     let on = Fixture::new().await;
     let features = send(&on.app, "GET", "/features", &[], Body::empty()).await;
     assert_eq!(features.json()["slack"], true);
+}
+
+#[tokio::test]
+async fn a_channel_of_access_changes_alone_is_posted_each_as_it_is_made() {
+    let fixture = Fixture::new().await;
+    fixture
+        .add_posts(
+            "C0ACCESS",
+            json!({ "alerts": { "_tag": "None" }, "accessChanges": true }),
+        )
+        .await;
+    send_due_posts(&fixture.state).await;
+
+    let created = fixture
+        .call(
+            "POST",
+            "/keys",
+            &fixture.admin,
+            Some(json!({ "name": "ci", "role": "spender" })),
+        )
+        .await;
+    assert_eq!(created.status.as_u16(), 201, "{created:?}");
+    send_due_posts(&fixture.state).await;
+
+    assert_eq!(
+        fixture.channels().await,
+        json!([{
+            "workspaceId": "T0ACME", "workspace": "Acme", "channelId": "C0ACCESS",
+            "channel": "#c0access", "alerts": { "_tag": "None" }, "accessChanges": true,
+            "addedAt": october(), "problem": null,
+        }])
+    );
+    let posted = fixture.posted();
+    let texts = posted
+        .iter()
+        .map(|(channel, post)| (channel.as_str(), post["text"].as_str().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(
+        texts[0].1.contains("It will get access changes"),
+        "{texts:?}"
+    );
+    assert_eq!(texts[1].0, "C0ACCESS");
+    let secret = created.json()["secret"].as_str().unwrap().to_owned();
+    assert!(
+        texts[1].1.starts_with(
+            "Ada Admin (admin@example.test) created spender key ci for Test in `production`."
+        ),
+        "{texts:?}"
+    );
+    assert!(!texts[1].1.contains(&secret), "never the key's secret");
+}
+
+#[tokio::test]
+async fn a_channel_that_would_get_nothing_is_refused() {
+    let fixture = Fixture::new().await;
+    fixture.add("C0SRE", json!({ "_tag": "All" })).await;
+    let nothing = json!({ "alerts": { "_tag": "None" }, "accessChanges": false });
+
+    let started = fixture
+        .call(
+            "POST",
+            "/slack-installs",
+            &fixture.admin,
+            Some(nothing.clone()),
+        )
+        .await;
+    let changed = fixture
+        .call(
+            "PUT",
+            "/slack-channels/T0ACME/C0SRE",
+            &fixture.admin,
+            Some(nothing),
+        )
+        .await;
+
+    for refused in [started, changed] {
+        refused.envelope(400, "BadRequest");
+        assert!(
+            refused.json()["message"]
+                .as_str()
+                .unwrap()
+                .contains("a channel gets budget alerts, access changes, or both"),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(
+        fixture.channels().await[0]["alerts"],
+        json!({ "_tag": "All" })
+    );
 }

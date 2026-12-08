@@ -234,8 +234,8 @@ pub enum Change {
         /// The address it had.
         address: String,
     },
-    /// A Slack channel was added to the organization's budget alerts, or added again, which
-    /// replaces which budgets' alerts it gets.
+    /// A Slack channel was added to the organization's alerts, or added again, which replaces
+    /// what it gets.
     SlackChannelAdded {
         /// The workspace's name, as Slack named it then. A plain string, as the history keeps
         /// what it recorded.
@@ -244,8 +244,14 @@ pub enum Change {
         channel: String,
         /// Which budgets' alerts it gets.
         alerts: ChannelAlerts,
+        /// Whether it gets the organization's access changes. Recorded before channels could,
+        /// false.
+        #[serde(default, rename = "accessChanges")]
+        #[schema(required = true)]
+        access_changes: bool,
     },
-    /// Which budgets' alerts a Slack channel gets changed. Recorded only when it differs.
+    /// What a Slack channel gets changed: which budgets' alerts, whether access changes, or
+    /// both. Recorded only when it differs.
     SlackChannelAlertsChanged {
         /// The workspace's name.
         workspace: String,
@@ -255,8 +261,16 @@ pub enum Change {
         before: ChannelAlerts,
         /// Which it gets after.
         after: ChannelAlerts,
+        /// Whether it got access changes before. Recorded before channels could, false.
+        #[serde(default, rename = "accessChangesBefore")]
+        #[schema(required = true)]
+        access_changes_before: bool,
+        /// Whether it gets them after. Recorded before channels could, false.
+        #[serde(default, rename = "accessChangesAfter")]
+        #[schema(required = true)]
+        access_changes_after: bool,
     },
-    /// A Slack channel was removed from the organization's budget alerts.
+    /// A Slack channel was removed from the organization's alerts.
     SlackChannelRemoved {
         /// The workspace's name.
         workspace: String,
@@ -335,17 +349,62 @@ pub enum Change {
     },
 }
 
+impl Change {
+    /// Whether the change is one of Tidegate's own to who has access to the organization, which
+    /// the Slack channels that get access changes are told of: a person added (or joining), a
+    /// member's role changed, a member removed (or leaving), or a key created or revoked. A
+    /// deployment's entry is one only when the deployment marked it so
+    /// ([`DeploymentEntry::access_change`]), which the change itself doesn't record.
+    pub fn changes_access(&self) -> bool {
+        match self {
+            Self::MemberAdded { .. }
+            | Self::MemberRoleChanged { .. }
+            | Self::MemberRemoved { .. }
+            | Self::KeyCreated { .. }
+            | Self::KeyRevoked { .. } => true,
+            Self::AppDefined { .. }
+            | Self::AppRemoved { .. }
+            | Self::MeterDefined { .. }
+            | Self::MeterRemoved { .. }
+            | Self::PriceSet { .. }
+            | Self::PriceRemoved { .. }
+            | Self::BudgetDefined { .. }
+            | Self::LimitChanged { .. }
+            | Self::BudgetRemoved { .. }
+            | Self::BudgetStatusChanged { .. }
+            | Self::BudgetRenamed { .. }
+            | Self::BudgetAlertsChanged { .. }
+            | Self::AlertAddressSet { .. }
+            | Self::AlertAddressRemoved { .. }
+            | Self::SlackChannelAdded { .. }
+            | Self::SlackChannelAlertsChanged { .. }
+            | Self::SlackChannelRemoved { .. }
+            | Self::GitHubConnected { .. }
+            | Self::GitHubSettingsChanged { .. }
+            | Self::GitHubDisconnected { .. }
+            | Self::Deployment { .. } => false,
+        }
+    }
+}
+
 /// Where a deployment entry's summary shows its subject.
 pub const SUBJECT: &str = "{subject}";
 
 /// An entry a deployment appends to a tenant's history, checked: its summary places the
 /// subject, with [`SUBJECT`], exactly when it has one, and only once.
+///
+/// An entry may also be a change to who has access to the organization, such as an invitation
+/// sent, declined, or withdrawn ([`DeploymentEntry::access_change`]): then, as it is recorded, it
+/// is posted to the organization's Slack channels that get access changes, as Tidegate's own
+/// access changes are ([`Change::changes_access`]), the post saying who made it and its summary,
+/// with its subject in place. Whether it was posted is not recorded in the history.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeploymentEntry {
     kind: Kind,
     summary: Summary,
     subject: Option<Email>,
     details: Value,
+    access_change: bool,
 }
 
 impl DeploymentEntry {
@@ -371,6 +430,7 @@ impl DeploymentEntry {
                 summary,
                 subject,
                 details,
+                access_change: false,
             }),
             (Some(_), _) => Err(InvalidValue::new(format!(
                 "an entry with a subject must place it in its summary with {SUBJECT}, once"
@@ -379,6 +439,21 @@ impl DeploymentEntry {
                 "an entry without a subject can't place one with {SUBJECT}"
             ))),
         }
+    }
+
+    /// The same entry, marked a change to who has access to the organization, so the Slack
+    /// channels that get access changes are told of it as it is recorded.
+    #[must_use]
+    pub fn access_change(self) -> Self {
+        Self {
+            access_change: true,
+            ..self
+        }
+    }
+
+    /// Whether the entry is marked a change to who has access to the organization.
+    pub fn is_access_change(&self) -> bool {
+        self.access_change
     }
 
     /// The entry, as the history records it.

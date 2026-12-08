@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { AppId, BudgetId } from "../../src/model.ts";
-import { channelGets, listed } from "./slack-channels.ts";
+import { channelGets, channelPosts, listed } from "./slack-channels.ts";
 
 describe("what a Slack channel gets", () => {
   const chosen = (budgets: string[], apps: string[]) =>
@@ -29,8 +29,18 @@ describe("what a Slack channel gets", () => {
     );
   });
 
-  it("says when every choice was removed", () => {
+  it("says when every choice was removed, apart from a channel set to get none", () => {
     expect(channelGets(chosen([], []))).toBe("nothing (selected budgets and apps were removed)");
+    expect(channelGets({ _tag: "None" })).toBe("none");
+  });
+
+  it("says access changes beside budget alerts, or alone", () => {
+    expect(channelPosts({ _tag: "All" }, false)).toBe("all budgets");
+    expect(channelPosts({ _tag: "All" }, true)).toBe("all budgets and access changes");
+    expect(channelPosts({ _tag: "None" }, true)).toBe("access changes");
+    expect(channelPosts(chosen(["daily", "search"], []), true)).toBe(
+      "daily and search, and access changes",
+    );
   });
 
   it("lists words as a sentence does", () => {

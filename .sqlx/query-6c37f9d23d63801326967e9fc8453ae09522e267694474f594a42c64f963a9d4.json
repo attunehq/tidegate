@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM slack_outbox WHERE kind = $1 AND strpos(payload ->> 'text', $2) > 0",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6c37f9d23d63801326967e9fc8453ae09522e267694474f594a42c64f963a9d4"
+}

@@ -68,8 +68,8 @@ pub use price::{
 pub use reserve::{Reservation, ReserveRequest, SettleRequest, Settlement};
 pub use retention::{Keep, Purged, Retention};
 pub use slack::{
-    ChannelAlerts, MAX_CHANNEL_CHOICES, SetChannelAlerts, SlackChannel, SlackInstallStart,
-    SlackProblem, StartSlackInstall,
+    ChannelAlerts, ChannelPosts, MAX_CHANNEL_CHOICES, NOTHING_POSTED, SlackChannel,
+    SlackInstallStart, SlackProblem,
 };
 pub use spend::{
     Boundaries, GroupBy, MAX_PERIODS, SpendFilter, SpendGroupBy, SpendQuery, SpendReport, SpendRow,

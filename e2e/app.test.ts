@@ -334,7 +334,7 @@ describe("the app", () => {
     await dialog.getByLabel("ID").fill(meter);
     await dialog.getByLabel("Vendor", { exact: true }).fill("openai");
     await dialog.getByLabel("Vendor meter").fill("input_tokens");
-    await dialog.getByLabel("Dollars").fill("2.50");
+    await dialog.getByLabel("Dollars", { exact: true }).fill("2.50");
     await pick(page, dialog.getByLabel("Per"), "per 1K units");
     await dialog.getByRole("button", { name: "Create meter and price" }).click();
     await dialog.getByText(`${meter} is ready. Add a budget?`).waitFor();
@@ -346,7 +346,7 @@ describe("the app", () => {
     // A price set by mistake, removed again.
     await choose(page, tokens, "Set price");
     dialog = page.getByRole("dialog");
-    await dialog.getByLabel("Dollars").fill("9");
+    await dialog.getByLabel("Dollars", { exact: true }).fill("9");
     await dialog.getByLabel("Starts (UTC)").fill("2100-01-01T00:00");
     await dialog.getByRole("button", { name: "Save price" }).click();
     await dialog.waitFor({ state: "hidden" });
@@ -700,7 +700,7 @@ describe("the app", () => {
     await dialog.getByLabel("ID").fill(spare);
     await dialog.getByLabel("Vendor", { exact: true }).fill("openai");
     await dialog.getByLabel("Vendor meter").fill("output_tokens");
-    await dialog.getByLabel("Dollars").fill("10");
+    await dialog.getByLabel("Dollars", { exact: true }).fill("10");
     await dialog.getByRole("button", { name: "Create meter and price" }).click();
     await dialog.getByRole("button", { name: "Set up manually" }).click();
     dialog = page.getByRole("dialog", { name: "New budget" });
@@ -1180,7 +1180,7 @@ describe("the app", () => {
     await page.context().close();
   });
 
-  it("lets an admin add a Slack channel through Slack, choose what it gets, and remove it", async () => {
+  it("lets an admin add a Slack channel through Slack, choose what it gets, access changes too, and remove it", async () => {
     const page = await signedIn("admin", "/settings/alerts");
     await page.getByRole("button", { name: "Add channel" }).click();
     const adding = page.getByRole("dialog");
@@ -1191,7 +1191,8 @@ describe("the app", () => {
     await page.getByText("Channel added.", { exact: false }).waitFor();
     await page.waitForURL(`${origin}/settings/alerts`);
     const row = page.getByRole("listitem").filter({ hasText: "#team-web" });
-    await row.getByText("Alerts: all budgets.").waitFor();
+    await row.getByText("Budget alerts: all budgets.").waitFor();
+    expect(await row.getByText("Access changes: on.").count()).toBe(0);
 
     await choose(page, row, "Change alerts");
     const changing = page.getByRole("dialog");
@@ -1199,15 +1200,30 @@ describe("the app", () => {
     await changing.getByRole("checkbox", { name: "daily", exact: true }).check();
     await changing.getByRole("button", { name: "Save" }).click();
     await changing.waitFor({ state: "hidden" });
-    await row.getByText("Alerts: daily.").waitFor();
+    await row.getByText("Budget alerts: daily.").waitFor();
+
+    // A channel can get access changes alone, but not nothing at all.
+    await choose(page, row, "Change alerts");
+    await changing.getByRole("radio", { name: "None" }).check();
+    await changing.getByRole("button", { name: "Save" }).click();
+    await changing.getByText("Choose budget alerts, access changes, or both.").waitFor();
+    await changing.getByRole("checkbox", { name: /Access changes/ }).check();
+    await changing.getByRole("button", { name: "Save" }).click();
+    await changing.waitFor({ state: "hidden" });
+    await row.getByText("Budget alerts: none.").waitFor();
+    await row.getByText("Access changes: on.").waitFor();
 
     await choose(page, row, "Remove");
     await confirmed(page, "Remove");
     await row.waitFor({ state: "detached" });
     await openSetting(page, "History");
     await page.getByText("Ada Admin removed Slack channel #team-web in Development.").waitFor();
-    expect(await page.locator("main ol").first().innerText()).toContain(
+    const history = await page.locator("main ol").first().innerText();
+    expect(history).toContain(
       "Ada Admin updated alerts for Slack channel #team-web in Development from all budgets to daily.",
+    );
+    expect(history).toContain(
+      "Ada Admin updated alerts for Slack channel #team-web in Development from daily to access changes.",
     );
     await page.context().close();
   });

@@ -44,7 +44,7 @@ sizing. See [DESIGN.md](../DESIGN.md#server) for the architecture behind it.
 | `erase-person [--yes] <email>`             | Manual, for user erasure requests      | Scrubs a user who is not in the organization: replaces their name, email, and Google account with placeholders, ends sessions, unlinks sign-in providers, and redacts their name/email from the organization's history. Rejects active members (naming the organization). Irreversible; dry-runs unless `--yes` is passed. Needs only `DATABASE_URL`.                                                                                                   |
 
 `serve` refuses to start (exiting non-zero) if the database schema is older than required (this
-build requires schema version 22). Always run `migrate` before rolling the Deployment. Every
+build requires schema version 23). Always run `migrate` before rolling the Deployment. Every
 migration keeps the schema backward-compatible with the immediately preceding release so old
 replicas can keep serving during a rolling update, with two historical exceptions (migrations 5
 and 6); see [Migration notes](#migration-notes) for upgrade details across schema versions.
@@ -95,7 +95,7 @@ and 6); see [Migration notes](#migration-notes) for upgrade details across schem
 | `SMTP_PASSWORD`             | no               |                   | SMTP password. **Secret.**                                                                                                                                                                                                                                                                               |
 | `MAIL_FROM`                 | with `SMTP_HOST` |                   | Sender address authorized by your SMTP server, with or without display name (e.g. `Tidegate <alerts@tidegate.example.com>`).                                                                                                                                                                             |
 | `MAIL`                      | no               | `on`              | Master toggle for outbound email. `off` disables sending (behaving as if `SMTP_HOST` were unset) while still validating `SMTP_*` and `MAIL_FROM` at startup (handy while waiting on provider approval like Amazon SES sandbox exit). `on` requires `SMTP_HOST`.                                          |
-| `SLACK_CLIENT_ID`           | no               |                   | Slack app client ID for posting budget alerts (see below). Public. Must be paired with `SLACK_CLIENT_SECRET`; leaving both unset disables Slack integration.                                                                                                                                             |
+| `SLACK_CLIENT_ID`           | no               |                   | Slack app client ID for posting budget alerts and access changes (see below). Public. Must be paired with `SLACK_CLIENT_SECRET`; leaving both unset disables Slack integration.                                                                                                                          |
 | `SLACK_CLIENT_SECRET`       | no               |                   | Slack app client secret. **Secret.**                                                                                                                                                                                                                                                                     |
 | `PORT`                      | no               | `8080`            | HTTP listen port.                                                                                                                                                                                                                                                                                        |
 | `DATABASE_POOL_SIZE`        | no               | `10`              | Maximum Postgres connections per replica.                                                                                                                                                                                                                                                                |
@@ -338,10 +338,10 @@ Rolling back across migration 6 is not supported, even briefly; fix forward or r
 (which loses all subsequent data). If an old replica did serve against schema 6, all counter
 columns must be rebuilt from source rows just as migration 6 initializes them. Starting with
 migration 6, every build sets its Postgres application name to `tidegate-<schema_version>`
-(`tidegate-6` through `tidegate-22`), allowing future breaking migrations to detect incompatible
+(`tidegate-6` through `tidegate-23`), allowing future breaking migrations to detect incompatible
 replicas. After migration 6 rolls out, deployments return to standard rolling updates.
 
-### Rolling migrations (7–22)
+### Rolling migrations (7–23)
 
 - **Migration 7:** adds three nullable columns to `sessions` (sign-in provider, verified email,
   and hosted domain), ignored by older replicas.
@@ -397,3 +397,10 @@ replicas. After migration 6 rolls out, deployments return to standard rolling up
   recount. Replicas on schema 20 or 21 price spend the same either way. Pre-20 replicas would see
   those meters unpriced, so the migration refuses to run while one is connected (application name
   `tidegate-19`). Finish the schema 20 rollout first.
+- **Migration 23:** adds `slack_channels.access_changes` and `slack_channels.no_budgets`, and
+  `slack_installs.access_changes`, all defaulting to `false`, so existing channels keep getting
+  exactly what they did. Old replicas ignore the columns: they post no access changes, and a
+  channel they re-add or change keeps its access-changes setting. Wait for the rollout to finish
+  before adding channels with the new choices: if Slack's callback lands on an old replica, it
+  drops the access-changes choice, and fails an addition set to no budget alerts (the admin adds
+  the channel again).

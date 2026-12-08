@@ -1,14 +1,21 @@
 //! What Tidegate posts to Slack: a budget's alerts, saying what the mail says in Slack's markup,
 //! with nothing an organization names able to make a link or a mention, kept to the length Slack
-//! shows whole; and the post that greets a channel.
+//! shows whole; a change to who has access to the organization, saying who did what to whom; and
+//! the post that greets a channel.
 
 use serde_json::{Value, json};
+use tidegate_domain::ids::{ActorLabel, Email, Kind, Summary};
 use tidegate_domain::ids::{OrganizationName, TenantId};
 use tidegate_domain::maps::Split;
-use tidegate_domain::model::{Alert, AlertKind, BudgetDefinition, ChannelAlerts, Window};
+use tidegate_domain::model::{
+    Actor, Alert, AlertKind, BudgetDefinition, Change, ChannelAlerts, DeploymentEntry, Through,
+    Window,
+};
 use tidegate_domain::num::AlertPercent;
 use tidegate_domain::rules::alerts::{AlertMail, Firing};
-use tidegate_domain::rules::slack::{POST_LENGTH, alert_post, welcome_post};
+use tidegate_domain::rules::slack::{
+    AccessPost, Named, POST_LENGTH, access_post, actor_name, alert_post, welcome_post,
+};
 use tidegate_domain::rules::totals::Total;
 use tidegate_domain::site::Origin;
 
@@ -163,6 +170,7 @@ fn the_welcome_says_who_added_the_channel_and_what_it_will_get() {
         "Attune <& co>",
         "Ada Lovelace",
         &ChannelAlerts::All {},
+        false,
         &origin(),
         &tenant,
     );
@@ -176,4 +184,202 @@ fn the_welcome_says_who_added_the_channel_and_what_it_will_get() {
          it in Tidegate>_"
     );
     assert_eq!(json!(post["mrkdwn"]), json!(true));
+}
+
+#[test]
+fn the_welcome_says_a_channel_gets_access_changes_with_budget_alerts_or_alone() {
+    let tenant: TenantId = accept(r#""org_attune""#);
+    let welcome = |alerts: &ChannelAlerts| {
+        let post = welcome_post("Attune", "Ada Lovelace", alerts, true, &origin(), &tenant);
+        text(&post).lines().next().unwrap().to_owned()
+    };
+
+    assert_eq!(
+        welcome(&ChannelAlerts::All {}),
+        "Ada Lovelace added this channel to Attune's alerts on Tidegate. It will get every \
+         budget's alerts: a post as a budget's spend nears its limit. It will also get access \
+         changes: a post as people join, leave, or change roles, and as API keys are created or \
+         revoked."
+    );
+    assert_eq!(
+        welcome(&ChannelAlerts::None {}),
+        "Ada Lovelace added this channel to Attune's alerts on Tidegate. It will get access \
+         changes: a post as people join, leave, or change roles, and as API keys are created or \
+         revoked."
+    );
+}
+
+/// An access change's post's text, in Attune <& co>, by `actor`, whose row, for a person, is
+/// Jess's.
+fn access_text(actor: &Actor, change: &Change) -> Option<String> {
+    let tenant: TenantId = accept(r#""org_attune""#);
+    let origin = origin();
+    let context = AccessPost {
+        organization: "Attune <& co>",
+        actor,
+        person: Some(Named {
+            name: Some("Jess"),
+            email: "jess@attune.test",
+        }),
+        origin: &origin,
+        tenant: &tenant,
+    };
+    access_post(&context, change).map(|post| text(&post).to_owned())
+}
+
+/// The first line of an access change's post, by Jess, `user_jess`.
+fn by_jess(change: &str) -> String {
+    let text = access_text(&Actor::person("user_jess"), &accept(change)).expect("posted");
+    text.lines().next().unwrap().to_owned()
+}
+
+#[test]
+fn an_access_change_says_who_did_what_to_whom_in_the_organization() {
+    let attune = "Attune &lt;&amp; co&gt;";
+    for (change, says) in [
+        (
+            r#"{"_tag":"MemberAdded","member":{"person":"user_alex","email":"alex@attune.test","role":"member"}}"#,
+            format!("Jess (jess@attune.test) added alex@attune.test to {attune} as a member."),
+        ),
+        (
+            r#"{"_tag":"MemberAdded","member":{"person":"user_jess","email":"jess@attune.test","role":"admin"}}"#,
+            format!("Jess (jess@attune.test) joined {attune} as an admin."),
+        ),
+        (
+            r#"{"_tag":"MemberRoleChanged","person":"user_alex","email":"alex@attune.test","before":"member","after":"admin"}"#,
+            format!("Jess (jess@attune.test) made alex@attune.test an admin of {attune}."),
+        ),
+        (
+            r#"{"_tag":"MemberRoleChanged","person":"user_alex","email":"alex@attune.test","before":"admin","after":"member"}"#,
+            format!(
+                "Jess (jess@attune.test) changed alex@attune.test's role in {attune} from admin \
+                 to member."
+            ),
+        ),
+        (
+            r#"{"_tag":"MemberRemoved","member":{"person":"user_alex","email":"alex@attune.test","role":"admin"}}"#,
+            format!(
+                "Jess (jess@attune.test) removed alex@attune.test from {attune} (was an admin)."
+            ),
+        ),
+        (
+            r#"{"_tag":"MemberRemoved","member":{"person":"user_jess","email":"jess@attune.test","role":"member"}}"#,
+            format!("Jess (jess@attune.test) left {attune}."),
+        ),
+        (
+            r#"{"_tag":"KeyCreated","key":{"id":"k1","name":"ci <runner>","role":"spender","app":"web","environment":"staging"}}"#,
+            format!(
+                "Jess (jess@attune.test) created spender key ci &lt;runner&gt; for {attune}'s app \
+                 `web` in `staging`."
+            ),
+        ),
+        (
+            r#"{"_tag":"KeyRevoked","key":{"id":"k1","name":"ci","role":"manager","app":null,"environment":"production"}}"#,
+            format!("Jess (jess@attune.test) revoked manager key ci for {attune} in `production`."),
+        ),
+    ] {
+        assert_eq!(by_jess(change), says);
+    }
+}
+
+#[test]
+fn an_access_changes_post_says_why_the_channel_gets_it_and_never_a_keys_secret() {
+    let text = access_text(
+        &Actor::person("user_jess"),
+        &accept(
+            r#"{"_tag":"KeyCreated","key":{"id":"k1","name":"ci","role":"spender","app":null,"environment":"production"}}"#,
+        ),
+    )
+    .unwrap();
+
+    assert!(
+        text.ends_with(
+            "\n\n_Posted here because an admin of Attune &lt;&amp; co&gt; added this channel for \
+             access changes. <https://tidegate.example.test/settings/alerts?organization=\
+             org_attune|Change it in Tidegate>_"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("k1"), "a key is told by its name: {text}");
+}
+
+#[test]
+fn a_deployments_entry_posts_its_summary_with_its_subject_in_place() {
+    let entry = |summary: &str, subject: Option<&str>| {
+        DeploymentEntry::new(
+            Kind::parse("invitation.sent").unwrap(),
+            Summary::parse(summary).unwrap(),
+            subject.map(|email| Email::parse(email).unwrap()),
+            json!({}),
+        )
+        .unwrap()
+        .access_change()
+        .into_change()
+    };
+    let first = |change: &Change| {
+        access_text(&Actor::person("user_jess"), change)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+
+    assert_eq!(
+        first(&entry(
+            "invited {subject} as <an admin>",
+            Some("alex@attune.test")
+        )),
+        "Jess (jess@attune.test) invited alex@attune.test as &lt;an admin&gt;."
+    );
+    assert_eq!(
+        first(&entry("withdrew every invitation!", None)),
+        "Jess (jess@attune.test) withdrew every invitation!"
+    );
+}
+
+#[test]
+fn a_change_that_isnt_to_access_posts_nothing() {
+    let change: Change = accept(r#"{"_tag":"AlertAddressSet","address":"a@attune.test"}"#);
+    assert_eq!(access_text(&Actor::person("user_jess"), &change), None);
+}
+
+#[test]
+fn an_access_changes_actor_is_named_by_label_name_and_email_agent_key_or_deployment() {
+    let jess = Some(Named {
+        name: Some("Jess"),
+        email: "jess@attune.test",
+    });
+    let agent = Actor::person("user_jess").through(Through::Agent {
+        client: "Claude".to_owned(),
+    });
+    let staff =
+        Actor::person("user_sam").labeled(ActorLabel::parse("Sam Lee (Example staff)").unwrap());
+    let key: Actor = accept(r#"{"_tag":"Key","key":"k1"}"#);
+
+    assert_eq!(
+        actor_name(&Actor::person("user_jess"), jess),
+        "Jess (jess@attune.test)"
+    );
+    assert_eq!(
+        actor_name(
+            &Actor::person("user_jess"),
+            Some(Named {
+                name: None,
+                email: "jess@attune.test"
+            })
+        ),
+        "jess@attune.test"
+    );
+    assert_eq!(actor_name(&Actor::person("user_gone"), None), "user_gone");
+    assert_eq!(
+        actor_name(&agent, jess),
+        "Jess (jess@attune.test), through Claude,"
+    );
+    assert_eq!(actor_name(&staff, jess), "Sam Lee (Example staff)");
+    assert_eq!(actor_name(&key, None), "key k1");
+    assert_eq!(
+        actor_name(&Actor::deployment(ActorLabel::tidegate()), None),
+        "Tidegate"
+    );
 }

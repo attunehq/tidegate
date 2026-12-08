@@ -1,6 +1,6 @@
 ---
 title: "Budget alerts"
-summary: "Budget alerts post to Slack channels as spend approaches a limit, before reservations get denied."
+summary: "Budget alerts post to Slack channels as spend approaches a limit, before reservations get denied. Channels can also get access changes."
 order: 6
 ---
 
@@ -72,29 +72,53 @@ resumes and any alert whose threshold was crossed while it was archived will fir
 
 ## Slack channels
 
-Alerts post to as many Slack channels as you want, across one or multiple Slack workspaces. Each channel receives either:
+Alerts post to as many Slack channels as you want, across one or multiple Slack workspaces. Each
+channel's **Budget alerts** setting is one of:
 
-- **Every budget's alerts**, including any budgets created in the future, or
-- **Chosen budgets and apps**: alerts from specific budgets you select plus all budgets (present
+- **All budgets**: every budget's alerts, including any budgets created in the future.
+- **Selected budgets and apps**: alerts from specific budgets you select plus all budgets (present
   and future) belonging to selected [apps](apps.md). Organization-wide budgets don't belong to an
   app, so select them individually.
+- **None**: no budget alerts, for a channel that only gets access changes.
 
 This lets a team channel and an on-call channel both follow a specific app, while a company-wide
 channel follows everything. Each Slack message shows which alerts fired and current spend, links
 directly to the budget on the Budgets page (scrolling to and highlighting it), and notes why the
 channel received it with a link to update the subscription.
 
+### Access changes
+
+A channel can also get **Access changes**, which is off unless an admin turns it on. Tidegate then
+posts each change to who can use the organization, as it's made:
+
+- Someone joins the organization or is added to it.
+- A member's role changes, including a promotion to admin.
+- Someone leaves the organization or is removed from it.
+- An API key is created or revoked.
+
+Each post says who made the change and to whom, by name and email, such as "Ada Admin
+(ada@example.com) made alex@example.com an admin of Acme." A key's post includes its name, role,
+app, and environment, never the key itself. Self-hosted deployments that extend Tidegate can post
+their own access events, such as invitations, the same way.
+
+A channel gets budget alerts, access changes, or both. Saving a channel with **None** and access
+changes off is rejected with "Choose budget alerts, access changes, or both."
+
+### Connecting a channel
+
 To connect a channel, an admin goes to **Settings > Alerts**, clicks **Add channel**, chooses
-which alerts the channel should receive, and clicks **Continue to Slack**. Slack prompts you to
+which budget alerts the channel should receive and whether it gets access changes, and clicks
+**Continue to Slack**. Slack prompts you to
 pick a workspace and channel and authorize Tidegate (some workspaces require a Slack admin to
 approve the app first). Slack then redirects you back to the Alerts page, and Tidegate posts a
 welcome message in the channel right away to confirm delivery. Complete the Slack authorization
 within 10 minutes in the same browser session, or start over. Adding a channel that's already
-connected updates its alert selection.
+connected updates what it receives.
 
 Tidegate can only post to channels explicitly connected this way and cannot read any messages in
-Slack. Admins can change a channel's subscriptions or remove it from its row menu; members can
-view connected channels and their filters. Removing a channel in Tidegate stops posts immediately;
+Slack. Each channel's row shows its budget alerts and, when on, **Access changes: on.** Admins
+can change what a channel receives or remove it from its row menu; members can view connected
+channels and what they receive. Removing a channel in Tidegate stops posts immediately;
 to also remove the app from Slack, have a Slack admin uninstall or remove the integration there.
 Every channel addition, update, and removal is recorded in [History](history.md).
 
@@ -103,7 +127,7 @@ example, the channel was archived or deleted, Tidegate was removed from the work
 workspace permissions blocked posting). Fix the issue in Slack and add the channel again to resume
 delivery. If a budget or app selected for a channel is later deleted, it's dropped from the
 channel's filter; if nothing remains selected, the row notes that the channel won't receive any
-alerts.
+budget alerts.
 
 If a Tidegate deployment doesn't have Slack configured, the Alerts page notes this and hides the
 option to add channels.
@@ -127,4 +151,7 @@ or a [manager key](keys.md), and rejects budgets with windows shorter than a day
 (`422 AlertsNeedDailyWindows`) unless `alerts` is empty. Agents can update alerts using the
 `set_budget_alerts` tool. Initial Slack channel connections must be set up in the web app, while
 the API lets you list, update, and remove connected channels via
-`GET /tenants/{tenant}/slack-channels` and its related endpoints.
+`GET /tenants/{tenant}/slack-channels` and its related endpoints. Adding or updating a channel
+takes what it receives as `{ "alerts": …, "accessChanges": true | false }`, where `alerts` is
+`{ "_tag": "All" }`, `{ "_tag": "Chosen", "budgets": [...], "apps": [...] }`, or
+`{ "_tag": "None" }`. A body with `None` and `accessChanges: false` returns `400`.

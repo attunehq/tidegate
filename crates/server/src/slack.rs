@@ -238,7 +238,7 @@ async fn finish(
     let added = state
         .tenants
         .get(started.tenant.clone())
-        .add_slack_channel(&caller, &installed, &started.alerts, &state.origin)
+        .add_slack_channel(&caller, &installed, &started.posts, &state.origin)
         .await;
     match added {
         Ok(Ok(_)) => (InstallOutcome::Added, tenant, None),

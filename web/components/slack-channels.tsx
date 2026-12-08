@@ -1,7 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
-import { Result, Schema } from "effect";
+import { Result } from "effect";
 import { useId, useState } from "react";
-import { type AppId, type BudgetId, ChannelAlerts, type SlackChannel } from "../../src/model.ts";
+import {
+  type AppId,
+  type BudgetId,
+  type ChannelAlerts,
+  ChannelPosts,
+  type SlackChannel,
+} from "../../src/model.ts";
 import { allowsAlerts } from "../../src/alerts.ts";
 import { useCan } from "../lib/access.ts";
 import { run } from "../lib/api.ts";
@@ -18,9 +24,10 @@ import { Card, Empty, ErrorMessage, Loading, sectionTitle } from "./page.tsx";
 import { Help } from "./ui/help.tsx";
 import { type MenuAction, RowMenu } from "./ui/menu.tsx";
 
-// The Slack channels the organization's budget alerts are posted to, on the Alerts page. Admins
-// (the members capability) add one by choosing it at Slack, change which budgets' alerts it gets,
-// and remove it; everyone else reads them.
+// The Slack channels the organization's budget alerts and access changes are posted to, on the
+// Alerts page. Admins (the members capability) add one by choosing it at Slack, change what it
+// gets (which budgets' alerts, and whether access changes), and remove it; everyone else reads
+// them.
 
 const box = "size-4 shrink-0 accent-accent";
 
@@ -51,8 +58,8 @@ export function SlackChannels({
             Slack channels
           </h2>
           <Help>
-            Post {tenant.name}'s budget alerts to Slack. Each channel can follow all budgets or
-            specific budgets and apps.
+            Post {tenant.name}'s budget alerts and access changes to Slack. Each channel can follow
+            all budgets, specific budgets and apps, or none, and can get access changes too.
           </Help>
         </div>
         {canManage && slackOn === true ? <AddChannel /> : null}
@@ -138,7 +145,12 @@ function ChannelRow({
             </span>
           )}
         </div>
-        <div className="text-[13px] text-soft">Alerts: {channelGets(channel.alerts, nameOf)}.</div>
+        <div className="text-[13px] text-soft">
+          Budget alerts: {channelGets(channel.alerts, nameOf)}.
+        </div>
+        {channel.accessChanges ? (
+          <div className="text-[13px] text-soft">Access changes: on.</div>
+        ) : null}
         {channel.problem === null ? null : (
           <div className="mt-1 text-[13px] text-near-text">{PROBLEMS[channel.problem]}</div>
         )}
@@ -150,26 +162,31 @@ function ChannelRow({
   );
 }
 
-const Request = Schema.Struct({ alerts: ChannelAlerts });
-
 /**
- * Which budgets' alerts the form chose: every budget's, or the budgets and apps checked, at least
- * one, as the API takes it.
+ * What the form chose, as the API takes it: every budget's alerts, the budgets and apps checked
+ * (at least one), or none; and whether access changes. A channel gets one or both.
  */
-function readAlerts(form: FormData): Result.Result<typeof Request.Type, Invalid> {
-  if (form.get("scope") === "All") return decodeForm(Request, { alerts: { _tag: "All" } });
+function readPosts(form: FormData): Result.Result<ChannelPosts, Invalid> {
+  const accessChanges = form.get("access") === "on";
+  const scope = form.get("scope");
+  if (scope === "All") return decodeForm(ChannelPosts, { alerts: { _tag: "All" }, accessChanges });
+  if (scope === "None") {
+    if (!accessChanges)
+      return Result.fail(new Invalid("Choose budget alerts, access changes, or both."));
+    return decodeForm(ChannelPosts, { alerts: { _tag: "None" }, accessChanges });
+  }
   const budgets = form.getAll("budget");
   const apps = form.getAll("app");
   if (budgets.length === 0 && apps.length === 0)
     return Result.fail(new Invalid("Select at least one budget or app, or choose All budgets."));
-  return decodeForm(Request, { alerts: { _tag: "Chosen", budgets, apps } });
+  return decodeForm(ChannelPosts, { alerts: { _tag: "Chosen", budgets, apps }, accessChanges });
 }
 
 /** Adds a channel: chooses what it gets here, then sends the admin to Slack to choose it. */
 function AddChannel() {
   const tenant = useTenant();
   const form = useFormChange({
-    call: (payload: typeof Request.Type) =>
+    call: (payload: ChannelPosts) =>
       client.tenant.startSlackInstall({ params: { tenant: tenant.id }, payload }),
     touches: [],
     // Slack asks which channel, then sends the admin back to this page.
@@ -179,13 +196,13 @@ function AddChannel() {
     <FormDialog
       {...form}
       description="Choose which alerts to send, then pick the channel in Slack."
-      onSubmit={(data) => form.submit(readAlerts(data))}
+      onSubmit={(data) => form.submit(readPosts(data))}
       submit="Continue to Slack"
       title="Add Slack channel"
       trigger="Add channel"
       wide
     >
-      <AlertsPicker current={{ _tag: "All" }} />
+      <AlertsPicker accessChanges={false} current={{ _tag: "All" }} />
     </FormDialog>
   );
 }
@@ -200,7 +217,7 @@ function ChangeAlerts({
   const tenant = useTenant();
   const form = useFormChange(
     {
-      call: (payload: typeof Request.Type) =>
+      call: (payload: ChannelPosts) =>
         client.tenant.setSlackChannelAlerts({
           params: { tenant: tenant.id, workspace: channel.workspaceId, channel: channel.channelId },
           payload,
@@ -213,18 +230,24 @@ function ChangeAlerts({
     <FormDialog
       {...form}
       description={`Choose which alerts post to ${channel.channel} in ${channel.workspace}.`}
-      onSubmit={(data) => form.submit(readAlerts(data))}
+      onSubmit={(data) => form.submit(readPosts(data))}
       submit="Save"
       title={`Alerts for ${channel.channel}`}
       wide
     >
-      <AlertsPicker current={channel.alerts} />
+      <AlertsPicker accessChanges={channel.accessChanges} current={channel.alerts} />
     </FormDialog>
   );
 }
 
-/** Every budget's alerts, or the budgets and apps checked. */
-function AlertsPicker({ current }: { readonly current: ChannelAlerts }) {
+/** Every budget's alerts, the budgets and apps checked, or none; and whether access changes. */
+function AlertsPicker({
+  current,
+  accessChanges,
+}: {
+  readonly current: ChannelAlerts;
+  readonly accessChanges: boolean;
+}) {
   const tenant = useTenant();
   const params = { tenant: tenant.id };
   const [scope, setScope] = useState(current._tag);
@@ -238,73 +261,100 @@ function AlertsPicker({ current }: { readonly current: ChannelAlerts }) {
   });
   const chosen = current._tag === "Chosen" ? current : { budgets: [], apps: [] };
   return (
-    <fieldset className="flex flex-col gap-2">
-      <legend className="sr-only">What the channel gets</legend>
-      <label className="flex items-start gap-2">
+    <div className="flex flex-col gap-4">
+      <fieldset className="flex flex-col gap-2">
+        <legend className="mb-1 text-[13px] font-medium">Budget alerts</legend>
+        <label className="flex items-start gap-2">
+          <input
+            checked={scope === "All"}
+            className={cn(box, "mt-0.5")}
+            name="scope"
+            onChange={() => setScope("All")}
+            type="radio"
+            value="All"
+          />
+          <span className="font-medium">
+            All budgets
+            <span className="block text-[13px] font-normal text-soft">
+              Includes any budgets added later.
+            </span>
+          </span>
+        </label>
+        <label className="flex items-start gap-2">
+          <input
+            checked={scope === "Chosen"}
+            className={cn(box, "mt-0.5")}
+            name="scope"
+            onChange={() => setScope("Chosen")}
+            type="radio"
+            value="Chosen"
+          />
+          <span className="font-medium">
+            Selected budgets and apps
+            <span className="block text-[13px] font-normal text-soft">
+              Selecting an app includes any future budgets for it.
+            </span>
+          </span>
+        </label>
+        <label className="flex items-start gap-2">
+          <input
+            checked={scope === "None"}
+            className={cn(box, "mt-0.5")}
+            name="scope"
+            onChange={() => setScope("None")}
+            type="radio"
+            value="None"
+          />
+          <span className="font-medium">None</span>
+        </label>
+        {scope === "Chosen" ? (
+          budgets.isPending || apps.isPending ? (
+            <Loading />
+          ) : budgets.isError ? (
+            <ErrorMessage error={budgets.error} />
+          ) : apps.isError ? (
+            <ErrorMessage error={apps.error} />
+          ) : (
+            <div className="mt-1 grid gap-3 sm:grid-cols-2">
+              <Choices
+                chosen={chosen.budgets}
+                empty="No budgets yet."
+                // Those that can alert: not archived, and with windows of a day or longer.
+                choices={budgets.data
+                  .filter(
+                    (budget) =>
+                      budget.status !== "archived" && allowsAlerts(budget.definition.window.length),
+                  )
+                  .map(({ definition }) => ({ value: definition.id, label: definition.name }))}
+                label="Budgets"
+                name="budget"
+              />
+              <Choices
+                chosen={chosen.apps}
+                empty="No apps yet."
+                choices={apps.data.map((app) => ({ value: app.id, label: app.id, code: true }))}
+                label="Apps"
+                name="app"
+              />
+            </div>
+          )
+        ) : null}
+      </fieldset>
+      <label className="flex items-start gap-2 border-t border-line pt-4">
         <input
-          checked={scope === "All"}
           className={cn(box, "mt-0.5")}
-          name="scope"
-          onChange={() => setScope("All")}
-          type="radio"
-          value="All"
+          defaultChecked={accessChanges}
+          name="access"
+          type="checkbox"
         />
         <span className="font-medium">
-          All budgets
+          Access changes
           <span className="block text-[13px] font-normal text-soft">
-            Includes any budgets added later.
+            Post when people join, leave, or change roles, and when API keys are created or revoked.
           </span>
         </span>
       </label>
-      <label className="flex items-start gap-2">
-        <input
-          checked={scope === "Chosen"}
-          className={cn(box, "mt-0.5")}
-          name="scope"
-          onChange={() => setScope("Chosen")}
-          type="radio"
-          value="Chosen"
-        />
-        <span className="font-medium">
-          Selected budgets and apps
-          <span className="block text-[13px] font-normal text-soft">
-            Selecting an app includes any future budgets for it.
-          </span>
-        </span>
-      </label>
-      {scope === "Chosen" ? (
-        budgets.isPending || apps.isPending ? (
-          <Loading />
-        ) : budgets.isError ? (
-          <ErrorMessage error={budgets.error} />
-        ) : apps.isError ? (
-          <ErrorMessage error={apps.error} />
-        ) : (
-          <div className="mt-1 grid gap-3 sm:grid-cols-2">
-            <Choices
-              chosen={chosen.budgets}
-              empty="No budgets yet."
-              // Those that can alert: not archived, and with windows of a day or longer.
-              choices={budgets.data
-                .filter(
-                  (budget) =>
-                    budget.status !== "archived" && allowsAlerts(budget.definition.window.length),
-                )
-                .map(({ definition }) => ({ value: definition.id, label: definition.name }))}
-              label="Budgets"
-              name="budget"
-            />
-            <Choices
-              chosen={chosen.apps}
-              empty="No apps yet."
-              choices={apps.data.map((app) => ({ value: app.id, label: app.id, code: true }))}
-              label="Apps"
-              name="app"
-            />
-          </div>
-        )
-      ) : null}
-    </fieldset>
+    </div>
   );
 }
 
@@ -382,7 +432,7 @@ function RemoveChannel({
     <Confirm
       {...form}
       confirm="Remove"
-      description={`Tidegate will stop posting budget alerts to ${channel.channel} in ${channel.workspace}. To remove the integration from Slack completely, remove it in Slack's channel settings.`}
+      description={`Tidegate will stop posting to ${channel.channel} in ${channel.workspace}. To remove the integration from Slack completely, remove it in Slack's channel settings.`}
       onConfirm={() => form.submit(Result.succeed(undefined))}
       title={`Remove ${channel.channel}?`}
     />

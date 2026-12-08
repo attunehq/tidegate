@@ -16,7 +16,7 @@ use sqlx::{PgConnection, PgPool, Postgres};
 /// `/ready` reports one. A newer schema is fine: each migration leaves the schema usable by the
 /// build before it, except 5 (the move from the TypeScript server) and 6 (the tenant's lock),
 /// which their deploys step over (docs/deploy.md).
-pub const REQUIRED_VERSION: i32 = 22;
+pub const REQUIRED_VERSION: i32 = 23;
 
 // The Postgres schema, one database for every tenant. Each table carries its tenant's id, and
 // every key and reference starts with it, so no row can name another tenant's. Text columns
@@ -992,6 +992,22 @@ const MIGRATIONS: &[&[&str]] = &[
         AND k.starts_at = bm.price_from",
         r"DELETE FROM prices p USING price_copies k
       WHERE p.tenant_id = k.tenant_id AND p.meter_id = k.meter_id AND p.starts_at = k.starts_at",
+    ],
+    // 23: Slack channels that get the organization's access changes, and channels that get no
+    // budget's alerts. Both columns default to what every channel the build before added gets:
+    // budget alerts, and no access changes. The build before names neither, so a channel it adds
+    // or adds again keeps what they held, and its alert job never posts to a channel of no
+    // budgets (one with neither `all_budgets` nor a choice), as it never did.
+    &[
+        // Whether a channel gets access changes: a post as a person is added, joins, changes
+        // role, leaves, or is removed, and as a key is created or revoked.
+        r"ALTER TABLE slack_channels ADD COLUMN access_changes boolean NOT NULL DEFAULT false",
+        // Whether a channel that doesn't get every budget's alerts was set to get none, rather
+        // than chosen budgets and apps: a channel of chosen ones whose choices were all removed
+        // has none left but was set to get them.
+        r"ALTER TABLE slack_channels ADD COLUMN no_budgets boolean NOT NULL DEFAULT false",
+        // Whether the channel an admin is adding is to get access changes.
+        r"ALTER TABLE slack_installs ADD COLUMN access_changes boolean NOT NULL DEFAULT false",
     ],
 ];
 

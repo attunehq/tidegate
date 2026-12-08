@@ -25,7 +25,7 @@ import {
   BudgetState,
   BudgetStatus,
   BudgetUnit,
-  ChannelAlerts,
+  ChannelPosts,
   ConfirmedAlertAddress,
   ConnectedAgent,
   ConnectGitHub,
@@ -742,22 +742,22 @@ export class TenantApi extends HttpApiGroup.make("tenant")
     HttpApiEndpoint.delete("removeAlertAddress", "/alert-address", {
       params: inTenant,
     }),
-    // The Slack channels its alerts are posted to: an admin adds one by choosing it at Slack, from
-    // the URL a start answers (which also sets the cookie Slack's callback checks), then changes
-    // which budgets' alerts it gets, or removes it.
+    // The Slack channels its budget alerts and access changes are posted to: an admin adds one by
+    // choosing it at Slack, from the URL a start answers (which also sets the cookie Slack's
+    // callback checks), then changes what it gets, or removes it.
     HttpApiEndpoint.get("slackChannels", "/slack-channels", {
       params: inTenant,
       success: Schema.Array(SlackChannel),
     }),
     HttpApiEndpoint.post("startSlackInstall", "/slack-installs", {
       params: inTenant,
-      payload: Schema.Struct({ alerts: ChannelAlerts }),
+      payload: ChannelPosts,
       success: SlackInstallStart,
       error: [SlackOff, UnknownBudget, UnknownApp],
     }),
     HttpApiEndpoint.put("setSlackChannelAlerts", "/slack-channels/:workspace/:channel", {
       params: slackChannel,
-      payload: Schema.Struct({ alerts: ChannelAlerts }),
+      payload: ChannelPosts,
       success: SlackChannel,
       error: [SlackChannelNotFound, UnknownBudget, UnknownApp],
     }),

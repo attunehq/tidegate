@@ -1,5 +1,6 @@
 // The words the Alerts page says Slack channels in (`components/slack-channels.tsx`): what a
-// channel gets, why Slack stopped taking its posts, and how adding one ended.
+// channel gets (budget alerts, access changes, or both), why Slack stopped taking its posts, and
+// how adding one ended.
 
 import type { ChannelAlerts, SlackProblem } from "../../src/model.ts";
 
@@ -10,15 +11,16 @@ export function listed(words: readonly string[]): string {
 }
 
 /**
- * What a channel gets, in words that follow "gets": every budget's alerts, the chosen budgets'
- * and apps', or none, once every chosen budget and app was removed. A budget is said by its name,
- * as `nameOf` finds it, or by its id.
+ * Which budgets' alerts a channel gets, in words that follow "gets": every budget's, the chosen
+ * budgets' and apps', none (as an admin chose), or nothing, once every chosen budget and app was
+ * removed. A budget is said by its name, as `nameOf` finds it, or by its id.
  */
 export function channelGets(
   alerts: ChannelAlerts,
   nameOf: (budget: string) => string = (budget) => budget,
 ): string {
   if (alerts._tag === "All") return "all budgets";
+  if (alerts._tag === "None") return "none";
   const { apps } = alerts;
   const budgets = alerts.budgets.map(nameOf);
   const ofApps = `all budgets for ${apps.length === 1 ? "app" : "apps"} ${listed(apps)}`;
@@ -27,6 +29,22 @@ export function channelGets(
   if (apps.length === 0) return listed(budgets);
   if (budgets.length === 0) return ofApps;
   return `${listed(budgets)}, plus ${ofApps}`;
+}
+
+/**
+ * Everything a channel gets, in words that follow "for": its budgets' alerts (as `channelGets`
+ * says them) and access changes, either, or both.
+ */
+export function channelPosts(
+  alerts: ChannelAlerts,
+  accessChanges: boolean,
+  nameOf: (budget: string) => string = (budget) => budget,
+): string {
+  if (alerts._tag === "None") return accessChanges ? "access changes" : "nothing";
+  const budgets = channelGets(alerts, nameOf);
+  if (!accessChanges) return budgets;
+  // A list that already has its own "and" or commas takes a comma before the last item.
+  return `${budgets}${/,| and /.test(budgets) ? ", and" : " and"} access changes`;
 }
 
 /** Why Slack stopped taking a channel's posts, and what brings it back. */

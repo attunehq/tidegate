@@ -30,7 +30,7 @@ const MAX_LIFETIME: Duration = Duration::from_mins(30);
 /// it needs, so a migration that the builds before it must not outlive can refuse to run while
 /// one is connected, as schema 6 refuses while a session named `tidegate` (every build before it)
 /// is.
-pub const APPLICATION_NAME: &str = "tidegate-22";
+pub const APPLICATION_NAME: &str = "tidegate-23";
 
 /// Why the pool couldn't be made.
 #[derive(Debug, Snafu)]

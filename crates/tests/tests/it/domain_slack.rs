@@ -1,8 +1,8 @@
 //! Slack's pure half: the URL an admin is sent to, what the code exchange's answer comes to, what
-//! a webhook's answer to a post means, the callback checked against its cookie, and which
-//! budgets' alerts a channel gets, as the API reads it. The HTTP is `server_slack`'s.
+//! a webhook's answer to a post means, the callback checked against its cookie, and what a
+//! channel gets (which budgets' alerts, and whether access changes), as the API reads it. The HTTP is `server_slack`'s.
 
-use tidegate_domain::model::{ChannelAlerts, SlackProblem};
+use tidegate_domain::model::{ChannelAlerts, ChannelPosts, NOTHING_POSTED, SlackProblem};
 use tidegate_domain::site::Origin;
 use tidegate_domain::slack::{
     InstallCallback, InstallOutcome, Posted, SlackApp, SlackFailure, Webhook, clear_install_cookie,
@@ -220,10 +220,14 @@ fn the_callback_sends_the_admin_back_to_the_alerts_settings_saying_how_it_ended(
 }
 
 #[test]
-fn a_channel_gets_every_budgets_alerts_or_chosen_budgets_and_apps_each_once() {
+fn a_channel_gets_every_budgets_alerts_or_chosen_budgets_and_apps_each_once_or_none() {
     assert_eq!(
         accept::<ChannelAlerts>(r#"{"_tag":"All"}"#),
         ChannelAlerts::All {}
+    );
+    assert_eq!(
+        accept::<ChannelAlerts>(r#"{"_tag":"None"}"#),
+        ChannelAlerts::None {}
     );
     // Kept in id order, however they were sent.
     let chosen: ChannelAlerts =
@@ -241,6 +245,7 @@ fn a_channel_gets_every_budgets_alerts_or_chosen_budgets_and_apps_each_once() {
         (r#"{"_tag":"All","budgets":[]}"#, "budgets"),
         (r#"{"_tag":"Chosen","budgets":[]}"#, "apps"),
         (r#"{"_tag":"Some"}"#, "Some"),
+        (r#"{"_tag":"None","budgets":[]}"#, "budgets"),
     ] {
         let message = refuse::<ChannelAlerts>(json);
         assert!(message.contains(says), "{json}: {message}");
@@ -252,4 +257,56 @@ fn a_channel_gets_every_budgets_alerts_or_chosen_budgets_and_apps_each_once() {
     refuse::<ChannelAlerts>(&format!(
         r#"{{"_tag":"Chosen","budgets":[{too_many}],"apps":[]}}"#
     ));
+}
+
+#[test]
+fn a_channel_gets_budget_alerts_access_changes_or_both_but_never_nothing() {
+    for (json, alerts, access_changes) in [
+        (
+            r#"{"alerts":{"_tag":"All"},"accessChanges":false}"#,
+            ChannelAlerts::All {},
+            false,
+        ),
+        (
+            r#"{"alerts":{"_tag":"All"},"accessChanges":true}"#,
+            ChannelAlerts::All {},
+            true,
+        ),
+        (
+            r#"{"alerts":{"_tag":"None"},"accessChanges":true}"#,
+            ChannelAlerts::None {},
+            true,
+        ),
+        // Chosen budgets and apps, none of them: what a channel whose choices were all removed
+        // holds, and nothing a request can be refused for.
+        (
+            r#"{"alerts":{"_tag":"Chosen","budgets":[],"apps":[]},"accessChanges":false}"#,
+            ChannelAlerts::Chosen {
+                budgets: Vec::new(),
+                apps: Vec::new(),
+            },
+            false,
+        ),
+    ] {
+        let posts = accept::<ChannelPosts>(json);
+        assert_eq!(posts.alerts(), &alerts, "{json}");
+        assert_eq!(posts.access_changes(), access_changes, "{json}");
+        assert_eq!(serde_json::to_string(&posts).unwrap(), json);
+    }
+
+    let nothing = refuse::<ChannelPosts>(r#"{"alerts":{"_tag":"None"},"accessChanges":false}"#);
+    assert!(nothing.contains(NOTHING_POSTED), "{nothing}");
+    assert!(ChannelPosts::new(ChannelAlerts::None {}, false).is_err());
+    for (json, says) in [
+        (r#"{"alerts":{"_tag":"All"}}"#, "accessChanges"),
+        (r#"{"accessChanges":true}"#, "alerts"),
+        (
+            r#"{"alerts":{"_tag":"All"},"accessChanges":true,"more":1}"#,
+            "more",
+        ),
+        ("[]", "object"),
+    ] {
+        let message = refuse::<ChannelPosts>(json);
+        assert!(message.contains(says), "{json}: {message}");
+    }
 }

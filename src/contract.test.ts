@@ -22,6 +22,7 @@ import {
   AppId,
   NewBudgetFields,
   BudgetId,
+  ChannelPosts,
   CreatedKey,
   DEFAULT_ALERTS,
   DEFAULT_ENVIRONMENT,
@@ -2469,11 +2470,16 @@ function servesAlerts() {
  * browser do: starts the addition, chooses the channel at the stand-in for Slack, and comes back
  * to the callback with the cookie the start set. Resolves to what the callback answered.
  */
-async function addSlackChannel(tenant: TenantId, token: string, channel: string) {
+async function addSlackChannel(
+  tenant: TenantId,
+  token: string,
+  channel: string,
+  posts: ChannelPosts = { alerts: { _tag: "All" }, accessChanges: false },
+) {
   const started = await fetch(`${url}/tenants/${tenant}/slack-installs`, {
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: JSON.stringify({ alerts: { _tag: "All" } }),
+    body: JSON.stringify(posts),
   });
   expect(started.status).toBe(200);
   const at = new URL(Schema.decodeUnknownSync(SlackInstallStart)(await started.json()).url);
@@ -2530,6 +2536,7 @@ function postsToSlack() {
             channelId: sre,
             channel: "#sre",
             alerts: { _tag: "All" },
+            accessChanges: false,
             addedAt: listed[0]?.addedAt,
             problem: null,
           },
@@ -2551,7 +2558,7 @@ function postsToSlack() {
         const none = { _tag: "Chosen" as const, budgets: [], apps: [] };
         const changed = yield* admin.tenant.setSlackChannelAlerts({
           params: channel,
-          payload: { alerts: none },
+          payload: { alerts: none, accessChanges: false },
         });
         expect(changed.alerts).toEqual(none);
         const history = yield* member.tenant.history({ params, query: {} });
@@ -2561,25 +2568,84 @@ function postsToSlack() {
           channel: "#sre",
           before: { _tag: "All" },
           after: none,
+          accessChangesBefore: false,
+          accessChangesAfter: false,
         });
         expect(
           yield* member.tenant
-            .setSlackChannelAlerts({ params: channel, payload: { alerts: none } })
+            .setSlackChannelAlerts({
+              params: channel,
+              payload: { alerts: none, accessChanges: true },
+            })
             .pipe(Effect.flip),
         ).toMatchObject({ _tag: "Forbidden" });
         expect(
           yield* admin.tenant
             .startSlackInstall({
               params,
-              payload: { alerts: { _tag: "Chosen", budgets: [BudgetId.make("nope")], apps: [] } },
+              payload: {
+                alerts: { _tag: "Chosen", budgets: [BudgetId.make("nope")], apps: [] },
+                accessChanges: false,
+              },
             })
             .pipe(Effect.flip),
         ).toMatchObject({ _tag: "UnknownBudget", budget: "nope" });
+        // A channel that would get nothing is refused, as the client's own schema refuses it.
+        const nothing = Effect.promise(() =>
+          fetch(`${url}/tenants/${tenant}/slack-channels/T0DEVELOPMENT/${sre}`, {
+            method: "PUT",
+            headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+            body: JSON.stringify({ alerts: { _tag: "None" }, accessChanges: false }),
+          }),
+        );
+        expect((yield* nothing).status).toBe(400);
+        expect(
+          Schema.decodeUnknownExit(ChannelPosts)({ alerts: { _tag: "None" }, accessChanges: false })
+            ._tag,
+        ).toBe("Failure");
         yield* admin.tenant.removeSlackChannel({ params: channel });
         expect(
           yield* admin.tenant.removeSlackChannel({ params: channel }).pipe(Effect.flip),
         ).toMatchObject({ _tag: "SlackChannelNotFound" });
         expect(yield* member.tenant.slackChannels({ params })).toEqual([]);
+      }).pipe(Effect.provide(FetchHttpClient.layer)),
+    WAITS,
+  );
+
+  it.live(
+    "posts each access change to a channel that gets them, and never a key's secret",
+    () =>
+      Effect.gen(function* () {
+        const tenant = yield* organization;
+        const params = { tenant };
+        const token = yield* session("admin");
+        const admin = yield* clientWith(token);
+        const member = yield* clientWith(yield* session("member"));
+
+        yield* Effect.promise(() =>
+          addSlackChannel(tenant, token, "#access", {
+            alerts: { _tag: "None" },
+            accessChanges: true,
+          }),
+        );
+        const listed = yield* member.tenant.slackChannels({ params });
+        expect(listed[0]).toMatchObject({ alerts: { _tag: "None" }, accessChanges: true });
+        const created = yield* admin.tenant.createKey({
+          params,
+          payload: KeyRequest.make({
+            name: "contract-ci",
+            role: "spender",
+            app: null,
+            environment: DEFAULT_ENVIRONMENT,
+          }),
+        });
+
+        const posted = (text: string) =>
+          identity.slackPosts().some((post) => JSON.stringify(post.payload).includes(text));
+        yield* Effect.promise(() =>
+          eventually("the key's post", async () => posted("created spender key contract-ci")),
+        );
+        expect(posted(created.secret)).toBe(false);
       }).pipe(Effect.provide(FetchHttpClient.layer)),
     WAITS,
   );

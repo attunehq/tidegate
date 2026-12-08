@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "DELETE FROM slack_installs i\n           USING tenants t\n           WHERE i.state_hash = $1 AND t.id = i.tenant_id\n           RETURNING i.tenant_id, i.session_hash, i.alerts, i.expires_at,\n                     t.purged_at IS NOT NULL AS \"purged!\"",
+  "query": "DELETE FROM slack_installs i\n           USING tenants t\n           WHERE i.state_hash = $1 AND t.id = i.tenant_id\n           RETURNING i.tenant_id, i.session_hash, i.alerts, i.access_changes, i.expires_at,\n                     t.purged_at IS NOT NULL AS \"purged!\"",
   "describe": {
     "columns": [
       {
@@ -38,6 +38,17 @@
       },
       {
         "ordinal": 3,
+        "name": "access_changes",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "slack_installs",
+            "name": "access_changes"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
         "name": "expires_at",
         "type_info": "Int8",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "purged!",
         "type_info": "Bool",
         "origin": "Expression"
@@ -64,8 +75,9 @@
       false,
       false,
       false,
+      false,
       null
     ]
   },
-  "hash": "b55ae40ac936525fe091f3fede95a4674d3a6d7e6e02e0bf5e266ce18d22df47"
+  "hash": "6b3ce13471d9ba99d6d2751930d482a8d71bf2782d2a455f1518424cb9e4eae0"
 }

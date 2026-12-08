@@ -28,7 +28,9 @@
 //! deployment's default meters and list prices, and lets a budget hold a meter's list prices
 //! rather than a price of the organization's own, and `version-21.txt` with version 21's, which
 //! adds prices' and list prices' tiers, and the function a reservation line's step is read by.
-//! Version 22 changes only rows, so the latest schema is still `version-21.txt`.
+//! Version 22 changes only rows; `version-23.txt` is `version-21.txt` with version 23's, which
+//! adds whether each Slack channel gets access changes and whether it gets no budget's alerts,
+//! and whether a channel being added is to get access changes.
 
 use std::str::FromStr;
 
@@ -60,10 +62,11 @@ const VERSION_18: &str = include_str!("../data/schema/version-18.txt");
 const VERSION_19: &str = include_str!("../data/schema/version-19.txt");
 const VERSION_20: &str = include_str!("../data/schema/version-20.txt");
 const VERSION_21: &str = include_str!("../data/schema/version-21.txt");
+const VERSION_23: &str = include_str!("../data/schema/version-23.txt");
 
 /// Every version, in order.
-const EVERY_VERSION: [i32; 22] = [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+const EVERY_VERSION: [i32; 23] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
 ];
 
 /// Asserts that the database's schema is `expected`, a line per column, constraint, and index,
@@ -163,10 +166,80 @@ async fn migrate_brings_an_empty_database_to_the_required_version() {
 
     let version = migrations::migrate(&database.pool).await.unwrap();
 
-    assert_eq!(version, 22);
+    assert_eq!(version, 23);
     assert_eq!(version, REQUIRED_VERSION);
     assert_eq!(recorded_versions(&database.pool).await, EVERY_VERSION);
+    assert_schema(&database.pool, VERSION_23).await;
+}
+
+#[tokio::test]
+async fn version_twenty_three_keeps_every_channel_as_it_was_and_the_build_befores_writes() {
+    let database = TestDatabase::unmigrated().await;
+    migrations::migrate_to(&database.pool, 22).await.unwrap();
     assert_schema(&database.pool, VERSION_21).await;
+    // A channel of every budget's alerts, and one of chosen budgets, as the build before adds
+    // them, and an addition it started.
+    sqlx::raw_sql(
+        "INSERT INTO tenants (id, name, admins, last_change) VALUES ('org_1', 'O', 1, 0);
+         INSERT INTO people (id, email, created_at) VALUES ('user_a', 'a@example.test', 0);
+         INSERT INTO sessions (hash, person_id, created_at, expires_at) VALUES ('s', 'user_a', 0, 1);
+         INSERT INTO slack_channels
+           (tenant_id, workspace_id, channel_id, workspace, channel, webhook, all_budgets, added_at)
+         VALUES ('org_1', 'T1', 'CALL', 'W', '#all', 'https://hooks.slack.com/a', true, 0),
+                ('org_1', 'T1', 'CCHOSEN', 'W', '#chosen', 'https://hooks.slack.com/c', false, 0);
+         INSERT INTO slack_installs (state_hash, tenant_id, session_hash, alerts, expires_at)
+         VALUES ('h', 'org_1', 's', '{\"_tag\": \"All\"}', 1)",
+    )
+    .execute(&database.pool)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        migrations::migrate_to(&database.pool, 23).await.unwrap(),
+        23
+    );
+
+    assert_schema(&database.pool, VERSION_23).await;
+    // Every channel gets the budget alerts it got, and no access changes.
+    let channels: Vec<(String, bool, bool, bool)> = sqlx::query_as(
+        "SELECT channel_id, all_budgets, no_budgets, access_changes FROM slack_channels
+         ORDER BY channel_id",
+    )
+    .fetch_all(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        channels,
+        [
+            ("CALL".to_owned(), true, false, false),
+            ("CCHOSEN".to_owned(), false, false, false),
+        ]
+    );
+    let access: bool = sqlx::query_scalar("SELECT access_changes FROM slack_installs")
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+    assert!(!access);
+    // The build before goes on adding channels, adding them again, and changing them, naming
+    // neither column; a channel it adds gets budget alerts and no access changes.
+    sqlx::raw_sql(
+        "INSERT INTO slack_channels
+           (tenant_id, workspace_id, channel_id, workspace, channel, webhook, all_budgets, added_at)
+         VALUES ('org_1', 'T1', 'CNEW', 'W', '#new', 'https://hooks.slack.com/n', true, 0);
+         UPDATE slack_channels SET all_budgets = false WHERE channel_id = 'CALL';
+         INSERT INTO slack_installs (state_hash, tenant_id, session_hash, alerts, expires_at)
+         VALUES ('h2', 'org_1', 's', '{\"_tag\": \"All\"}', 1)",
+    )
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    let added: (bool, bool) = sqlx::query_as(
+        "SELECT no_budgets, access_changes FROM slack_channels WHERE channel_id = 'CNEW'",
+    )
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(added, (false, false));
 }
 
 #[tokio::test]
@@ -626,7 +699,7 @@ async fn migrating_a_migrated_database_changes_nothing() {
             .unwrap();
     assert_eq!(version, REQUIRED_VERSION);
     assert_eq!(second, first, "no version was applied again");
-    assert_schema(&database.pool, VERSION_21).await;
+    assert_schema(&database.pool, VERSION_23).await;
 }
 
 #[tokio::test]
@@ -643,7 +716,7 @@ async fn overlapping_runs_both_succeed_and_apply_each_version_once() {
         assert_eq!(first.unwrap(), REQUIRED_VERSION);
         assert_eq!(second.unwrap(), REQUIRED_VERSION);
         assert_eq!(recorded_versions(&database.pool).await, EVERY_VERSION);
-        assert_schema(&database.pool, VERSION_21).await;
+        assert_schema(&database.pool, VERSION_23).await;
     }
 }
 
@@ -661,7 +734,7 @@ async fn overlapping_runs_from_version_four_apply_each_later_version_once() {
     assert_eq!(first.unwrap(), REQUIRED_VERSION);
     assert_eq!(second.unwrap(), REQUIRED_VERSION);
     assert_eq!(recorded_versions(&database.pool).await, EVERY_VERSION);
-    assert_schema(&database.pool, VERSION_21).await;
+    assert_schema(&database.pool, VERSION_23).await;
 }
 
 #[tokio::test]
@@ -1206,7 +1279,7 @@ async fn a_deployments_sequence_is_recorded_in_its_own_table_and_schema_and_leav
     .unwrap();
     assert_eq!(columns, ["tenant_id", "note", "made_at"]);
     // Tidegate's own schema is exactly what its versions build.
-    assert_schema(&database.pool, VERSION_21).await;
+    assert_schema(&database.pool, VERSION_23).await;
 }
 
 #[tokio::test]

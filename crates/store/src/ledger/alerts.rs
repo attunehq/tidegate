@@ -857,7 +857,7 @@ async fn channels_of(
     app: Option<&AppId>,
 ) -> Result<Vec<(SlackWorkspaceId, SlackChannelId, ChannelAlerts)>, LedgerError> {
     let rows = sqlx::query!(
-        r#"SELECT c.workspace_id, c.channel_id, c.all_budgets,
+        r#"SELECT c.workspace_id, c.channel_id, c.all_budgets, c.no_budgets,
                   ARRAY(SELECT b.budget_id FROM slack_channel_budgets b
                         WHERE b.tenant_id = c.tenant_id AND b.workspace_id = c.workspace_id
                           AND b.channel_id = c.channel_id
@@ -891,7 +891,7 @@ async fn channels_of(
                 SlackWorkspaceId::parse(&row.workspace_id)
                     .map_err(invalid("a Slack workspace's id"))?,
                 SlackChannelId::parse(&row.channel_id).map_err(invalid("a Slack channel's id"))?,
-                alerts_of(row.all_budgets, &row.budgets, &row.apps)?,
+                alerts_of(row.all_budgets, row.no_budgets, &row.budgets, &row.apps)?,
             ))
         })
         .collect()

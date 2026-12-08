@@ -790,7 +790,7 @@ async fn erases_a_person_only_once_confirmed_and_only_outside_the_organization()
     assert!(erased.email.as_str().ends_with("@deleted.invalid"));
     assert_eq!(
         cli::erased_table(&erased),
-        "changed\tcount\nsessions ended\t0\naccounts unlinked\t0\nmails deleted\t0\nhistory changes\t0\n"
+        "changed\tcount\nsessions ended\t0\naccounts unlinked\t0\nmails deleted\t0\nSlack posts deleted\t0\nhistory changes\t0\n"
     );
     let people: Vec<(String, Option<String>)> =
         sqlx::query_as("SELECT email, name FROM people ORDER BY email")

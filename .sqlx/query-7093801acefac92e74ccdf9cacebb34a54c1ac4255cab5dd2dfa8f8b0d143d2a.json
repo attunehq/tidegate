@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH added AS (\n                 INSERT INTO slack_channels AS c\n                   (tenant_id, workspace_id, channel_id, workspace, channel, webhook,\n                    all_budgets, no_budgets, access_changes, added_at, problem)\n                 VALUES ($1, $2, $3, $4, $5, $6, $7, $10, $11, $8, NULL)\n                 ON CONFLICT (tenant_id, workspace_id, channel_id) DO UPDATE\n                 SET workspace = excluded.workspace, channel = excluded.channel,\n                     webhook = excluded.webhook, all_budgets = excluded.all_budgets,\n                     no_budgets = excluded.no_budgets, access_changes = excluded.access_changes,\n                     added_at = excluded.added_at, problem = NULL\n               )\n               SELECT (SELECT name FROM tenants WHERE id = $1) AS \"organization!\",\n                      (SELECT coalesce(name, email) FROM people WHERE id = $9) AS \"person!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "organization!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "person!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Int8",
+        "Text",
+        "Bool",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "7093801acefac92e74ccdf9cacebb34a54c1ac4255cab5dd2dfa8f8b0d143d2a"
+}

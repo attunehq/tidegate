@@ -677,10 +677,11 @@ export type SlackChannelId = typeof SlackChannelId.Type;
 export const MAX_CHANNEL_CHOICES = 100;
 
 /**
- * Which budgets' alerts a Slack channel gets: every budget's, those defined later included; or
- * the chosen budgets' and those of every budget of the chosen apps. The server keeps each list in
- * id order and refuses one that repeats an id. A chosen budget or app that is removed leaves the
- * choice with it.
+ * Which budgets' alerts a Slack channel gets: every budget's, those defined later included; the
+ * chosen budgets' and those of every budget of the chosen apps; or none, for a channel that gets
+ * only access changes. The server keeps each list in id order and refuses one that repeats an id.
+ * A chosen budget or app that is removed leaves the choice with it; a choice left with none
+ * (unlike `None`, which an admin chose) means the channel lost what it was set to get.
  */
 export const ChannelAlerts = Schema.Union([
   Schema.TaggedStruct("All", {}),
@@ -688,8 +689,28 @@ export const ChannelAlerts = Schema.Union([
     budgets: Schema.Array(BudgetId).check(Schema.isMaxLength(MAX_CHANNEL_CHOICES)),
     apps: Schema.Array(AppId).check(Schema.isMaxLength(MAX_CHANNEL_CHOICES)),
   }),
+  Schema.TaggedStruct("None", {}),
 ]);
 export type ChannelAlerts = typeof ChannelAlerts.Type;
+
+/**
+ * What a Slack channel gets: which budgets' alerts, and whether the organization's access changes
+ * (a post as a person is added, joins, changes role, leaves, or is removed, and as an API key is
+ * created or revoked). It gets one or both: no budget's alerts with access changes off is
+ * refused. The body that starts adding a channel, and the one that changes what a channel gets.
+ */
+export const ChannelPosts = Schema.Struct({
+  alerts: ChannelAlerts,
+  accessChanges: Schema.Boolean,
+}).check(
+  Schema.makeFilter(
+    (posts) =>
+      posts.alerts._tag !== "None" ||
+      posts.accessChanges ||
+      "a channel gets budget alerts, access changes, or both",
+  ),
+);
+export type ChannelPosts = typeof ChannelPosts.Type;
 
 /**
  * Why Slack stopped taking a channel's posts, so none is posted there until an admin adds it
@@ -704,7 +725,10 @@ export const SlackProblem = Schema.Literals([
 ]);
 export type SlackProblem = typeof SlackProblem.Type;
 
-/** A Slack channel an organization's budget alerts are posted to. Its webhook is never shown. */
+/**
+ * A Slack channel an organization's budget alerts or access changes are posted to. Its webhook is
+ * never shown.
+ */
 export const SlackChannel = Schema.Struct({
   workspaceId: SlackWorkspaceId,
   /** The workspace's name, as Slack named it when the channel was added. */
@@ -713,6 +737,8 @@ export const SlackChannel = Schema.Struct({
   /** The channel's name, such as `#sre`, as Slack named it when it was added. */
   channel: Schema.String,
   alerts: ChannelAlerts,
+  /** Whether it gets the organization's access changes. */
+  accessChanges: Schema.Boolean,
   addedAt: Timestamp,
   /** Why Slack stopped taking its posts, or null while it takes them. */
   problem: Schema.NullOr(SlackProblem),
@@ -991,12 +1017,17 @@ export const Change = Schema.Union([
     workspace: Schema.String,
     channel: Schema.String,
     alerts: ChannelAlerts,
+    /** Whether it gets access changes. Recorded before channels could, false. */
+    accessChanges: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   }),
+  /** What a Slack channel gets changed: which budgets' alerts, whether access changes, or both. */
   Schema.TaggedStruct("SlackChannelAlertsChanged", {
     workspace: Schema.String,
     channel: Schema.String,
     before: ChannelAlerts,
     after: ChannelAlerts,
+    accessChangesBefore: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
+    accessChangesAfter: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   }),
   Schema.TaggedStruct("SlackChannelRemoved", { workspace: Schema.String, channel: Schema.String }),
   Schema.TaggedStruct("GitHubConnected", { installation: GitHubInstallation, key: KeyId }),
