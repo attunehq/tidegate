@@ -122,10 +122,10 @@ function Shown({ account, children }: { readonly account: Account; readonly chil
 }
 
 /**
- * The build's organization, read through what every build provides (`lib/extensions.ts`), so the
- * layout passes it all of it.
+ * The build's organization and sidebar links, read through what every build provides
+ * (`lib/extensions.ts`), so the layout passes it all of it.
  */
-const { useOrganization }: Extensions = extensions;
+const { useOrganization, useSidebar }: Extensions = extensions;
 
 /** A page on its own, under the wordmark, for an agent's consent and for confirming an alert address. */
 export function Frame({ children }: { readonly children: ReactNode }) {
@@ -197,13 +197,13 @@ interface Page {
   readonly to: string;
   readonly section: string;
   readonly label: string;
-  readonly Icon: () => ReactNode;
+  readonly icon: ReactNode;
 }
 
 /** The pages at the sidebar's top, which people use day to day. */
 const NAV: readonly Page[] = [
-  { to: "/spend", section: "/spend", label: "Spend", Icon: SpendIcon },
-  { to: "/budgets", section: "/budgets", label: "Budgets", Icon: BudgetsIcon },
+  { to: "/spend", section: "/spend", label: "Spend", icon: <SpendIcon /> },
+  { to: "/budgets", section: "/budgets", label: "Budgets", icon: <BudgetsIcon /> },
 ];
 
 /**
@@ -214,7 +214,7 @@ const SETTINGS_PAGE: Page = {
   to: SETTINGS[0].to,
   section: "/settings",
   label: "Settings",
-  Icon: SettingsIcon,
+  icon: <SettingsIcon />,
 };
 
 /**
@@ -265,6 +265,7 @@ export function Shell() {
 /** The sidebar's contents. */
 function Sidebar() {
   const { tenant } = useSigned();
+  const added = useSidebar();
   return (
     <div className="flex min-h-full w-full flex-col gap-4 p-3">
       <div className="flex h-10 items-center justify-between pl-2.5">
@@ -273,6 +274,18 @@ function Sidebar() {
       <nav aria-label="Pages" className="flex flex-1 flex-col gap-0.5">
         {tenant === undefined ? null : NAV.map((page) => <PageLink key={page.label} page={page} />)}
         <div className="mt-auto flex flex-col gap-0.5">
+          {/* The build's links, if any (`lib/extensions.ts`). */}
+          {added?.map((entry) => (
+            <PageLink
+              key={entry.label}
+              page={{
+                to: entry.to,
+                section: entry.to,
+                label: entry.label,
+                icon: <Icon>{entry.icon}</Icon>,
+              }}
+            />
+          ))}
           <SupportMenu />
           {tenant === undefined ? null : <PageLink page={SETTINGS_PAGE} />}
         </div>
@@ -283,7 +296,7 @@ function Sidebar() {
 }
 
 /** A page's link in the sidebar, lit on any of its addresses. */
-function PageLink({ page: { to, section, label, Icon: PageIcon } }: { readonly page: Page }) {
+function PageLink({ page: { to, section, label, icon } }: { readonly page: Page }) {
   const matchRoute = useMatchRoute();
   const active = matchRoute({ to: section, fuzzy: true }) !== false;
   return (
@@ -295,7 +308,7 @@ function PageLink({ page: { to, section, label, Icon: PageIcon } }: { readonly p
       )}
       to={to}
     >
-      <PageIcon />
+      {icon}
       {label}
     </Link>
   );

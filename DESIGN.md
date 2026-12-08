@@ -1137,11 +1137,13 @@ error to show server feedback.
 Custom deployments extend the web app without forking via `#extensions` (`web/lib/extensions.ts`,
 defaulting to `web/extensions.tsx` via `package.json` `imports` and overridable via Vite/tsconfig
 aliases). Extensions can register lazy-loaded routes under four parents (`public`, `root`, `shell`,
-`settings`), add dynamic Settings navigation items, override the no-organization screen, render
-top-of-page notices, customize sign-in copy and cross-links using the shared `FrontDoor` component
-(`web/components/front-door.tsx`), and supply multi-organization selection, menu items, and agent
-consent pickers (restricting agent consent to actual memberships). Route types remain fully
-type-checked with the core router.
+`settings`), add dynamic Settings navigation items and sidebar links, override the no-organization
+screen, render top-of-page notices, customize sign-in copy and cross-links using the shared
+`FrontDoor` component (`web/components/front-door.tsx`), and supply multi-organization selection,
+menu items, and agent consent pickers (restricting agent consent to actual memberships). A build
+may show an organization read-only (`Tenant.readOnly`), as for someone it lets look in without
+changing anything; `useCan` then answers only the capabilities that read, so no control offers a
+change the server would refuse. Route types remain fully type-checked with the core router.
 
 The UI follows Attune's visual system (`web/globals.css`, Geist and Space Grotesk, teal accent,
 Base UI + Tailwind in `web/components/ui/`). Semantic colors have strict meanings: magenta for

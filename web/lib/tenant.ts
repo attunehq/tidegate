@@ -9,6 +9,13 @@ import type { Account, TenantId } from "../../src/model.ts";
 export interface Tenant {
   readonly id: TenantId;
   readonly name: string;
+  /**
+   * Whether the person may only read it, though what they may do says more: as a build that lets
+   * some people look into organizations they aren't in, without changing them, says
+   * (`lib/extensions.ts`). Left out, they may do all that it says. A person's own organization
+   * never is.
+   */
+  readonly readOnly?: boolean;
 }
 
 /** The signed-in person, and the organization the pages show, which the layout provides. */

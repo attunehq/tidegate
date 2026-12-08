@@ -18,7 +18,7 @@
 // own are.
 
 import type { AnyRoute, ToOptions } from "@tanstack/react-router";
-import type { ComponentType } from "react";
+import type { ComponentType, ReactNode } from "react";
 import type { Account, SignInProvider } from "../../src/model.ts";
 import type { Tenant } from "./tenant.ts";
 
@@ -47,6 +47,15 @@ export interface Entry {
   readonly label: string;
 }
 
+/**
+ * A link the sidebar draws, as it draws its own pages': an `Entry`, with its icon's strokes, which
+ * the sidebar draws in the frame its own icons have (16 units square, a 1.5-unit round stroke, in
+ * the current color), so the build's look like the app's.
+ */
+export interface SidebarEntry extends Entry {
+  readonly icon: ReactNode;
+}
+
 /** Everything a build may add or replace, but its pages (`routes`, above). */
 export interface Extensions {
   /**
@@ -56,6 +65,14 @@ export interface Extensions {
    * none to give.
    */
   readonly useSettings: () => readonly Entry[] | undefined;
+  /**
+   * Links at the sidebar's foot, above Support, each to a page: for every signed-in person the
+   * sidebar is drawn for, in an organization or not. A hook, called where the sidebar is drawn,
+   * so it may read what decides them, such as who the person is; undefined, as empty, while it
+   * has none to give. A screen too narrow for the sidebar draws none of them, as it draws none of
+   * the app's own pages.
+   */
+  readonly useSidebar: () => readonly SidebarEntry[] | undefined;
   /**
    * What a signed-in person sees when the app offers them no organization, beside the sidebar, in
    * place of the organization's pages.
@@ -72,7 +89,9 @@ export interface Extensions {
    * A hook, called once the account has loaded, so it may read more; undefined until it has what
    * it needs, while the app waits. The community's is the person's membership, since a Tidegate
    * holds one organization; a build that holds more chooses among them, and may offer one the
-   * person may open some other way, whose calls the server then answers by its own rules.
+   * person may open some other way, whose calls the server then answers by its own rules. One
+   * the server lets the person only read there is `readOnly`, and the app draws no control that
+   * would change it (`lib/access.ts`).
    */
   readonly useOrganization: (
     account: Account,
