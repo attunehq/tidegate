@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT c.workspace_id, c.workspace, c.channel_id, c.channel, c.all_budgets,\n                      c.added_at, c.problem,\n                      ARRAY(SELECT b.budget_id FROM slack_channel_budgets b\n                            WHERE b.tenant_id = c.tenant_id AND b.workspace_id = c.workspace_id\n                              AND b.channel_id = c.channel_id\n                            ORDER BY b.budget_id) AS \"budgets!\",\n                      ARRAY(SELECT a.app_id FROM slack_channel_apps a\n                            WHERE a.tenant_id = c.tenant_id AND a.workspace_id = c.workspace_id\n                              AND a.channel_id = c.channel_id\n                            ORDER BY a.app_id) AS \"apps!\"\n               FROM slack_channels c\n               WHERE c.tenant_id = $1 AND c.workspace_id = $2 AND c.channel_id = $3\n               FOR UPDATE OF c",
+  "query": "SELECT c.workspace_id, c.workspace, c.channel_id, c.channel, c.all_budgets,\n                      c.no_budgets, c.access_changes, c.added_at, c.problem,\n                      ARRAY(SELECT b.budget_id FROM slack_channel_budgets b\n                            WHERE b.tenant_id = c.tenant_id AND b.workspace_id = c.workspace_id\n                              AND b.channel_id = c.channel_id\n                            ORDER BY b.budget_id) AS \"budgets!\",\n                      ARRAY(SELECT a.app_id FROM slack_channel_apps a\n                            WHERE a.tenant_id = c.tenant_id AND a.workspace_id = c.workspace_id\n                              AND a.channel_id = c.channel_id\n                            ORDER BY a.app_id) AS \"apps!\"\n               FROM slack_channels c\n               WHERE c.tenant_id = $1\n               ORDER BY c.workspace, c.channel, c.workspace_id, c.channel_id",
   "describe": {
     "columns": [
       {
@@ -60,6 +60,28 @@
       },
       {
         "ordinal": 5,
+        "name": "no_budgets",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "slack_channels",
+            "name": "no_budgets"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "access_changes",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "slack_channels",
+            "name": "access_changes"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
         "name": "added_at",
         "type_info": "Int8",
         "origin": {
@@ -70,7 +92,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 8,
         "name": "problem",
         "type_info": "Text",
         "origin": {
@@ -81,13 +103,13 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 9,
         "name": "budgets!",
         "type_info": "TextArray",
         "origin": "Expression"
       },
       {
-        "ordinal": 8,
+        "ordinal": 10,
         "name": "apps!",
         "type_info": "TextArray",
         "origin": "Expression"
@@ -95,12 +117,12 @@
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "Text",
         "Text"
       ]
     },
     "nullable": [
+      false,
+      false,
       false,
       false,
       false,
@@ -112,5 +134,5 @@
       null
     ]
   },
-  "hash": "f72d4353f868fc682e681a381371182bbdc54984c0553b6805cc2771d114475c"
+  "hash": "0204a26bcfbcb04bc171ce75b35a3ff68a2d8f64a8be27c10bea60558001c1ae"
 }

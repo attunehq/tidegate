@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH unknown AS (\n                 SELECT (SELECT b FROM unnest($2::text[]) b\n                         WHERE NOT EXISTS (SELECT 1 FROM budgets\n                                           WHERE tenant_id = $1 AND id = b)\n                         ORDER BY b LIMIT 1) AS budget,\n                        (SELECT a FROM unnest($3::text[]) a\n                         WHERE NOT EXISTS (SELECT 1 FROM apps WHERE tenant_id = $1 AND id = a)\n                         ORDER BY a LIMIT 1) AS app\n               ), started AS (\n                 INSERT INTO slack_installs\n                   (state_hash, tenant_id, session_hash, alerts, access_changes, expires_at)\n                 SELECT $4, $1, $5, $6, $8, $7 FROM unknown\n                 WHERE unknown.budget IS NULL AND unknown.app IS NULL\n               )\n               SELECT budget, app FROM unknown",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "budget",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "app",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "TextArray",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int8",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "4a568799fcccf85a3d2a190d398144d18ca5e59a4853108e9dcffbaa516e5fa7"
+}

@@ -1286,6 +1286,7 @@ pub fn erased_table(erased: &ending::Erased) -> String {
             ("sessions ended", erased.sessions),
             ("accounts unlinked", erased.accounts),
             ("mails deleted", erased.mail),
+            ("Slack posts deleted", erased.posts),
             ("history changes", erased.history),
         ],
     )

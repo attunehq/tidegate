@@ -5839,7 +5839,7 @@
         "tags": [
           "tenant"
         ],
-        "summary": "The Slack channels the organization's budget alerts are posted to",
+        "summary": "The Slack channels the organization's budget alerts and access changes are posted to",
         "operationId": "tenant.slackChannels",
         "parameters": [
           {
@@ -5945,7 +5945,7 @@
         "tags": [
           "tenant"
         ],
-        "summary": "Change which budgets' alerts a Slack channel gets",
+        "summary": "Change what a Slack channel gets: which budgets' alerts, and whether access changes",
         "operationId": "tenant.setSlackChannelAlerts",
         "parameters": [
           {
@@ -5977,7 +5977,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/SetChannelAlerts"
+                "$ref": "#/components/schemas/ChannelPosts"
               }
             }
           },
@@ -6257,7 +6257,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/StartSlackInstall"
+                "$ref": "#/components/schemas/ChannelPosts"
               }
             }
           },
@@ -7968,11 +7968,12 @@
           },
           {
             "type": "object",
-            "description": "A Slack channel was added to the organization's budget alerts, or added again, which\nreplaces which budgets' alerts it gets.",
+            "description": "A Slack channel was added to the organization's alerts, or added again, which replaces\nwhat it gets.",
             "required": [
               "workspace",
               "channel",
               "alerts",
+              "accessChanges",
               "_tag"
             ],
             "properties": {
@@ -7981,6 +7982,10 @@
                 "enum": [
                   "SlackChannelAdded"
                 ]
+              },
+              "accessChanges": {
+                "type": "boolean",
+                "description": "Whether it gets the organization's access changes. Recorded before channels could,\nfalse."
               },
               "alerts": {
                 "$ref": "#/components/schemas/ChannelAlerts",
@@ -7998,12 +8003,14 @@
           },
           {
             "type": "object",
-            "description": "Which budgets' alerts a Slack channel gets changed. Recorded only when it differs.",
+            "description": "What a Slack channel gets changed: which budgets' alerts, whether access changes, or\nboth. Recorded only when it differs.",
             "required": [
               "workspace",
               "channel",
               "before",
               "after",
+              "accessChangesBefore",
+              "accessChangesAfter",
               "_tag"
             ],
             "properties": {
@@ -8012,6 +8019,14 @@
                 "enum": [
                   "SlackChannelAlertsChanged"
                 ]
+              },
+              "accessChangesAfter": {
+                "type": "boolean",
+                "description": "Whether it gets them after. Recorded before channels could, false."
+              },
+              "accessChangesBefore": {
+                "type": "boolean",
+                "description": "Whether it got access changes before. Recorded before channels could, false."
               },
               "after": {
                 "$ref": "#/components/schemas/ChannelAlerts",
@@ -8033,7 +8048,7 @@
           },
           {
             "type": "object",
-            "description": "A Slack channel was removed from the organization's budget alerts.",
+            "description": "A Slack channel was removed from the organization's alerts.",
             "required": [
               "workspace",
               "channel",
@@ -8340,9 +8355,42 @@
                 "maxItems": 100
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "No budget's: the channel gets only the organization's access changes. Unlike a choice\nwhose budgets and apps were all removed, which the channel was set to get and lost, this\nis what an admin chose.",
+            "required": [
+              "_tag"
+            ],
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "None"
+                ]
+              }
+            }
           }
         ],
-        "description": "Which budgets' alerts a Slack channel gets."
+        "description": "Which budgets' alerts a Slack channel gets: every budget's, the chosen ones', or none, for a\nchannel that gets only access changes ([`ChannelPosts`])."
+      },
+      "ChannelPosts": {
+        "type": "object",
+        "description": "What a Slack channel gets: which budgets' alerts, and whether the organization's access\nchanges. It gets one or both: budget alerts of [`ChannelAlerts::None`] with access changes off\nis refused. The request that starts adding a channel (`POST …/slack-installs`), where Slack\nthen asks which channel, and the one that changes what a channel gets\n(`PUT …/slack-channels/{workspace}/{channel}`); a channel added again takes these in place of\nits own.",
+        "required": [
+          "alerts",
+          "accessChanges"
+        ],
+        "properties": {
+          "accessChanges": {
+            "type": "boolean",
+            "description": "Whether it gets the organization's access changes."
+          },
+          "alerts": {
+            "$ref": "#/components/schemas/ChannelAlerts",
+            "description": "Which budgets' alerts the channel gets."
+          }
+        }
       },
       "ConfirmationNotFound": {
         "type": "object",
@@ -10336,20 +10384,6 @@
         },
         "additionalProperties": false
       },
-      "SetChannelAlerts": {
-        "type": "object",
-        "description": "A request to change which budgets' alerts a channel gets\n(`PUT …/slack-channels/{workspace}/{channel}`).",
-        "required": [
-          "alerts"
-        ],
-        "properties": {
-          "alerts": {
-            "$ref": "#/components/schemas/ChannelAlerts",
-            "description": "Which budgets' alerts it gets from now on."
-          }
-        },
-        "additionalProperties": false
-      },
       "SetLimit": {
         "type": "object",
         "description": "A request to change a budget's limit (`PUT …/budgets/{id}/limit`).",
@@ -10487,17 +10521,22 @@
       },
       "SlackChannel": {
         "type": "object",
-        "description": "A Slack channel the organization's budget alerts are posted to (`GET …/slack-channels`). Its\nwebhook, which posts to it, is never shown.",
+        "description": "A Slack channel the organization's budget alerts or access changes are posted to\n(`GET …/slack-channels`). Its webhook, which posts to it, is never shown.",
         "required": [
           "workspaceId",
           "workspace",
           "channelId",
           "channel",
           "alerts",
+          "accessChanges",
           "addedAt",
           "problem"
         ],
         "properties": {
+          "accessChanges": {
+            "type": "boolean",
+            "description": "Whether it gets the organization's access changes: a post as a person is added, joins,\nchanges role, leaves, or is removed, and as an API key is created or revoked."
+          },
           "addedAt": {
             "$ref": "#/components/schemas/Timestamp",
             "description": "When it was added, or last added again."
@@ -10887,20 +10926,6 @@
         },
         "maxItems": 4,
         "uniqueItems": true
-      },
-      "StartSlackInstall": {
-        "type": "object",
-        "description": "A request to start adding a Slack channel (`POST …/slack-installs`): which budgets' alerts it\nis to get. Slack asks which channel.",
-        "required": [
-          "alerts"
-        ],
-        "properties": {
-          "alerts": {
-            "$ref": "#/components/schemas/ChannelAlerts",
-            "description": "Which budgets' alerts the channel is to get. A channel added again takes these in place of\nits own."
-          }
-        },
-        "additionalProperties": false
       },
       "Step": {
         "type": "object",

@@ -35,7 +35,8 @@ integration.
 - [Meters](meters.md) define what a vendor charges for, measured in the vendor's units.
 - [Prices](prices.md) convert meter units into dollars for reporting and dollar budgets.
 - [Budgets](budgets.md) cap spend on one or more meters over repeating time windows.
-- [Budget alerts](alerts.md) post to Slack as spend approaches a limit.
+- [Budget alerts](alerts.md) post to Slack as spend approaches a limit, and Slack channels can
+  also get access changes.
 - [Apps](apps.md) represent the individual services or products that spend, each with its own keys
   and budgets.
 - [Environments](environments.md) separate production spend from staging and development.

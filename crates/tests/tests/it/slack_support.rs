@@ -4,7 +4,7 @@
 use sqlx::PgPool;
 use tidegate_domain::credentials::{Token, TokenKind, new_token};
 use tidegate_domain::ids::{SlackChannelId, SlackWorkspaceId};
-use tidegate_domain::model::ChannelAlerts;
+use tidegate_domain::model::{ChannelAlerts, ChannelPosts};
 use tidegate_domain::site::Origin;
 use tidegate_domain::slack::{Installed, SlackApp, Webhook};
 use tidegate_store::tenants::Tenant;
@@ -63,7 +63,7 @@ pub async fn start_install(pool: &PgPool, tenant: &Tenant<'_>, origin: &Origin) 
             .start_slack_install(
                 &admin(),
                 Some(&session),
-                &ChannelAlerts::All {},
+                &ChannelPosts::new(ChannelAlerts::All {}, false).unwrap(),
                 &state,
                 Some(&app()),
                 origin,

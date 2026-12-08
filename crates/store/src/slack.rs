@@ -1,5 +1,5 @@
-//! The Slack outbox: posts to send to the Slack channels organizations' budget alerts go to,
-//! written in the transaction that decided to send them, and sent by a sender on every replica
+//! The Slack outbox: posts to send to the Slack channels organizations' budget alerts and access
+//! changes go to, written in the transaction that decided to send them, and sent by a sender on every replica
 //! that posts to Slack (DESIGN.md, "Slack"). It keeps the mail outbox's rules
 //! ([`crate::outbox`]): a sender claims one due post at a time, skipping what another holds, and
 //! the claim leases it; a post that fails is tried again later, waiting longer each time, until
@@ -32,6 +32,8 @@ pub enum PostKind {
     BudgetAlert,
     /// The post that greets a channel as it is added.
     ChannelAdded,
+    /// A change to who has access to the organization.
+    AccessChange,
 }
 
 impl PostKind {
@@ -40,6 +42,7 @@ impl PostKind {
         match self {
             Self::BudgetAlert => "budget_alert",
             Self::ChannelAdded => "channel_added",
+            Self::AccessChange => "access_change",
         }
     }
 }

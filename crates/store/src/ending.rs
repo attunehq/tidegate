@@ -22,10 +22,12 @@ use tidegate_domain::ending::{
 use tidegate_domain::ids::{Email, PersonId, TenantId};
 use tidegate_domain::model::Purged;
 use tidegate_domain::num::Timestamp;
+use tidegate_domain::rules::slack::escape;
 
 use crate::accounts::{self, AccountsError};
 use crate::ledger::{BudgetsPurged, Ledger, LedgerError, Pins};
 use crate::organizations::Organization;
+use crate::slack::PostKind;
 
 /// How many rows one batch of a purge deletes at most: charges of a budget, reservations, or
 /// changes in the history. Each batch is its own transaction.
@@ -420,6 +422,9 @@ pub struct Erased {
     /// How many mails were deleted from the outbox, sent or not: those to their email, and the
     /// invitations they sent, which name them.
     pub mail: u64,
+    /// How many access changes' Slack posts were deleted from the Slack outbox, sent or not:
+    /// those that name their email.
+    pub posts: u64,
     /// How many places in any organization's history were rewritten: their email where a
     /// change recorded it, and the label they acted under. A change that held them in two
     /// places counts twice.
@@ -431,7 +436,8 @@ pub struct Erased {
 /// subject with one no provider issues ([`tidegate_domain::ending`]), so no sign-in finds the row
 /// or links to it by email; ends their sessions; unlinks every provider account they signed in
 /// with, and ends their links in progress, so no account finds them; deletes the mail to their
-/// email, and the invitations they sent, which name them, from the outbox, sent or not; and,
+/// email, and the invitations they sent, which name them, from the outbox, sent or not; deletes
+/// the access changes' Slack posts that name their email from the Slack outbox, sent or not; and,
 /// wherever any organization's history recorded it, replaces their email with the new one and
 /// the label they acted under with "Deleted person". Their agents' grants and codes need nothing: each references a membership,
 /// and they have none.
@@ -534,6 +540,19 @@ async fn erase(connection: &mut PgConnection, person: &PersonId) -> Result<Erasu
         doing: "deleting the mail to and from a person",
     })?
     .rows_affected();
+    // An access change's post names people by email, escaped as Slack's markup escapes it
+    // (`tidegate_domain::rules::slack`); nothing else in a post holds an email in that form.
+    let posts = sqlx::query!(
+        "DELETE FROM slack_outbox WHERE kind = $1 AND strpos(payload ->> 'text', $2) > 0",
+        PostKind::AccessChange.as_str(),
+        escape(&was),
+    )
+    .execute(&mut *transaction)
+    .await
+    .context(QuerySnafu {
+        doing: "deleting the Slack posts that name a person",
+    })?
+    .rows_affected();
     let history = rewrite_history(&mut transaction, person, &was, &email).await?;
     transaction.commit().await.context(QuerySnafu {
         doing: "committing an erasure",
@@ -543,6 +562,7 @@ async fn erase(connection: &mut PgConnection, person: &PersonId) -> Result<Erasu
         sessions,
         accounts,
         mail,
+        posts,
         history,
     }))
 }

@@ -49,7 +49,9 @@ Use the menu at the end of a person's row to change their role or remove them:
 - Anyone except the last admin can leave the organization from their own row's menu.
 
 Organization-wide [Slack channels](alerts.md#slack-channels) for [budget alerts](alerts.md) are
-configured on **Settings > Alerts**.
+configured on **Settings > Alerts**. A channel can also get
+[access changes](alerts.md#access-changes): a post each time someone joins, leaves, or changes
+role, and each time an API key is created or revoked.
 
 ## Signing in with GitHub
 

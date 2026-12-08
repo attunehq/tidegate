@@ -25,7 +25,7 @@ import {
   since,
 } from "../lib/format.ts";
 import { actorNames, budgetNames } from "../lib/history.ts";
-import { channelGets } from "../lib/slack-channels.ts";
+import { channelPosts } from "../lib/slack-channels.ts";
 import { queryKeys, useTenant } from "../lib/tenant.ts";
 
 /** The history's first page: its newest changes. */
@@ -375,15 +375,16 @@ function describe(change: Change, actor: Actor, budgetName: (budget: string) => 
       return (
         <>
           added Slack channel <span className="font-medium">{change.channel}</span> in{" "}
-          {change.workspace} for {channelGets(change.alerts, budgetName)}.
+          {change.workspace} for {channelPosts(change.alerts, change.accessChanges, budgetName)}.
         </>
       );
     case "SlackChannelAlertsChanged":
       return (
         <>
           updated alerts for Slack channel <span className="font-medium">{change.channel}</span> in{" "}
-          {change.workspace} from {channelGets(change.before, budgetName)} to{" "}
-          {channelGets(change.after, budgetName)}.
+          {change.workspace} from{" "}
+          {channelPosts(change.before, change.accessChangesBefore, budgetName)} to{" "}
+          {channelPosts(change.after, change.accessChangesAfter, budgetName)}.
         </>
       );
     case "SlackChannelRemoved":

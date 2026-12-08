@@ -48,7 +48,10 @@ impl<'l, 'c> Extension<'l, 'c> {
 
     /// Notes an entry for the tenant's history, which the runner records as the caller's, in
     /// the history's sequence, after the entries noted before it: in a change, with the change's
-    /// own, just before it commits; after the admission hook of a read, at once.
+    /// own, just before it commits; after the admission hook of a read, at once. An entry marked
+    /// an access change ([`DeploymentEntry::access_change`]) is posted, as it is recorded and in
+    /// the same transaction, to the organization's Slack channels that get access changes, when
+    /// the deployment posts to Slack.
     pub fn note(&mut self, entry: DeploymentEntry) {
         self.ledger.note(entry);
     }

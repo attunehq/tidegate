@@ -21,7 +21,7 @@ For deployment configuration, migrations, health checks, and database setup, see
 | A release's replicas never become ready, or `migrate` fails | [A migration fails](#a-migration-fails)                         |
 | Someone can't sign in to the web app                        | [Signing in to the pages fails](#signing-in-to-the-pages-fails) |
 | Budget alert emails aren't arriving                         | [Budget alerts aren't arriving](#budget-alerts-arent-arriving)  |
-| Slack budget alerts aren't arriving                         | [Slack posts aren't arriving](#slack-posts-arent-arriving)      |
+| Slack budget alerts or access changes aren't arriving       | [Slack posts aren't arriving](#slack-posts-arent-arriving)      |
 | GitHub Actions jobs aren't being metered or cancelled       | [GitHub jobs aren't metered](#github-jobs-arent-metered)        |
 | Spend or budget numbers look wrong                          | [Spend numbers look wrong](#spend-numbers-look-wrong)           |
 | You need to inspect state in Postgres                       | [Diagnostic queries](#diagnostic-queries)                       |
@@ -433,7 +433,10 @@ org; exceeding limits returns `TooManyConfirmations` until the next day).
 ### Slack posts aren't arriving
 
 The same alert job queues Slack posts for connected channels (DESIGN.md, "Slack"), and each
-replica's Slack sender delivers them every 5 seconds. Check in order:
+replica's Slack sender delivers them every 5 seconds. An access change (a member added, removed,
+or given another role, or a key created or revoked) queues its posts in the transaction that makes
+it, to every channel whose `access_changes` is true, and only on a replica with Slack configured.
+Check in order:
 
 1. **Is Slack enabled?** Run `curl -s "$PUBLIC_ORIGIN/features"` and check for `"slack":true`. If
    `false`, set `SLACK_CLIENT_ID` and `SLACK_CLIENT_SECRET` ([deploy.md](deploy.md#environment))
@@ -456,8 +459,9 @@ replica's Slack sender delivers them every 5 seconds. Check in order:
 
 4. **Did delivery succeed?** Check the `slack_outbox` query for attempts and `last_error`, and
    logs for `Slack post sent`, `Posting to Slack failed; it will be tried again`, or
-   `Posting to Slack failed, and it won't be tried again` (`post`, `kind` of `budget_alert` or
-   `channel_added`, `tenant`, and `error`; webhooks and message text are never logged).
+   `Posting to Slack failed, and it won't be tried again` (`post`, `kind` of `budget_alert`,
+   `channel_added`, or `access_change`, `tenant`, and `error`; webhooks and message text are never
+   logged).
 
 If connecting a channel fails during OAuth, Tidegate redirects back to **Settings > Alerts** with
 a reason: `cancelled` (declined in Slack), `expired` (> 10 minutes, already completed, mismatched
@@ -902,12 +906,14 @@ LIMIT 50;
 
 #### Slack channels and posts
 
-Connected Slack channels, their filters, and any delivery problems, followed by the last 50 Slack
-posts (retained 7 days). Never select `webhook` into shared output: anyone holding it can post to
+Connected Slack channels, their filters (`no_budgets` is a channel set to no budget alerts), whether
+they get access changes, and any delivery problems, followed by the last 50 Slack posts (retained
+7 days). Never select `webhook` into shared output: anyone holding it can post to
 the channel.
 
 ```sql
-SELECT c.tenant_id AS organization, c.workspace, c.channel, c.all_budgets, c.problem,
+SELECT c.tenant_id AS organization, c.workspace, c.channel, c.all_budgets, c.no_budgets,
+       c.access_changes, c.problem,
        to_timestamp(c.added_at / 1000) AS added,
        ARRAY(SELECT b.budget_id FROM slack_channel_budgets b
              WHERE (b.tenant_id, b.workspace_id, b.channel_id) = (c.tenant_id, c.workspace_id, c.channel_id)) AS budgets,

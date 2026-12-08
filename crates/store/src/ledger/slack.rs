@@ -1,11 +1,16 @@
-//! The Slack channels an organization's budget alerts are posted to: listing them, the start and
-//! finish of adding one through Slack, changing which budgets' alerts one gets, and removing one
-//! (DESIGN.md, "Slack"). Which channels a firing posts to is the alert job's
-//! (`super::alerts`).
+//! The Slack channels an organization's budget alerts and access changes are posted to: listing
+//! them, the start and finish of adding one through Slack, changing what one gets, and removing
+//! one (DESIGN.md, "Slack"). Which channels a firing posts to is the alert job's
+//! (`super::alerts`); which an access change posts to, the history's (`super::Ledger::write_history`).
 //!
 //! A channel is its workspace's and its own Slack ids, so adding one again replaces it, its
 //! webhook, and its choices, and clears its problem: the way back for a channel Slack stopped
 //! taking posts for.
+//!
+//! Every change that locks a channel's row takes the organization's row first
+//! ([`Ledger::lock_tenant_for_slack`]): an access change's posts lock the channels they go to,
+//! and a change of an admin's membership has locked the organization by then, so a channel's
+//! change taking them the other way round could deadlock with it.
 
 use snafu::ResultExt;
 use sqlx::types::Json;
@@ -17,7 +22,7 @@ use tidegate_domain::errors::{
     UnknownApp, UnknownBudget,
 };
 use tidegate_domain::ids::{AppId, BudgetId, PersonId, SlackChannelId, SlackWorkspaceId, TenantId};
-use tidegate_domain::model::{Change, ChannelAlerts, SlackChannel, SlackProblem};
+use tidegate_domain::model::{Change, ChannelAlerts, ChannelPosts, SlackChannel, SlackProblem};
 use tidegate_domain::num::Timestamp;
 use tidegate_domain::rules::slack::welcome_post;
 use tidegate_domain::site::Origin;
@@ -37,7 +42,7 @@ impl Ledger<'_> {
     ) -> Result<Vec<SlackChannel>, LedgerError> {
         let rows = sqlx::query!(
             r#"SELECT c.workspace_id, c.workspace, c.channel_id, c.channel, c.all_budgets,
-                      c.added_at, c.problem,
+                      c.no_budgets, c.access_changes, c.added_at, c.problem,
                       ARRAY(SELECT b.budget_id FROM slack_channel_budgets b
                             WHERE b.tenant_id = c.tenant_id AND b.workspace_id = c.workspace_id
                               AND b.channel_id = c.channel_id
@@ -64,6 +69,8 @@ impl Ledger<'_> {
                     channel_id: row.channel_id,
                     channel: row.channel,
                     all_budgets: row.all_budgets,
+                    no_budgets: row.no_budgets,
+                    access_changes: row.access_changes,
                     added_at: row.added_at,
                     problem: row.problem,
                     budgets: row.budgets,
@@ -73,19 +80,19 @@ impl Ledger<'_> {
             .collect()
     }
 
-    /// Starts adding a Slack channel that is to get `alerts`, as the caller's session (by its
+    /// Starts adding a Slack channel that is to get `posts`, as the caller's session (by its
     /// hash): records it under `state`'s hash, good for [`INSTALL_LIFETIME_MS`], for Slack's
-    /// callback to finish. Refused, changing nothing, if `alerts` names a budget or app the
+    /// callback to finish. Refused, changing nothing, if `posts` names a budget or app the
     /// organization doesn't have. One statement; nothing is recorded in the history until the
     /// channel is added.
     pub async fn start_slack_install(
         &mut self,
         _grant: &Grant<Members>,
         session_hash: &str,
-        alerts: &ChannelAlerts,
+        posts: &ChannelPosts,
         state: &Token,
     ) -> Result<Result<(), StartSlackInstallError>, LedgerError> {
-        let (_, budgets, apps) = choices(alerts);
+        let Choices { budgets, apps, .. } = choices(posts.alerts());
         let row = sqlx::query!(
             r#"WITH unknown AS (
                  SELECT (SELECT b FROM unnest($2::text[]) b
@@ -97,8 +104,8 @@ impl Ledger<'_> {
                          ORDER BY a LIMIT 1) AS app
                ), started AS (
                  INSERT INTO slack_installs
-                   (state_hash, tenant_id, session_hash, alerts, expires_at)
-                 SELECT $4, $1, $5, $6, $7 FROM unknown
+                   (state_hash, tenant_id, session_hash, alerts, access_changes, expires_at)
+                 SELECT $4, $1, $5, $6, $8, $7 FROM unknown
                  WHERE unknown.budget IS NULL AND unknown.app IS NULL
                )
                SELECT budget, app FROM unknown"#,
@@ -107,8 +114,9 @@ impl Ledger<'_> {
             &apps as &[&str],
             state.hash(),
             session_hash,
-            Json(alerts) as _,
+            Json(posts.alerts()) as _,
             self.now.get() + INSTALL_LIFETIME_MS,
+            posts.access_changes(),
         )
         .fetch_one(&mut *self.conn)
         .await
@@ -122,29 +130,32 @@ impl Ledger<'_> {
         })
     }
 
-    /// Adds the channel Slack answered, getting `alerts`, as `person`, whom its welcome post
+    /// Adds the channel Slack answered, getting `posts`, as `person`, whom its welcome post
     /// names: a new channel, or one added before, whose webhook, names, and choices this
     /// replaces, clearing its problem. A chosen budget or app removed since the addition started
     /// is left out. Queues the post that greets the channel, and records the addition. Answers
-    /// the channel. Three statements: the channel, its choices, then reading it back.
+    /// the channel. Four statements: the organization's lock
+    /// ([`Ledger::lock_tenant_for_slack`]), the channel, its choices, then reading it back.
     pub async fn add_slack_channel(
         &mut self,
         grant: &Grant<Members>,
         person: &PersonId,
         installed: &Installed,
-        alerts: &ChannelAlerts,
+        posts: &ChannelPosts,
         origin: &Origin,
     ) -> Result<SlackChannel, LedgerError> {
-        let (all, _, _) = choices(alerts);
+        self.lock_tenant_for_slack().await?;
+        let Choices { all, none, .. } = choices(posts.alerts());
         let names = sqlx::query!(
             r#"WITH added AS (
                  INSERT INTO slack_channels AS c
                    (tenant_id, workspace_id, channel_id, workspace, channel, webhook,
-                    all_budgets, added_at, problem)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL)
+                    all_budgets, no_budgets, access_changes, added_at, problem)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $10, $11, $8, NULL)
                  ON CONFLICT (tenant_id, workspace_id, channel_id) DO UPDATE
                  SET workspace = excluded.workspace, channel = excluded.channel,
                      webhook = excluded.webhook, all_budgets = excluded.all_budgets,
+                     no_budgets = excluded.no_budgets, access_changes = excluded.access_changes,
                      added_at = excluded.added_at, problem = NULL
                )
                SELECT (SELECT name FROM tenants WHERE id = $1) AS "organization!",
@@ -158,6 +169,8 @@ impl Ledger<'_> {
             all,
             self.now.get(),
             person.as_str(),
+            none,
+            posts.access_changes(),
         )
         .fetch_one(&mut *self.conn)
         .await
@@ -169,7 +182,7 @@ impl Ledger<'_> {
             &self.tenant,
             &installed.workspace_id,
             &installed.channel_id,
-            alerts,
+            posts,
         )
         .await?;
         let added = self
@@ -182,6 +195,7 @@ impl Ledger<'_> {
             &names.organization,
             &names.person,
             &added.alerts,
+            added.access_changes,
             origin,
             &self.tenant,
         );
@@ -203,22 +217,25 @@ impl Ledger<'_> {
                 workspace: added.workspace.clone(),
                 channel: added.channel.clone(),
                 alerts: added.alerts.clone(),
+                access_changes: added.access_changes,
             },
         );
         Ok(added)
     }
 
-    /// Changes which budgets' alerts a channel gets, and records it if that differs. Refused,
-    /// changing nothing, for a channel the organization's alerts don't go to, or `alerts` naming a
-    /// budget or app it doesn't have. Answers the channel. Three statements: the channel, under
-    /// its row's lock; the budgets and apps named; its choices.
+    /// Changes what a channel gets, to `posts`, and records it if that differs. Refused, changing
+    /// nothing, for a channel the organization's alerts don't go to, or `posts` naming a budget or
+    /// app it doesn't have. Answers the channel. Four statements: the organization's lock
+    /// ([`Ledger::lock_tenant_for_slack`]); the channel, under its row's lock; the budgets and apps
+    /// named; its choices.
     pub async fn set_slack_channel_alerts(
         &mut self,
         grant: &Grant<Members>,
         workspace: &SlackWorkspaceId,
         channel: &SlackChannelId,
-        alerts: &ChannelAlerts,
+        posts: &ChannelPosts,
     ) -> Result<Result<SlackChannel, SetChannelAlertsError>, LedgerError> {
+        self.lock_tenant_for_slack().await?;
         let Some(before) = self.slack_channel(workspace, channel).await? else {
             return Ok(Err(SetChannelAlertsError::SlackChannelNotFound(
                 SlackChannelNotFound {
@@ -227,7 +244,7 @@ impl Ledger<'_> {
                 },
             )));
         };
-        let (_, budgets, apps) = choices(alerts);
+        let Choices { budgets, apps, .. } = choices(posts.alerts());
         let row = sqlx::query!(
             r#"SELECT (SELECT b FROM unnest($2::text[]) b
                        WHERE NOT EXISTS (SELECT 1 FROM budgets WHERE tenant_id = $1 AND id = b)
@@ -251,33 +268,38 @@ impl Ledger<'_> {
             Some(Unknown::App(app)) => return Ok(Err(SetChannelAlertsError::UnknownApp(app))),
             None => {}
         }
-        set_choices(&mut *self.conn, &self.tenant, workspace, channel, alerts).await?;
-        if before.alerts != *alerts {
+        set_choices(&mut *self.conn, &self.tenant, workspace, channel, posts).await?;
+        if before.alerts != *posts.alerts() || before.access_changes != posts.access_changes() {
             self.record(
                 grant,
                 Change::SlackChannelAlertsChanged {
                     workspace: before.workspace.clone(),
                     channel: before.channel.clone(),
                     before: before.alerts.clone(),
-                    after: alerts.clone(),
+                    after: posts.alerts().clone(),
+                    access_changes_before: before.access_changes,
+                    access_changes_after: posts.access_changes(),
                 },
             );
         }
         Ok(Ok(SlackChannel {
-            alerts: alerts.clone(),
+            alerts: posts.alerts().clone(),
+            access_changes: posts.access_changes(),
             ..before
         }))
     }
 
     /// Removes a channel from the organization's alerts, with its choices and its posts, sent or
     /// not, and records it. Its webhook stays at Slack until the workspace's admins remove it
-    /// there, but nothing posts to it. One statement.
+    /// there, but nothing posts to it. Two statements: the organization's lock
+    /// ([`Ledger::lock_tenant_for_slack`]), then the channel.
     pub async fn remove_slack_channel(
         &mut self,
         grant: &Grant<Members>,
         workspace: &SlackWorkspaceId,
         channel: &SlackChannelId,
     ) -> Result<Result<(), RemoveSlackChannelError>, LedgerError> {
+        self.lock_tenant_for_slack().await?;
         let removed = sqlx::query!(
             "DELETE FROM slack_channels
              WHERE tenant_id = $1 AND workspace_id = $2 AND channel_id = $3
@@ -318,7 +340,7 @@ impl Ledger<'_> {
     ) -> Result<Option<SlackChannel>, LedgerError> {
         let row = sqlx::query!(
             r#"SELECT c.workspace_id, c.workspace, c.channel_id, c.channel, c.all_budgets,
-                      c.added_at, c.problem,
+                      c.no_budgets, c.access_changes, c.added_at, c.problem,
                       ARRAY(SELECT b.budget_id FROM slack_channel_budgets b
                             WHERE b.tenant_id = c.tenant_id AND b.workspace_id = c.workspace_id
                               AND b.channel_id = c.channel_id
@@ -346,6 +368,8 @@ impl Ledger<'_> {
                 channel_id: row.channel_id,
                 channel: row.channel,
                 all_budgets: row.all_budgets,
+                no_budgets: row.no_budgets,
+                access_changes: row.access_changes,
                 added_at: row.added_at,
                 problem: row.problem,
                 budgets: row.budgets,
@@ -357,15 +381,15 @@ impl Ledger<'_> {
 }
 
 /// A channel addition Slack's callback finishes: the organization, the session that started it,
-/// by its hash, and which budgets' alerts the channel is to get.
+/// by its hash, and what the channel is to get.
 #[derive(Clone, Debug)]
 pub struct StartedInstall {
     /// The organization.
     pub tenant: TenantId,
     /// The session that started it, by its SHA-256, which the callback acts as.
     pub session_hash: String,
-    /// Which budgets' alerts the channel is to get.
-    pub alerts: ChannelAlerts,
+    /// What the channel is to get.
+    pub posts: ChannelPosts,
 }
 
 /// Takes the channel addition `state` started, once: deletes it, and answers it if its ten
@@ -381,7 +405,7 @@ pub async fn take_slack_install(
         r#"DELETE FROM slack_installs i
            USING tenants t
            WHERE i.state_hash = $1 AND t.id = i.tenant_id
-           RETURNING i.tenant_id, i.session_hash, i.alerts, i.expires_at,
+           RETURNING i.tenant_id, i.session_hash, i.alerts, i.access_changes, i.expires_at,
                      t.purged_at IS NOT NULL AS "purged!""#,
         sha256_hex(state),
     )
@@ -396,7 +420,11 @@ pub async fn take_slack_install(
     Ok(Some(StartedInstall {
         tenant: TenantId::parse(&row.tenant_id).map_err(invalid("a channel addition's tenant"))?,
         session_hash: row.session_hash,
-        alerts: json("a channel addition's alerts", row.alerts)?,
+        posts: ChannelPosts::new(
+            json("a channel addition's alerts", row.alerts)?,
+            row.access_changes,
+        )
+        .map_err(invalid("what a channel addition is to get"))?,
     }))
 }
 
@@ -407,6 +435,8 @@ struct ChannelRow {
     channel_id: String,
     channel: String,
     all_budgets: bool,
+    no_budgets: bool,
+    access_changes: bool,
     added_at: i64,
     problem: Option<String>,
     budgets: Vec<String>,
@@ -415,7 +445,7 @@ struct ChannelRow {
 
 /// A channel, from its row.
 fn channel(row: ChannelRow) -> Result<SlackChannel, LedgerError> {
-    let alerts = alerts_of(row.all_budgets, &row.budgets, &row.apps)?;
+    let alerts = alerts_of(row.all_budgets, row.no_budgets, &row.budgets, &row.apps)?;
     let problem = row
         .problem
         .map(|problem| {
@@ -433,20 +463,29 @@ fn channel(row: ChannelRow) -> Result<SlackChannel, LedgerError> {
             .map_err(invalid("a Slack channel's id"))?,
         channel: row.channel,
         alerts,
+        access_changes: row.access_changes,
         added_at: Timestamp::try_from(row.added_at)
             .map_err(invalid("when a Slack channel was added"))?,
         problem,
     })
 }
 
-/// Which budgets' alerts a channel gets, from its row and its choices' rows, each in id order.
+/// Which budgets' alerts a channel gets, from its row (`all_budgets`, `no_budgets`) and its
+/// choices' rows, each in id order. Every budget's when `all`; the chosen budgets and apps when
+/// any are left; none when `none`; else the chosen ones, all removed. Choices outrank `none`, so
+/// a channel the build before schema 23 set to chosen budgets after this build set it to none
+/// reads as what it set last.
 pub(super) fn alerts_of(
     all: bool,
+    none: bool,
     budgets: &[String],
     apps: &[String],
 ) -> Result<ChannelAlerts, LedgerError> {
     if all {
         return Ok(ChannelAlerts::All {});
+    }
+    if none && budgets.is_empty() && apps.is_empty() {
+        return Ok(ChannelAlerts::None {});
     }
     Ok(ChannelAlerts::Chosen {
         budgets: budgets
@@ -460,31 +499,62 @@ pub(super) fn alerts_of(
     })
 }
 
-/// `alerts` as the tables hold it: whether every budget's, then the budgets and apps chosen.
-fn choices(alerts: &ChannelAlerts) -> (bool, Vec<&str>, Vec<&str>) {
+/// Which budgets' alerts a channel gets, as the tables hold it.
+struct Choices<'a> {
+    /// Every budget's (`slack_channels.all_budgets`).
+    all: bool,
+    /// No budget's (`slack_channels.no_budgets`).
+    none: bool,
+    /// The budgets chosen.
+    budgets: Vec<&'a str>,
+    /// The apps chosen.
+    apps: Vec<&'a str>,
+}
+
+/// `alerts` as the tables hold it.
+fn choices(alerts: &ChannelAlerts) -> Choices<'_> {
     match alerts {
-        ChannelAlerts::All {} => (true, Vec::new(), Vec::new()),
-        ChannelAlerts::Chosen { budgets, apps } => (
-            false,
-            budgets.iter().map(BudgetId::as_str).collect(),
-            apps.iter().map(AppId::as_str).collect(),
-        ),
+        ChannelAlerts::All {} => Choices {
+            all: true,
+            none: false,
+            budgets: Vec::new(),
+            apps: Vec::new(),
+        },
+        ChannelAlerts::Chosen { budgets, apps } => Choices {
+            all: false,
+            none: false,
+            budgets: budgets.iter().map(BudgetId::as_str).collect(),
+            apps: apps.iter().map(AppId::as_str).collect(),
+        },
+        ChannelAlerts::None {} => Choices {
+            all: false,
+            none: true,
+            budgets: Vec::new(),
+            apps: Vec::new(),
+        },
     }
 }
 
-/// Makes a channel's row and choices hold `alerts`: whether it gets every budget's, then its
-/// chosen budgets and apps, each that exists, dropping the rest. One statement.
+/// Makes a channel's row and choices hold `posts`: whether it gets every budget's alerts or
+/// none, and access changes, then its chosen budgets and apps, each that exists, dropping the
+/// rest. One statement.
 async fn set_choices(
     connection: &mut PgConnection,
     tenant: &TenantId,
     workspace: &SlackWorkspaceId,
     channel: &SlackChannelId,
-    alerts: &ChannelAlerts,
+    posts: &ChannelPosts,
 ) -> Result<(), LedgerError> {
-    let (all, budgets, apps) = choices(alerts);
+    let Choices {
+        all,
+        none,
+        budgets,
+        apps,
+    } = choices(posts.alerts());
     sqlx::query!(
         r#"WITH channel AS (
-             UPDATE slack_channels SET all_budgets = $4
+             UPDATE slack_channels
+             SET all_budgets = $4, no_budgets = $7, access_changes = $8
              WHERE tenant_id = $1 AND workspace_id = $2 AND channel_id = $3
            ), dropped_budgets AS (
              DELETE FROM slack_channel_budgets
@@ -510,11 +580,13 @@ async fn set_choices(
         all,
         &budgets as &[&str],
         &apps as &[&str],
+        none,
+        posts.access_changes(),
     )
     .execute(connection)
     .await
     .context(QuerySnafu {
-        doing: "setting which budgets' alerts a Slack channel gets",
+        doing: "setting what a Slack channel gets",
     })?;
     Ok(())
 }

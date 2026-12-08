@@ -79,7 +79,7 @@ use tidegate_domain::ids::{
 use tidegate_domain::load::SPEND_FACTOR;
 use tidegate_domain::model::{
     Access, Actor, AddedMember, AlertAddress, AlertPreference, AlertSet, ApiKey, AppDefinition,
-    BudgetState, BudgetStatus, ChannelAlerts, ConnectGitHub, EffectivePrice, GitHubAccount,
+    BudgetState, BudgetStatus, ChannelPosts, ConnectGitHub, EffectivePrice, GitHubAccount,
     GitHubConnection, GitHubSettings, HistoryPage, KeyRequest, Member, MeterDefinition, NewBudget,
     NewMember, Newcomer, PersonRole, Price, Reservation, ReserveRequest, Retention, SettleRequest,
     Settlement, SlackChannel, SlackInstallStart, SpendQuery, SpendReport,
@@ -145,6 +145,10 @@ pub struct Tenants {
     /// How long a spend report's statements may take: [`SPEND_FACTOR`] times the database
     /// timeout, which is the pool's acquire timeout ([`crate::pool::connect`] sets both).
     spend_timeout: Duration,
+    /// Tidegate's origin, when the deployment posts to Slack: each change's access changes are
+    /// then posted to the Slack channels that get them, linking to it
+    /// ([`Ledger::posting_to_slack`]).
+    slack: Option<Origin>,
 }
 
 impl Tenants {
@@ -160,6 +164,17 @@ impl Tenants {
             clock,
             admission: Arc::new(AdmitAll),
             spend_timeout,
+            slack: None,
+        }
+    }
+
+    /// The same tenants, posting their access changes to Slack, linking to `origin`, when given:
+    /// the deployment posts to Slack.
+    #[must_use]
+    pub fn posting_to_slack(self, origin: Option<Origin>) -> Self {
+        Self {
+            slack: origin,
+            ..self
         }
     }
 
@@ -265,6 +280,13 @@ pub struct Tenant<'t> {
 }
 
 impl Tenant<'_> {
+    /// The tenant's ledger for a call, on `connection`, at `now`, posting its access changes to
+    /// Slack when the deployment does.
+    fn ledger<'c>(&self, connection: &'c mut PgConnection, now: Timestamp) -> Ledger<'c> {
+        Ledger::new(connection, self.tenant.clone(), now)
+            .posting_to_slack(self.tenants.slack.clone())
+    }
+
     /// Runs `call` with its connection, closing the connection rather than returning it to the
     /// pool if the call failed, since it may be broken or mid-transaction. The call's moment is
     /// the clock's now once it has its connection. The permit admission puts in the call's slot
@@ -440,7 +462,7 @@ impl Tenant<'_> {
         call: impl AsyncFnOnce(&mut Ledger<'_>, &Grant<C>) -> Result<Result<T, Refused>, LedgerError>,
     ) -> Called<T> {
         self.with_connection(async |connection, now, permit| {
-            let mut ledger = Ledger::new(connection, self.tenant.clone(), now);
+            let mut ledger = self.ledger(connection, now);
             let found = ledger.find_caller(caller).await.context(LedgerSnafu)?;
             let entered = self
                 .enter::<C>(
@@ -485,7 +507,7 @@ impl Tenant<'_> {
         call: impl AsyncFnOnce(&mut PgConnection, Timestamp, &Grant<C>) -> Result<T, StoreError>,
     ) -> Called<T> {
         self.with_connection(async |connection, now, permit| {
-            let mut ledger = Ledger::new(&mut *connection, self.tenant.clone(), now);
+            let mut ledger = self.ledger(&mut *connection, now);
             let found = ledger.find_caller(caller).await.context(LedgerSnafu)?;
             let entered = self
                 .enter::<C>(
@@ -524,12 +546,9 @@ impl Tenant<'_> {
         call: impl AsyncFnOnce(&mut Ledger<'_>, &Grant<C>) -> Result<T, LedgerError>,
     ) -> Called<T> {
         self.snapshot(caller, None, async |connection, now, grant| {
-            call(
-                &mut Ledger::new(connection, self.tenant.clone(), now),
-                grant,
-            )
-            .await
-            .context(LedgerSnafu)
+            call(&mut self.ledger(connection, now), grant)
+                .await
+                .context(LedgerSnafu)
         })
         .await
     }
@@ -605,7 +624,7 @@ impl Tenant<'_> {
             // longer than that statement; a key's revocation is not ordered against the change.
             let key_found = match caller {
                 Caller::Key(_) => Some(
-                    Ledger::new(&mut *connection, self.tenant.clone(), now)
+                    self.ledger(&mut *connection, now)
                         .find_caller(caller)
                         .await
                         .context(LedgerSnafu)?,
@@ -615,7 +634,7 @@ impl Tenant<'_> {
             let mut transaction = connection.begin().await.context(TransactionSnafu {
                 doing: "beginning a change",
             })?;
-            let mut ledger = Ledger::new(&mut transaction, self.tenant.clone(), now);
+            let mut ledger = self.ledger(&mut transaction, now);
             let locked = share == Share::Locked;
             let found = match (key_found, caller) {
                 (Some(found), _) => found,
@@ -648,7 +667,7 @@ impl Tenant<'_> {
                         transaction.commit().await.context(TransactionSnafu {
                             doing: "committing a change",
                         })?;
-                        let mut ledger = Ledger::new(connection, self.tenant.clone(), now);
+                        let mut ledger = self.ledger(connection, now);
                         return Ok(Ok(Ok(after(&mut ledger, answer).await?)));
                     }
                     Err(declined) => Ok(declined),
@@ -750,7 +769,7 @@ impl Tenant<'_> {
             let mut transaction = connection.begin().await.context(TransactionSnafu {
                 doing: "beginning a change",
             })?;
-            let mut ledger = Ledger::new(&mut transaction, self.tenant.clone(), now);
+            let mut ledger = self.ledger(&mut transaction, now);
             let answer = call(&mut Extension::new(&mut ledger), &grant)
                 .await
                 .context(DeploymentSnafu { what: "operation" })?;
@@ -799,7 +818,7 @@ impl Tenant<'_> {
             let mut transaction = connection.begin().await.context(TransactionSnafu {
                 doing: "beginning a change",
             })?;
-            let mut ledger = Ledger::new(&mut transaction, self.tenant.clone(), now);
+            let mut ledger = self.ledger(&mut transaction, now);
             let answer = call(&mut ForPerson::new(&mut ledger, person, signed_in))
                 .await
                 .context(DeploymentSnafu { what: "operation" })?;
@@ -1395,7 +1414,7 @@ impl Tenant<'_> {
         .await
     }
 
-    /// Starts adding a Slack channel that is to get `alerts`: records the addition as the
+    /// Starts adding a Slack channel that is to get `posts`: records the addition as the
     /// caller's session, by its hash, under `state`, and answers where to send them,
     /// Slack's page for `slack`'s app, which sends them back to `origin`'s callback. `None` for
     /// `slack` means the deployment posts nothing to Slack, and refuses it, once the caller is
@@ -1405,7 +1424,7 @@ impl Tenant<'_> {
         &self,
         caller: &Caller,
         session: Option<&Token>,
-        alerts: &ChannelAlerts,
+        posts: &ChannelPosts,
         state: &Token,
         slack: Option<&SlackApp>,
         origin: &Origin,
@@ -1418,7 +1437,7 @@ impl Tenant<'_> {
                     return Ok(Err(StartSlackInstallError::SlackOff(SlackOff {})));
                 };
                 let started = ledger
-                    .start_slack_install(grant, &session.hash(), alerts, state)
+                    .start_slack_install(grant, &session.hash(), posts, state)
                     .await?;
                 Ok(started.map(|()| SlackInstallStart {
                     url: slack
@@ -1430,13 +1449,13 @@ impl Tenant<'_> {
         .await
     }
 
-    /// Adds the Slack channel `installed`, getting `alerts`, as the caller, whom its welcome
+    /// Adds the Slack channel `installed`, getting `posts`, as the caller, whom its welcome
     /// post names, linking to `origin`. Needs members.
     pub async fn add_slack_channel(
         &self,
         caller: &Caller,
         installed: &Installed,
-        alerts: &ChannelAlerts,
+        posts: &ChannelPosts,
         origin: &Origin,
     ) -> Called<SlackChannel> {
         self.change_refusable(
@@ -1447,7 +1466,7 @@ impl Tenant<'_> {
                     return Ok(Err(Refused::Forbidden));
                 };
                 Ok(Ok(ledger
-                    .add_slack_channel(grant, person, installed, alerts, origin)
+                    .add_slack_channel(grant, person, installed, posts, origin)
                     .await?))
             },
             async |_, added| Ok(added),
@@ -1455,20 +1474,20 @@ impl Tenant<'_> {
         .await
     }
 
-    /// Changes which budgets' alerts a Slack channel gets. Needs members.
+    /// Changes what a Slack channel gets. Needs members.
     pub async fn set_slack_channel_alerts(
         &self,
         caller: &Caller,
         workspace: &SlackWorkspaceId,
         channel: &SlackChannelId,
-        alerts: &ChannelAlerts,
+        posts: &ChannelPosts,
     ) -> Called<Result<SlackChannel, SetChannelAlertsError>> {
         self.change(
             caller,
             Share::Locked,
             async |ledger, grant: &Grant<Members>| {
                 ledger
-                    .set_slack_channel_alerts(grant, workspace, channel, alerts)
+                    .set_slack_channel_alerts(grant, workspace, channel, posts)
                     .await
             },
         )
@@ -1499,7 +1518,7 @@ impl Tenant<'_> {
     /// let do.
     pub async fn access(&self, caller: &Caller) -> Called<Access> {
         self.with_connection(async |connection, now, permit| {
-            let mut ledger = Ledger::new(connection, self.tenant.clone(), now);
+            let mut ledger = self.ledger(connection, now);
             let found = ledger.find_caller(caller).await.context(LedgerSnafu)?;
             let identity = match self.identity(&mut ledger, caller, found, false).await? {
                 Ok(identity) => identity,

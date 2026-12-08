@@ -437,7 +437,10 @@ actions record `Actor::Deployment` with a label (such as `"Maintenance job"`). C
 `DeploymentEntry` records carry a kind, a single-line summary containing `{subject}` when a subject
 is present, an optional subject email, and a JSON details object, numbered in the same history
 sequence. Keeping all names and emails in structured fields ensures person erasure can reliably
-redact them.
+redact them. An entry that changes who can use the organization (such as an invitation sent,
+declined, or withdrawn) is marked with `DeploymentEntry::access_change` before it is noted, and
+then posts to the Slack channels that get access changes, in the transaction that records it, as
+the built-in member and key changes do (see [Slack](#slack)). The mark is not recorded in history.
 
 ### Agents
 
@@ -641,7 +644,7 @@ Postgres schema and version table (created automatically). `migrate` applies it 
 and `serve` and `/ready` verify all sequences. Deployment tables may reference Tidegate tables via
 foreign keys, but deployment migrations must never alter Tidegate tables.
 
-There are 21 schema versions:
+There are 23 schema versions:
 
 - **Versions 1–4:** Migrated verbatim from the original TypeScript server (`schema_migrations`
   compatibility lets existing databases upgrade seamlessly): ledger and account tables (1–2),
@@ -694,6 +697,12 @@ There are 21 schema versions:
   original `PriceSet` entries. Pre-20 replicas read only `prices` and would see those meters
   unpriced, so the first statement refuses while a `tidegate-19` session is connected; 20 and 21
   price spend the same either way.
+- **Version 23:** Slack access changes and no-budget channels (`slack_channels.access_changes`,
+  `slack_channels.no_budgets`, `slack_installs.access_changes`, all `NOT NULL DEFAULT false`, so
+  every existing channel keeps getting exactly what it did). Rolling-compatible: pre-23 replicas
+  ignore the columns, post no access changes, and keep a channel's flags when they re-add or change
+  it (choice rows outrank `no_budgets`). An addition set to `None` that Slack's callback brings to
+  a pre-23 replica fails to decode there, and the admin adds the channel again.
 
 SQL queries are compile-time type-checked against the schema via sqlx macros using committed
 metadata in `.sqlx/` so builds don't need a live database. The sole exception is the spend report,
@@ -736,7 +745,8 @@ replaces their `people` row with valid, non-colliding placeholders (`crates/doma
 name `"Deleted person"`, email `deleted-<sha256-of-id-hex>@deleted.invalid`, and `google_subject`
 `deleted:<id>`, ensuring no future sign-in or email link can match the row while preserving the row
 ID for historical audit references. It deletes their sessions, `person_identities`,
-`identity_links`, queued/sent emails addressed to them, and invitations they sent. Organization
+`identity_links`, queued/sent emails addressed to them, invitations they sent, and Slack access-change
+posts whose text contains their escaped email (`Erased::posts`). Organization
 alert addresses are left untouched because they are organization settings confirmed by their
 recipients. Across every organization's history, guarded statements redact the erased person's email
 (in member changes and deployment entry subjects) and replace custom actor labels with
@@ -904,10 +914,11 @@ Endpoints under `/tenants/{organization id}`:
   capability, not logged in history). `GET/PUT/DELETE /alert-address` manages the organization alert
   address (`audit` to read, `members` to modify; `409 MailOff` when email is disabled,
   `429 TooManyConfirmations` past daily caps). `GET /slack-channels`,
-  `PUT/DELETE /slack-channels/{workspace}/{channel}` (routing filter `{"_tag": "All"}` or
-  `{"_tag": "Chosen", "budgets": [...], "apps": [...]}`, `audit` read / `members` write, never
-  exposes webhooks), and `POST /slack-installs` (returns Slack OAuth URL and sets state cookie;
-  `409 SlackOff`, `422` for unknown budget/app, `404 SlackChannelNotFound`).
+  `PUT/DELETE /slack-channels/{workspace}/{channel}` (body `{"alerts": …, "accessChanges": bool}`,
+  where `alerts` is `{"_tag": "All"}`, `{"_tag": "Chosen", "budgets": [...], "apps": [...]}`, or
+  `{"_tag": "None"}`, with `None` and `false` together refused as `400`; `audit` read / `members`
+  write, never exposes webhooks), and `POST /slack-installs` (same body; returns Slack OAuth URL
+  and sets state cookie; `409 SlackOff`, `422` for unknown budget/app, `404 SlackChannelNotFound`).
 - **Keys & history:** `GET /keys`, `POST /keys` (returns secret once; environment defaults to
   `production`), `DELETE /keys/{id}`. `GET /history` paginates newest-first via `?before=<next>`.
 - **Members & access:** `GET /members`, `POST /members` (accepts either `email` or `github` plus
@@ -1104,8 +1115,8 @@ URIs so external fetchers resolve them reliably.
   adding by email sends an invitation unless unchecked, or notifies the admin if the daily email cap
   was reached.
 - **Alerts:** Manages the organization's shared alert email address (unconfigured, pending
-  confirmation with resend, or confirmed) and Slack channels (workspace, routing filters, broken
-  webhook warnings, add/edit/remove). Shows clear status messages when email or Slack is disabled on
+  confirmation with resend, or confirmed) and Slack channels (workspace, budget alerts, access
+  changes, broken webhook warnings, add/edit/remove). Shows clear status messages when email or Slack is disabled on
   the deployment.
 - **History:** Reverse-chronological audit log grouped by day, resolving actor names, agent client
   names, deployment labels, key names, budget display names (falling back to historical names if
@@ -1246,7 +1257,8 @@ to email (see [Model](#model)) and connected Slack channels (see [Slack](#slack)
 ## Slack
 
 Budget alerts can also post to Slack channels, using the same evaluation job and transaction as
-email alerts (see [Alerts](#alerts)).
+email alerts (see [Alerts](#alerts)). A channel can also get access changes: a post as each change
+to who can use the organization commits.
 
 - **Slack App & webhooks:** A deployment configures one Slack App (`SLACK_CLIENT_ID` and
   `SLACK_CLIENT_SECRET`; see [docs/deploy.md](docs/deploy.md)) requesting only the
@@ -1258,10 +1270,42 @@ email alerts (see [Alerts](#alerts)).
   posted only to URLs under `https://hooks.slack.com/` with HTTP redirects disabled.
 - **Channel routing:** Channels are keyed by `(workspace_id, channel_id)` (allowing multiple
   workspaces per org); re-adding a channel replaces its webhook, names, and filter, and clears any
-  error state. Each channel receives either `All` budgets (including future ones) or `Chosen`
-  budgets and apps (up to 100 each, deduplicated per post). Foreign keys in `slack_channel_budgets`
-  and `slack_channel_apps` automatically remove deleted targets; if all chosen targets are deleted,
-  the channel stops posting (highlighted in the UI) rather than silently widening to `All`.
+  error state. What a channel gets is a `ChannelPosts` (`crates/domain/src/model/slack.rs`, the body
+  of both the install and update endpoints): its budget alerts (`ChannelAlerts`) and whether it
+  gets access changes. Budget alerts are `All` budgets (including future ones), `Chosen` budgets
+  and apps (up to 100 each, deduplicated per post), or `None`. `ChannelPosts::new` refuses `None`
+  without access changes, so a channel always gets something; an empty `Chosen` keeps its own
+  meaning. Foreign keys in `slack_channel_budgets` and `slack_channel_apps` automatically remove
+  deleted targets; if all chosen targets are deleted, the channel stops posting alerts (highlighted
+  in the UI) rather than silently widening to `All`. That is why `None` is stored as its own
+  column (`slack_channels.no_budgets`) instead of as an empty choice: an admin's "no budget alerts"
+  and a selection emptied by deletions read differently. Choice rows outrank `no_budgets` when
+  reading, so a pre-23 replica that writes choices without clearing the flag still reads back as
+  `Chosen`. `slack_channels.access_changes` holds the access-changes choice, and
+  `slack_installs.access_changes` carries it through Slack's callback.
+- **Access changes:** `Change::changes_access` (`crates/domain/src/model/history.rs`) names the
+  built-in changes that post: `MemberAdded`, `MemberRoleChanged`, `MemberRemoved`, `KeyCreated`,
+  and `KeyRevoked`. A deployment's own `DeploymentEntry` posts only when it is marked with
+  `DeploymentEntry::access_change` (see
+  [Access control and deployment extensions](#access-control-and-deployment-extensions)).
+  `Ledger::write_history`, the one funnel every recorded change passes through just before commit,
+  queues one `access_change` post per change per channel with `access_changes` set and no
+  `problem`, in the same transaction, so a post is queued exactly when its change commits and a
+  refused change posts nothing. It queues only when the deployment posts to Slack
+  (`Tenants::posting_to_slack`, set by `AppState::with_slack`), mirroring how the alert job queues
+  nothing while Slack is off, so no backlog builds up to flood a channel later. The read takes
+  `FOR KEY SHARE` on the channel rows, so a concurrent channel removal waits rather than failing
+  the post's foreign key. Lock order is organization, then channel: a change of an admin's
+  membership has already locked the `tenants` row (it keeps `tenants.admins`) when it posts, so
+  posting and every channel change (add, update, remove) take the `tenants` row
+  (`Ledger::lock_tenant_for_slack`, `FOR NO KEY UPDATE`, which reservations' `KEY SHARE` doesn't
+  wait for) before any channel row. A channel change that locked the channel first could
+  deadlock with a promotion. `access_post` (`crates/domain/src/rules/slack.rs`) words a post
+  as who did what to whom ("Ada Admin (ada@example.com) made alex@example.com an admin of Acme."),
+  with names and emails, since posts go to the organization's own Slack; a key's post names its
+  name, role, app, and environment, never its id or secret. A deployment entry posts its summary
+  with the escaped subject in place. Every post ends with why the channel got it and a link to
+  change it.
 - **Installation flow:** `POST /tenants/{tenant}/slack-installs` (requires `members` capability)
   records a 10-minute `slack_installs` row keyed by the SHA-256 of a random `tgi_` state, sets a
   matching cookie (`__Host-tidegate-slack` over HTTPS), and returns Slack's authorize URL.
@@ -1553,7 +1597,10 @@ built over the shared API contract in `src/`.
   only to signed-in members or confirmed alert addresses; unconfirmed addresses receive only
   rate-limited confirmation/invitation emails from admins. Email and Slack outboxes guarantee
   at-least-once delivery without logging recipients, bodies, or webhooks; Slack posts target only
-  `https://hooks.slack.com/` with redirects disabled and skip broken channels.
+  `https://hooks.slack.com/` with redirects disabled and skip broken channels. An access change's
+  Slack posts are queued in the transaction that records it, through `Ledger::write_history`, so
+  every committed access change is posted once to each channel that gets them, and a refused one
+  is never posted.
 - **Secret and credential hygiene:** API key secrets are hashed before reaching the store
   (`KeyHash`); no token is ever stored in plaintext (only SHA-256), and distinct prefixes prevent
   cross-type confusion. No endpoint or log returns secrets or hashes.

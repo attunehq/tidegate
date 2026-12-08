@@ -106,8 +106,8 @@ pub struct AppState {
     /// What mail is sent with, or `None` when the deployment configures no SMTP server: then no
     /// budget alert or invitation is mailed, and an organization can't set an alert address.
     pub mail: Option<Mailer>,
-    /// The Slack app budget alerts are posted through, or `None` when the deployment configures
-    /// none: then no channel can be added, and nothing is posted.
+    /// The Slack app budget alerts and access changes are posted through, or `None` when the
+    /// deployment configures none: then no channel can be added, and nothing is posted.
     pub slack: Option<Arc<SlackApp>>,
     /// The sequences of migrations whose versions `/ready` checks: Tidegate's, then the
     /// deployment's.
@@ -173,11 +173,14 @@ impl AppState {
         Self { mail, ..self }
     }
 
-    /// The same state, posting budget alerts to Slack through `slack`, or not at all.
+    /// The same state, posting budget alerts and access changes to Slack through `slack`, or
+    /// not at all.
     #[must_use]
     pub fn with_slack(self, slack: Option<SlackApp>) -> Self {
+        let origin = slack.as_ref().map(|_app| self.origin.clone());
         Self {
             slack: slack.map(Arc::new),
+            tenants: self.tenants.posting_to_slack(origin),
             ..self
         }
     }

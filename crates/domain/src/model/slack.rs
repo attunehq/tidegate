@@ -1,5 +1,6 @@
-//! Slack channels that budget alerts are posted to: which budgets' alerts each gets, and the
-//! requests that connect, change, and disconnect one (DESIGN.md, "Slack").
+//! Slack channels that budget alerts and access changes are posted to: which budgets' alerts each
+//! gets, whether it gets the organization's access changes, and the requests that connect,
+//! change, and disconnect one (DESIGN.md, "Slack").
 
 use serde::de::{self, DeserializeOwned};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -8,12 +9,13 @@ use utoipa::ToSchema;
 use crate::ids::{AppId, BudgetId, SlackChannelId, SlackWorkspaceId};
 use crate::maps::bounded_seq;
 use crate::num::Timestamp;
-use crate::value::quote;
+use crate::value::{InvalidValue, quote};
 
 /// The most budgets, and the most apps, one channel names.
 pub const MAX_CHANNEL_CHOICES: usize = 100;
 
-/// Which budgets' alerts a Slack channel gets.
+/// Which budgets' alerts a Slack channel gets: every budget's, the chosen ones', or none, for a
+/// channel that gets only access changes ([`ChannelPosts`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(remote = "Self", tag = "_tag", deny_unknown_fields)]
 pub enum ChannelAlerts {
@@ -34,6 +36,10 @@ pub enum ChannelAlerts {
         #[schema(max_items = 100)]
         apps: Vec<AppId>,
     },
+    /// No budget's: the channel gets only the organization's access changes. Unlike a choice
+    /// whose budgets and apps were all removed, which the channel was set to get and lost, this
+    /// is what an admin chose.
+    None {},
 }
 
 crate::object_only!(ChannelAlerts);
@@ -94,8 +100,8 @@ impl SlackProblem {
     }
 }
 
-/// A Slack channel the organization's budget alerts are posted to (`GET …/slack-channels`). Its
-/// webhook, which posts to it, is never shown.
+/// A Slack channel the organization's budget alerts or access changes are posted to
+/// (`GET …/slack-channels`). Its webhook, which posts to it, is never shown.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SlackChannel {
@@ -109,6 +115,9 @@ pub struct SlackChannel {
     pub channel: String,
     /// Which budgets' alerts it gets.
     pub alerts: ChannelAlerts,
+    /// Whether it gets the organization's access changes: a post as a person is added, joins,
+    /// changes role, leaves, or is removed, and as an API key is created or revoked.
+    pub access_changes: bool,
     /// When it was added, or last added again.
     pub added_at: Timestamp,
     /// Why Slack stopped taking its posts, or null while it takes them. Adding the channel again
@@ -117,17 +126,65 @@ pub struct SlackChannel {
     pub problem: Option<SlackProblem>,
 }
 
-/// A request to start adding a Slack channel (`POST …/slack-installs`): which budgets' alerts it
-/// is to get. Slack asks which channel.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(remote = "Self", deny_unknown_fields)]
-pub struct StartSlackInstall {
-    /// Which budgets' alerts the channel is to get. A channel added again takes these in place of
-    /// its own.
-    pub alerts: ChannelAlerts,
+/// What a Slack channel gets: which budgets' alerts, and whether the organization's access
+/// changes. It gets one or both: budget alerts of [`ChannelAlerts::None`] with access changes off
+/// is refused. The request that starts adding a channel (`POST …/slack-installs`), where Slack
+/// then asks which channel, and the one that changes what a channel gets
+/// (`PUT …/slack-channels/{workspace}/{channel}`); a channel added again takes these in place of
+/// its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelPosts {
+    /// Which budgets' alerts the channel gets.
+    alerts: ChannelAlerts,
+    /// Whether it gets the organization's access changes.
+    access_changes: bool,
 }
 
-crate::object_only!(StartSlackInstall);
+/// Why a channel can't get what was asked: nothing at all.
+pub const NOTHING_POSTED: &str = "a channel gets budget alerts, access changes, or both";
+
+impl ChannelPosts {
+    /// What a channel gets, if it gets something: budget alerts other than
+    /// [`ChannelAlerts::None`], access changes, or both.
+    pub fn new(alerts: ChannelAlerts, access_changes: bool) -> Result<Self, InvalidValue> {
+        if alerts == (ChannelAlerts::None {}) && !access_changes {
+            return Err(InvalidValue::new(NOTHING_POSTED));
+        }
+        Ok(Self {
+            alerts,
+            access_changes,
+        })
+    }
+
+    /// Which budgets' alerts the channel gets.
+    pub fn alerts(&self) -> &ChannelAlerts {
+        &self.alerts
+    }
+
+    /// Whether it gets the organization's access changes.
+    pub fn access_changes(&self) -> bool {
+        self.access_changes
+    }
+}
+
+/// The fields of [`ChannelPosts`], before they are checked.
+#[derive(Deserialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
+struct ChannelPostsFields {
+    alerts: ChannelAlerts,
+    access_changes: bool,
+}
+
+crate::object_only!(ChannelPostsFields, deserialize);
+
+impl<'de> Deserialize<'de> for ChannelPosts {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // The trait's decoding, which reads only an object, not the derived inherent one.
+        let fields = <ChannelPostsFields as Deserialize>::deserialize(deserializer)?;
+        Self::new(fields.alerts, fields.access_changes).map_err(de::Error::custom)
+    }
+}
 
 /// Where to send the admin to choose a channel: Slack's page, which sends them back to Tidegate
 /// to finish.
@@ -136,14 +193,3 @@ pub struct SlackInstallStart {
     /// Slack's authorization URL.
     pub url: String,
 }
-
-/// A request to change which budgets' alerts a channel gets
-/// (`PUT …/slack-channels/{workspace}/{channel}`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(remote = "Self", deny_unknown_fields)]
-pub struct SetChannelAlerts {
-    /// Which budgets' alerts it gets from now on.
-    pub alerts: ChannelAlerts,
-}
-
-crate::object_only!(SetChannelAlerts);

@@ -784,6 +784,62 @@ fn a_deployments_entry_places_its_subject_in_its_summary_and_names_no_one_elsewh
 }
 
 #[test]
+fn a_deployments_entry_is_an_access_change_only_when_it_says_so_which_the_history_doesnt_record() {
+    let entry = DeploymentEntry::new(
+        Kind::parse("invitation.sent").unwrap(),
+        Summary::parse("invited {subject} as an admin").unwrap(),
+        Some(Email::parse("ana@example.test").unwrap()),
+        serde_json::json!({}),
+    )
+    .unwrap();
+    assert!(!entry.is_access_change());
+    let marked = entry.clone().access_change();
+    assert!(marked.is_access_change());
+    assert_eq!(marked.into_change(), entry.into_change());
+}
+
+#[test]
+fn tidegates_own_access_changes_are_people_and_keys() {
+    let key = r#"{"id":"k1","name":"ci","role":"spender","app":null,"environment":"production"}"#;
+    let member = r#"{"person":"user_a","email":"a@example.test","role":"member"}"#;
+    for (json, access) in [
+        (format!(r#"{{"_tag":"KeyCreated","key":{key}}}"#), true),
+        (format!(r#"{{"_tag":"KeyRevoked","key":{key}}}"#), true),
+        (format!(r#"{{"_tag":"MemberAdded","member":{member}}}"#), true),
+        (format!(r#"{{"_tag":"MemberRemoved","member":{member}}}"#), true),
+        (
+            r#"{"_tag":"MemberRoleChanged","person":"user_a","email":"a@example.test","before":"member","after":"admin"}"#.to_owned(),
+            true,
+        ),
+        (r#"{"_tag":"AlertAddressSet","address":"a@example.test"}"#.to_owned(), false),
+        (
+            r#"{"_tag":"Deployment","kind":"invitation.sent","summary":"invited {subject}","subject":"a@example.test","details":{}}"#.to_owned(),
+            false,
+        ),
+    ] {
+        assert_eq!(accept::<Change>(&json).changes_access(), access, "{json}");
+    }
+}
+
+#[test]
+fn slack_channel_changes_recorded_before_access_changes_read_as_without_them() {
+    let added = accept::<Change>(
+        r##"{"_tag":"SlackChannelAdded","workspace":"Acme","channel":"#sre","alerts":{"_tag":"All"}}"##,
+    );
+    assert_eq!(
+        encode(&added),
+        r##"{"_tag":"SlackChannelAdded","workspace":"Acme","channel":"#sre","alerts":{"_tag":"All"},"accessChanges":false}"##,
+    );
+    let changed = accept::<Change>(
+        r##"{"_tag":"SlackChannelAlertsChanged","workspace":"Acme","channel":"#sre","before":{"_tag":"All"},"after":{"_tag":"None"},"accessChangesAfter":true}"##,
+    );
+    assert_eq!(
+        encode(&changed),
+        r##"{"_tag":"SlackChannelAlertsChanged","workspace":"Acme","channel":"#sre","before":{"_tag":"All"},"after":{"_tag":"None"},"accessChangesBefore":false,"accessChangesAfter":true}"##,
+    );
+}
+
+#[test]
 fn a_set_of_alerts_is_kept_sorted_and_refuses_duplicates_and_more_than_ten() {
     let set: SetAlerts = accept(
         r#"{"alerts":[{"kind":"pace","percent":90},{"kind":"spent","percent":100},{"kind":"spent","percent":50}]}"#,

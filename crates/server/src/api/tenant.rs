@@ -26,12 +26,12 @@ use tidegate_domain::ids::{
 };
 use tidegate_domain::model::{
     Access, AddedMember, Addressee, AlertAddress, AlertPreference, ApiKey, AppDefinition,
-    BudgetState, ConnectGitHub, CreatedKey, EffectivePrice, GitHubConnection, GitHubConnections,
-    GitHubSettings, HistoryPage, KeyRequest, Member, MemberRequest, MeterDefinition, NewBudget,
-    NewMember, Newcomer, Price, Reservation, ReserveRequest, Retention, SetAlertAddress,
-    SetAlertPreference, SetAlerts, SetChannelAlerts, SetLimit, SetName, SetRole, SetStatus,
+    BudgetState, ChannelPosts, ConnectGitHub, CreatedKey, EffectivePrice, GitHubConnection,
+    GitHubConnections, GitHubSettings, HistoryPage, KeyRequest, Member, MemberRequest,
+    MeterDefinition, NewBudget, NewMember, Newcomer, Price, Reservation, ReserveRequest, Retention,
+    SetAlertAddress, SetAlertPreference, SetAlerts, SetLimit, SetName, SetRole, SetStatus,
     SettleRequest, Settlement, SignInProvider, SlackChannel, SlackInstallStart, SpendQuery,
-    SpendReport, StartSlackInstall,
+    SpendReport,
 };
 use tidegate_domain::num::{self, GitHubId, SafeInt, Timestamp};
 use tidegate_domain::policy::Joining;
@@ -680,7 +680,7 @@ pub async fn start_slack_install(
     State(state): State<AppState>,
     credential: Credential,
     Params(path): Params<TenantPath>,
-    Payload(request): Payload<StartSlackInstall>,
+    Payload(posts): Payload<ChannelPosts>,
 ) -> Result<
     ([(HeaderName, HeaderValue); 1], Json<SlackInstallStart>),
     ApiError<StartSlackInstallError>,
@@ -694,7 +694,7 @@ pub async fn start_slack_install(
         .start_slack_install(
             &credential.caller(),
             session,
-            &request.alerts,
+            &posts,
             &token,
             state.slack.as_deref(),
             &state.origin,
@@ -711,15 +711,10 @@ pub async fn set_slack_channel_alerts(
     State(state): State<AppState>,
     credential: Credential,
     Params(path): Params<SlackChannelPath>,
-    Payload(request): Payload<SetChannelAlerts>,
+    Payload(posts): Payload<ChannelPosts>,
 ) -> Result<Json<SlackChannel>, ApiError<SetChannelAlertsError>> {
     let called = tenant(&state, path.tenant)
-        .set_slack_channel_alerts(
-            &credential.caller(),
-            &path.workspace,
-            &path.channel,
-            &request.alerts,
-        )
+        .set_slack_channel_alerts(&credential.caller(), &path.workspace, &path.channel, &posts)
         .await;
     decided(called).map(Json)
 }

@@ -211,7 +211,10 @@ impl Filled {
         // A Slack channel gets the units budget's alerts and the app's, so the alert below posts
         // to it as well as mailing; another addition is left unfinished.
         let origin = Origin::parse("https://tidegate.example.test").unwrap();
-        let alerts = decode(json!({ "_tag": "Chosen", "budgets": ["daily"], "apps": ["web"] }));
+        let alerts = decode(json!({
+            "alerts": { "_tag": "Chosen", "budgets": ["daily"], "apps": ["web"] },
+            "accessChanges": true,
+        }));
         allowed(
             tenant
                 .add_slack_channel(
