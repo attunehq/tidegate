@@ -84,13 +84,15 @@ use crate::accounts::find_or_make_github_person;
 use crate::slack::{PostKind, QueuedPost, enqueue_posts};
 
 pub use self::alerts::{AlertsChecked, Deliveries, check_alerts, confirm_alert_address};
+pub(crate) use self::budgets::{FastBudgets, Schedules};
 pub use self::invitations::{Invitation, Mailed, mail_invitation};
 pub use self::purge::{Batch, BudgetsPurged, Cursor, Pins};
 pub use self::reconcile::{
     AUDIT_AFTER_MS, CLOCK_SKEW_MS, LEASE_MS, Outcome, Passes, SETTLE_MS, Turn, reconcile_next,
 };
-pub(crate) use self::rows::TierColumns;
+pub(crate) use self::reserve::FastReserve;
 use self::rows::{PriceRow, invalid, json, key_role, person_role};
+pub(crate) use self::rows::{Stated, TierColumns};
 pub use self::slack::{StartedInstall, take_slack_install};
 
 /// Why a ledger call failed. Each is a 500 for the call, and its transaction rolls back.
@@ -141,7 +143,7 @@ pub enum LedgerError {
 const NEWEST: i64 = MAX_SAFE.cast_signed();
 
 /// How often a key's last use is recorded, at most: once a minute, in milliseconds.
-const KEY_USE_EVERY: i64 = 60_000;
+pub(crate) const KEY_USE_EVERY: i64 = 60_000;
 
 /// How many times a call that defines or adds a row tries, when each time its insert finds the
 /// row there and a concurrent removal ends it before the call reads it back. Such an insert
@@ -239,13 +241,27 @@ impl<'c> Ledger<'c> {
     /// last minute, even if its role then refuses the call. `None` if no key of the tenant's has
     /// it.
     pub async fn use_key(&mut self, hash: &KeyHash) -> Result<Option<UsedKey>, LedgerError> {
+        self.use_key_record(hash)
+            .await
+            .map(|found| found.map(|(used, _)| used))
+    }
+
+    /// As [`Self::use_key`], also answering the key's `last_used_at` timestamp after the update
+    /// so the replica cache knows when the next once-a-minute update is due.
+    pub(crate) async fn use_key_record(
+        &mut self,
+        hash: &KeyHash,
+    ) -> Result<Option<(UsedKey, Option<i64>)>, LedgerError> {
         let row = sqlx::query!(
             "WITH touched AS (
                UPDATE api_keys SET last_used_at = $3
                WHERE tenant_id = $1 AND hash = $2
                  AND (last_used_at IS NULL OR last_used_at < $3 - $4::bigint)
+               RETURNING last_used_at
              )
-             SELECT id, role, app_id, environment FROM api_keys
+             SELECT id, role, app_id, environment,
+                    coalesce((SELECT last_used_at FROM touched), last_used_at) AS last_used_at
+             FROM api_keys
              WHERE tenant_id = $1 AND hash = $2",
             self.tenant.as_str(),
             hash.as_str(),
@@ -258,13 +274,16 @@ impl<'c> Ledger<'c> {
             doing: "finding the caller's key",
         })?;
         row.map(|row| {
-            Ok(UsedKey {
-                id: KeyId::parse(&row.id).map_err(invalid("a key's id"))?,
-                role: key_role(&row.role)?,
-                app: app_of(row.app_id.as_deref(), "a key's app")?,
-                environment: EnvironmentId::parse(&row.environment)
-                    .map_err(invalid("a key's environment"))?,
-            })
+            Ok((
+                UsedKey {
+                    id: KeyId::parse(&row.id).map_err(invalid("a key's id"))?,
+                    role: key_role(&row.role)?,
+                    app: app_of(row.app_id.as_deref(), "a key's app")?,
+                    environment: EnvironmentId::parse(&row.environment)
+                        .map_err(invalid("a key's environment"))?,
+                },
+                row.last_used_at,
+            ))
         })
         .transpose()
     }
@@ -298,6 +317,194 @@ impl<'c> Ledger<'c> {
             doing: "finding the caller's membership",
         })?;
         role.as_deref().map(person_role).transpose()
+    }
+
+    /// The tenant's apps, by id, verifying `key` in the same statement (`None` if revoked).
+    pub(crate) async fn apps_for_key(
+        &mut self,
+        _grant: &Grant<Read>,
+        key: &KeyHash,
+    ) -> Result<Option<Vec<AppDefinition>>, LedgerError> {
+        let row = sqlx::query!(
+            r#"WITH caller AS (
+                 SELECT 1 FROM api_keys WHERE tenant_id = $1 AND hash = $2
+               )
+               SELECT EXISTS (SELECT 1 FROM caller) AS "caller!",
+                      ARRAY(SELECT a.id FROM apps a, caller
+                            WHERE a.tenant_id = $1 ORDER BY a.id) AS "ids!""#,
+            self.tenant.as_str(),
+            key.as_str(),
+        )
+        .fetch_one(&mut *self.conn)
+        .await
+        .context(QuerySnafu {
+            doing: "listing apps",
+        })?;
+        if !row.caller {
+            return Ok(None);
+        }
+        row.ids
+            .iter()
+            .map(|id| {
+                Ok(AppDefinition {
+                    id: AppId::parse(id).map_err(invalid("an app's id"))?,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
+    /// The tenant's environments, verifying `key` in the same statement (`None` if revoked).
+    pub(crate) async fn environments_for_key(
+        &mut self,
+        _grant: &Grant<Read>,
+        key: &KeyHash,
+    ) -> Result<Option<Vec<EnvironmentId>>, LedgerError> {
+        let production = EnvironmentId::production();
+        let row = sqlx::query!(
+            r#"WITH RECURSIVE caller AS (
+                 SELECT 1 FROM api_keys WHERE tenant_id = $1 AND hash = $2
+               ), spent (environment) AS (
+                 SELECT min(r.environment) FROM reservations r, caller WHERE r.tenant_id = $1
+                 UNION ALL
+                 SELECT (SELECT min(r.environment) FROM reservations r
+                         WHERE r.tenant_id = $1 AND r.environment > spent.environment)
+                 FROM spent WHERE spent.environment IS NOT NULL
+               ), all_envs AS (
+                 SELECT $3::text COLLATE "C" AS environment FROM caller
+                 UNION SELECT environment FROM api_keys WHERE tenant_id = $1
+                   AND EXISTS (SELECT 1 FROM caller)
+                 UNION SELECT environment FROM budgets
+                   WHERE tenant_id = $1 AND environment IS NOT NULL
+                     AND EXISTS (SELECT 1 FROM caller)
+                 UNION SELECT environment FROM spent WHERE environment IS NOT NULL
+               )
+               SELECT EXISTS (SELECT 1 FROM caller) AS "caller!",
+                      ARRAY(SELECT environment FROM all_envs ORDER BY environment) AS "names!""#,
+            self.tenant.as_str(),
+            key.as_str(),
+            production.as_str(),
+        )
+        .fetch_one(&mut *self.conn)
+        .await
+        .context(QuerySnafu {
+            doing: "listing environments",
+        })?;
+        if !row.caller {
+            return Ok(None);
+        }
+        row.names
+            .iter()
+            .map(|name| EnvironmentId::parse(name).map_err(invalid("an environment")))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
+    /// The tenant's meters, by id, verifying `key` in the same statement (`None` if revoked).
+    pub(crate) async fn meters_for_key(
+        &mut self,
+        _grant: &Grant<Read>,
+        key: &KeyHash,
+    ) -> Result<Option<Vec<MeterDefinition>>, LedgerError> {
+        let rows = sqlx::query!(
+            r#"WITH caller AS (
+                 SELECT 1 FROM api_keys WHERE tenant_id = $1 AND hash = $2
+               )
+               (SELECT '' AS "id!", '' AS "vendor!", '' AS "vendor_meter!", false AS "is_row!"
+                FROM caller)
+               UNION ALL
+               (SELECT m.id, m.vendor, m.vendor_meter, true
+                FROM meters m
+                WHERE m.tenant_id = $1 AND EXISTS (SELECT 1 FROM caller)
+                ORDER BY m.id)"#,
+            self.tenant.as_str(),
+            key.as_str(),
+        )
+        .fetch_all(&mut *self.conn)
+        .await
+        .context(QuerySnafu {
+            doing: "listing meters",
+        })?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        rows.into_iter()
+            .filter(|row| row.is_row)
+            .map(|row| meter_of(&row.id, &row.vendor, &row.vendor_meter))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
+    /// Every price in effect, verifying `key` in the same statement (`None` if revoked).
+    pub(crate) async fn prices_for_key(
+        &mut self,
+        _grant: &Grant<Read>,
+        key: &KeyHash,
+    ) -> Result<Option<Vec<EffectivePrice>>, LedgerError> {
+        let row = sqlx::query!(
+            r#"WITH caller AS (
+                 SELECT 1 FROM api_keys WHERE tenant_id = $1 AND hash = $2
+               )
+               SELECT EXISTS (SELECT 1 FROM caller) AS "caller!",
+                      coalesce((
+                        SELECT json_agg(json_build_object(
+                          'meter_id', p.meter_id, 'starts_at', p.starts_at,
+                          'microdollars', p.microdollars, 'units', p.units, 'listed', p.listed,
+                          'tier_meters', p.tier_meters, 'tier_from', p.tier_from,
+                          'tier_microdollars', p.tier_microdollars, 'tier_units', p.tier_units
+                        ) ORDER BY p.meter_id, p.starts_at)
+                        FROM tenant_prices p, caller
+                        WHERE p.tenant_id = $1
+                      ), '[]') AS "prices!: Json<Vec<PriceRow>>""#,
+            self.tenant.as_str(),
+            key.as_str(),
+        )
+        .fetch_one(&mut *self.conn)
+        .await
+        .context(QuerySnafu {
+            doing: "listing prices",
+        })?;
+        if !row.caller {
+            return Ok(None);
+        }
+        row.prices
+            .0
+            .into_iter()
+            .map(PriceRow::effective)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
+    /// Where the tenant's kept spend starts, verifying `key` in the same statement (`None` if
+    /// revoked).
+    pub(crate) async fn retention_for_key(
+        &mut self,
+        _grant: &Grant<Read>,
+        key: &KeyHash,
+    ) -> Result<Option<Option<Timestamp>>, LedgerError> {
+        let row = sqlx::query!(
+            r#"WITH caller AS (
+                 SELECT 1 FROM api_keys WHERE tenant_id = $1 AND hash = $2
+               )
+               SELECT EXISTS (SELECT 1 FROM caller) AS "caller!",
+                      (SELECT r.kept_since FROM retention r, caller WHERE r.tenant_id = $1)
+                        AS kept_since"#,
+            self.tenant.as_str(),
+            key.as_str(),
+        )
+        .fetch_one(&mut *self.conn)
+        .await
+        .context(QuerySnafu {
+            doing: "reading where the kept spend starts",
+        })?;
+        if !row.caller {
+            return Ok(None);
+        }
+        row.kept_since
+            .map(Timestamp::try_from)
+            .transpose()
+            .map_err(invalid("where the kept spend starts"))
+            .map(Some)
     }
 
     /// The tenant's apps, by id (§5.1).

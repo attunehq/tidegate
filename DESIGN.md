@@ -602,8 +602,38 @@ budget with the oldest `reconciled_at` over 24 hours old as a safety net. Idle t
 `budgets_by_turn` index. Archived unit budgets are never claimed, and closed windows are never
 repriced.
 
-Additional storage safeguards:
+Additional storage safeguards and hot-path optimizations:
 
+- **Per-replica verified cache** (`crates/store/src/cache.rs`): each replica keeps a bounded
+  in-memory cache of API key metadata (4,096 keys) and tenant configuration snapshots (1,024
+  tenants: `tenants.last_change`, meters, effective price schedules, budgets, alerts, and each
+  budget's `due_marks`). The cache is strictly an advisory planner — Postgres remains the sole
+  source of truth:
+  - Warm reservations execute a single auto-committed statement (`reserve_cached` in
+    `crates/store/src/ledger/reserve.rs`) that re-verifies `tenants.last_change` (`FOR KEY SHARE`),
+    `api_keys` (`FOR KEY SHARE`), `budgets.status = 'active'`, `amount <= limit_quantity`, dollar
+    budgets' `due_marks` (catching cross-replica `write_defaults` list-price updates), reservation
+    ID uniqueness, and guarded `spend` updates atomically, rolling back via `abort_unless` and
+    falling back to the full diagnostic path on any mismatch, denial, replay, unanchored budget, or
+    revocation. Cold reservations fold key lookup, existing-ID check, and snapshot load into one
+    statement (`cold_reserve_load`), granting in two statements total.
+  - Warm settlements and key-authenticated reads (`apps`, `environments`, `meters`, `prices`,
+    `retention`, `budgets`, `budget`) verify the key (and for budget states, `tenants.last_change`,
+    unanchored budgets' `first_charged_at`, and dollar budgets' `due_marks`) in one statement,
+    avoiding `BEGIN`/`COMMIT` and redundant definition/price reads. Settlements materialize
+    per-meter prices once per distinct micro-dollar meter (`meter_prices AS MATERIALIZED`).
+  - `api_keys.last_used_at` refreshes once per minute by falling through to a separate `use_key`
+    statement rather than combining `FOR KEY SHARE` and `UPDATE` on the same row (which would
+    deadlock concurrent requests on the same key at the minute boundary). Local writes invalidate
+    the tenant snapshot on commit and evict tenant keys on revocation; cross-replica changes are
+    caught immediately by `last_change`, `due_marks`, and `api_keys` checks.
+- **Clean-connection reuse shelf** (`crates/store/src/tenants.rs`): sqlx's `PoolConnection::drop`
+  unconditionally runs an async `ping()` round trip before returning a connection to `PgPool`. For
+  calls that finish cleanly with no deployment permit awaiting `return_to_pool`, `Tenants` hands
+  clean connections directly to waiting calls or holds them on a brief (~10–20 ms) reuse shelf
+  once `pool.size()` reaches `max_connections`, eliminating per-request `ping()` RTTs under load.
+  Every 256th reuse returns through `PgPool` so `max_lifetime` and health checks still apply, and a
+  reaper returns idle or closing-pool connections back to `PgPool` within 20 ms.
 - `lock_timeout`, `statement_timeout`, and `idle_in_transaction_session_timeout` bound how long any
   stuck query can hold row locks.
 - API key `last_used` timestamps update at one-minute granularity to avoid write contention on hot
@@ -627,8 +657,10 @@ counts eligible rows in a single read-only snapshot.
 Concurrency guarantees are tested under real multi-pool contention in `crates/tests`:
 `store_concurrency` (limits, multi-budget atomicity, retries, deadlock freedom, budget-creation
 fencing, `abort_unless` rollback, concurrent settlements, last-admin protection, timestamp
-acquisition after pool wait), `store_reconcile`, `store_ending`, `store_retention`, and
-`store_statements` (query count assertions).
+acquisition after pool wait), `store_cache` (cross-replica limit reductions, freezes, new budget
+fencing, key revocations across every endpoint, list-price `due_marks` updates, first-charge
+anchoring, and 60-second `last_used_at` refresh), `store_reconcile`, `store_ending`,
+`store_retention`, and `store_statements` (query count assertions).
 
 ### Schema migrations
 
@@ -838,11 +870,12 @@ directly, preventing one bursty caller or slow spend report from exhausting a re
 - **Slots:** Each replica allows as many concurrent DB calls as its pool size, and each caller is
   capped at `LOAD_PER_CALLER` slots (default `ceil(pool_size / 3)`, e.g., 4 of 10), so at least
   three callers are needed to saturate a replica. Slots are held until the response completes or the
-  client disconnects. Because sqlx validates connections asynchronously on return, a call claiming a
-  freed slot may briefly wait one round trip in the pool.
+  client disconnects; per-caller semaphores are allocated lazily only when a caller saturates its
+  slots, and the hold-time EWMA is updated lock-free.
 - **Caller identification:** Identified synchronously from the request before any DB query: the
-  SHA-256 of any Tidegate-prefixed bearer token (API key, session, or agent token), so floods of
-  invalid tokens still stay bounded in their own queue. Unauthenticated DB routes (OAuth callbacks,
+  SHA-256 of any Tidegate-prefixed bearer token (API key, session, or agent token), computed once
+  and passed to the `Credential` extractor via request extensions to avoid hashing twice. Floods of
+  invalid tokens stay bounded in their own queue. Unauthenticated DB routes (OAuth callbacks,
   token exchange, client registration) key by client IP: either the socket IP or, when
   `TRUSTED_PROXY_HOPS > 0`, the Nth entry from the right in `X-Forwarded-For` (falling back to the
   socket IP if malformed or too short; default `0` ignores the header).
@@ -850,7 +883,11 @@ directly, preventing one bursty caller or slow spend report from exhausting a re
   to `LOAD_BUDGET_MS` (5 seconds total for wait + execution). Each queue tracks an EWMA of slot hold
   time (weight 1/5); if queued work ahead plus estimated execution already exceeds the remaining
   budget, the gate rejects immediately instead of making the client wait 5 seconds. Request bodies
-  are read before acquiring a slot so slow uploads never tie up concurrency.
+  are read before acquiring a slot (without cloning request parts) so slow uploads never tie up
+  concurrency. Accepted HTTP sockets enable `TCP_NODELAY`, path/query extractors borrow strings
+  directly without intermediate JSON maps, JSON payloads fast-path `serde_json::from_slice` before
+  invoking `serde_path_to_error` on failure, and stdout request logs format and flush in batches on
+  a dedicated background writer thread.
 - **Refusals:** Per-caller saturation returns `429 TooManyRequests`; replica saturation returns
   `503 Unavailable` (`code: "busy"`). Both include an integer `Retry-After` header (at least `1`
   second) based on estimated drain time, and execute no database work.
@@ -1507,8 +1544,8 @@ built over the shared API contract in `src/`.
   - `clock.rs`, `pool.rs`: `Clock` capability, pool timeouts, `lost_connection` classifier.
   - `migrations.rs`, `defaults.rs`: custom `Migrations` runner and deploy-time default meter/list
     price sync.
-  - `tenants.rs`, `admission.rs`, `extension.rs`: tenant call runner, `Admission` policy, deployment
-    extension hooks.
+  - `tenants.rs`, `cache.rs`, `admission.rs`, `extension.rs`: tenant call runner and connection reuse
+    shelf, per-replica verified cache, `Admission` policy, deployment extension hooks.
   - `ledger/`: tenant ledger operations (`reserve.rs`, `budgets.rs`, `spend.rs`, `reconcile.rs`,
     `purge.rs`, `alerts.rs`, `invitations.rs`, `slack.rs`, `github.rs`, `rows.rs`).
   - `outbox.rs`, `slack.rs`, `retention.rs`, `ending.rs`, `github_app.rs`: background outboxes,

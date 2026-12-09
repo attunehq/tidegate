@@ -19,20 +19,23 @@
 //! a plan made before a change, an id another call took, or a first charge placed in a window
 //! already over. A settlement is one statement, with no transaction of its own.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::Deserialize;
 use snafu::ResultExt;
 use sqlx::{Connection, PgConnection, types::Json};
-use tidegate_domain::access::{Grant, Refused, Spend};
+use tidegate_domain::access::{Grant, Refused, Spend, UsedKey};
 use tidegate_domain::errors::{
     AlreadySettled, Denied, MetersMismatch, ReservationConflict, ReservationNotFound, ReserveError,
     SettleError, UnknownMeter, UnpricedMeter,
 };
-use tidegate_domain::ids::{AppId, EnvironmentId, KeyHash, MeterId, ReservationId, TenantId};
+use tidegate_domain::ids::{
+    AppId, EnvironmentId, KeyHash, KeyId, MeterId, ReservationId, TenantId,
+};
 use tidegate_domain::maps::{Labels, Split};
 use tidegate_domain::model::{
-    BudgetMeters, Reservation, ReserveRequest, SettleRequest, Settlement, Window,
+    BudgetMeters, BudgetStatus, Reservation, ReserveRequest, SettleRequest, Settlement, Window,
 };
 use tidegate_domain::num::{Quantity, Timestamp};
 use tidegate_domain::rules::prices::charged;
@@ -41,8 +44,12 @@ use tidegate_domain::rules::totals::Total;
 use tidegate_domain::rules::windows::window_at;
 
 use super::budgets::{Schedules, schedules_of};
-use super::rows::{Budget, BudgetRow, PriceRow, invalid, json, total};
-use super::{Ledger, LedgerError, MissingRowSnafu, QuerySnafu, UnpricedChargeSnafu};
+use super::rows::{Budget, BudgetRow, PriceRow, StateRow, invalid, json, key_role, total};
+use super::{
+    KEY_USE_EVERY, Ledger, LedgerError, MissingRowSnafu, QuerySnafu, UnpricedChargeSnafu, app_of,
+};
+use crate::cache::{CachedBudget, CachedTenant};
+use crate::defaults::defaults_generation;
 
 /// What a reservation reads before it decides, in one statement.
 #[derive(Deserialize)]
@@ -79,8 +86,97 @@ struct LineRow {
     actual: Option<i64>,
 }
 
+/// Outcome of a cached fast-path reservation attempt.
+pub(crate) enum FastReserve {
+    /// Granted and committed in one statement.
+    Granted(Reservation),
+    /// Could not complete via the fast path (stale snapshot, revoked key, duplicate id, denied,
+    /// unanchored, unpriced, or unknown meter); caller should run the full diagnostic path.
+    Fallback,
+}
+
+/// Result of a cold-cache single-statement load of API key, optional existing reservation, and
+/// tenant configuration snapshot.
+pub(crate) struct ColdReserve {
+    /// The caller's key and its `last_used_at` timestamp, or `None` if unknown/revoked.
+    pub(crate) key: Option<(UsedKey, Option<i64>)>,
+    /// Existing reservation for the request's id, if one already exists.
+    pub(crate) reservation: Option<Stored>,
+    /// Decoded tenant configuration snapshot (`None` if the key wasn't found or any unrelated row
+    /// failed value validation, in which case callers fall back to meter-scoped reads).
+    pub(crate) snapshot: Option<Arc<CachedTenant>>,
+}
+
+/// One API key row as read from JSON inside [`ColdReserveRow`].
+#[derive(Deserialize)]
+struct KeyRow {
+    id: String,
+    role: String,
+    app_id: Option<String>,
+    environment: String,
+    last_used_at: Option<i64>,
+}
+
+/// One budget row with alerts and `due_marks`, as read from JSON for [`CachedTenant`].
+#[derive(Deserialize)]
+struct SnapshotBudgetRow {
+    #[serde(flatten)]
+    state: StateRow,
+    due_marks: i64,
+}
+
+/// A tenant's full configuration snapshot, as read from JSON.
+#[derive(Deserialize)]
+struct SnapshotRow {
+    last_change: Option<i64>,
+    meters: Vec<String>,
+    prices: Vec<PriceRow>,
+    budgets: Vec<SnapshotBudgetRow>,
+}
+
+impl SnapshotRow {
+    /// Decodes into a [`CachedTenant`], returning `None` if the tenant doesn't exist or any row
+    /// breaks a value rule (preserving per-meter error isolation on corrupt unrelated rows).
+    fn decode_cached(self, defaults_gen: u64) -> Option<Arc<CachedTenant>> {
+        let last_change = self.last_change?;
+        let meters = self
+            .meters
+            .iter()
+            .map(|id| MeterId::parse(id))
+            .collect::<Result<BTreeSet<_>, _>>()
+            .ok()?;
+        let schedules = schedules_of(self.prices).ok()?;
+        let budgets = self
+            .budgets
+            .into_iter()
+            .map(|row| {
+                Ok::<_, LedgerError>(CachedBudget {
+                    stated: row.state.decode()?,
+                    due_marks: row.due_marks,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        Some(Arc::new(CachedTenant::new(
+            last_change,
+            defaults_gen,
+            meters,
+            schedules,
+            budgets,
+        )))
+    }
+}
+
+/// Combined JSON payload returned by [`Ledger::cold_reserve_load`].
+#[derive(Deserialize)]
+struct ColdReserveRow {
+    key: Option<KeyRow>,
+    reservation: Option<StoredRow>,
+    snapshot: Option<SnapshotRow>,
+}
+
 /// A reservation as stored, with its lines.
-struct Stored {
+pub(crate) struct Stored {
     app: Option<AppId>,
     environment: EnvironmentId,
     labels: Labels,
@@ -266,6 +362,393 @@ struct Written {
 }
 
 impl Ledger<'_> {
+    /// Loads the tenant's full configuration snapshot in one statement, for warming
+    /// [`CachedTenant`].
+    pub(crate) async fn load_tenant_snapshot(
+        &mut self,
+    ) -> Result<Option<Arc<CachedTenant>>, LedgerError> {
+        let generation = defaults_generation();
+        let row = sqlx::query_scalar!(
+            r#"SELECT json_build_object(
+                 'last_change', (SELECT last_change FROM tenants WHERE id = $1),
+                 'meters', ARRAY(SELECT id FROM meters WHERE tenant_id = $1 ORDER BY id),
+                 'prices', (
+                   SELECT coalesce(json_agg(json_build_object(
+                            'meter_id', meter_id, 'starts_at', starts_at,
+                            'microdollars', microdollars, 'units', units,
+                            'tier_meters', tier_meters, 'tier_from', tier_from,
+                            'tier_microdollars', tier_microdollars, 'tier_units', tier_units
+                          ) ORDER BY meter_id, starts_at), '[]')
+                   FROM tenant_prices WHERE tenant_id = $1
+                 ),
+                 'budgets', (
+                   SELECT coalesce(json_agg(json_build_object(
+                            'id', b.id, 'name', b.name, 'meter_id', b.meter_id,
+                            'meters', CASE WHEN b.meter_id IS NULL
+                              THEN ARRAY(SELECT bm.meter_id FROM budget_meters bm
+                                         WHERE bm.tenant_id = b.tenant_id AND bm.budget_id = b.id
+                                         ORDER BY bm.meter_id)
+                              ELSE ARRAY[b.meter_id] END,
+                            'limit_quantity', b.limit_quantity, 'app_id', b.app_id,
+                            'environment', b.environment, 'labels', b.labels,
+                            'split_by', b.split_by, 'window_length', b.window_length,
+                            'anchor', b.anchor, 'first_charged_at', b.first_charged_at,
+                            'status', b.status, 'due_marks', b.due_marks,
+                            'alerts', coalesce((SELECT json_agg(json_build_object(
+                                                  'kind', a.kind, 'percent', a.percent))
+                                                FROM budget_alerts a
+                                                WHERE a.tenant_id = b.tenant_id
+                                                  AND a.budget_id = b.id), '[]')
+                          ) ORDER BY b.id), '[]')
+                   FROM budgets b WHERE b.tenant_id = $1
+                 )
+               ) AS "snapshot!: Json<SnapshotRow>""#,
+            self.tenant.as_str(),
+        )
+        .fetch_one(&mut *self.conn)
+        .await
+        .context(QuerySnafu {
+            doing: "reading a tenant's configuration snapshot",
+        })?;
+        Ok(row.0.decode_cached(generation))
+    }
+
+    /// Cold-cache load for a key-authenticated reservation: authenticates and touches the key,
+    /// checks for an existing reservation with `id`, and loads the tenant configuration snapshot
+    /// in one statement.
+    pub(crate) async fn cold_reserve_load(
+        &mut self,
+        key: &KeyHash,
+        id: &ReservationId,
+    ) -> Result<ColdReserve, LedgerError> {
+        let generation = defaults_generation();
+        let row = sqlx::query_scalar!(
+            r#"WITH touched AS (
+                 UPDATE api_keys SET last_used_at = $4
+                 WHERE tenant_id = $1 AND hash = $2
+                   AND (last_used_at IS NULL OR last_used_at < $4 - $5::bigint)
+                 RETURNING last_used_at
+               ), caller AS (
+                 SELECT id, role, app_id, environment,
+                        coalesce((SELECT last_used_at FROM touched), last_used_at) AS last_used_at
+                 FROM api_keys
+                 WHERE tenant_id = $1 AND hash = $2
+               )
+               SELECT json_build_object(
+                 'key', (SELECT json_build_object(
+                   'id', id, 'role', role, 'app_id', app_id, 'environment', environment,
+                   'last_used_at', last_used_at
+                 ) FROM caller),
+                 'reservation', CASE WHEN EXISTS (SELECT 1 FROM caller) THEN (
+                   SELECT json_build_object(
+                     'app_id', r.app_id, 'environment', r.environment, 'labels', r.labels,
+                     'reserved_at', r.reserved_at, 'settled_at', r.settled_at,
+                     'lines', (
+                       SELECT coalesce(json_agg(json_build_object(
+                                'meter_id', l.meter_id, 'estimate', l.estimate, 'actual', l.actual
+                              ) ORDER BY l.meter_id), '[]')
+                       FROM reservation_lines l
+                       WHERE l.tenant_id = r.tenant_id AND l.reservation_id = r.id
+                     )
+                   )
+                   FROM reservations r WHERE r.tenant_id = $1 AND r.id = $3
+                 ) END,
+                 'snapshot', CASE WHEN EXISTS (SELECT 1 FROM caller) THEN json_build_object(
+                   'last_change', (SELECT last_change FROM tenants WHERE id = $1),
+                   'meters', ARRAY(SELECT id FROM meters WHERE tenant_id = $1 ORDER BY id),
+                   'prices', (
+                     SELECT coalesce(json_agg(json_build_object(
+                              'meter_id', meter_id, 'starts_at', starts_at,
+                              'microdollars', microdollars, 'units', units,
+                              'tier_meters', tier_meters, 'tier_from', tier_from,
+                              'tier_microdollars', tier_microdollars, 'tier_units', tier_units
+                            ) ORDER BY meter_id, starts_at), '[]')
+                     FROM tenant_prices WHERE tenant_id = $1
+                   ),
+                   'budgets', (
+                     SELECT coalesce(json_agg(json_build_object(
+                              'id', b.id, 'name', b.name, 'meter_id', b.meter_id,
+                              'meters', CASE WHEN b.meter_id IS NULL
+                                THEN ARRAY(SELECT bm.meter_id FROM budget_meters bm
+                                           WHERE bm.tenant_id = b.tenant_id AND bm.budget_id = b.id
+                                           ORDER BY bm.meter_id)
+                                ELSE ARRAY[b.meter_id] END,
+                              'limit_quantity', b.limit_quantity, 'app_id', b.app_id,
+                              'environment', b.environment, 'labels', b.labels,
+                              'split_by', b.split_by, 'window_length', b.window_length,
+                              'anchor', b.anchor, 'first_charged_at', b.first_charged_at,
+                              'status', b.status, 'due_marks', b.due_marks,
+                              'alerts', coalesce((SELECT json_agg(json_build_object(
+                                                    'kind', a.kind, 'percent', a.percent))
+                                                  FROM budget_alerts a
+                                                  WHERE a.tenant_id = b.tenant_id
+                                                    AND a.budget_id = b.id), '[]')
+                            ) ORDER BY b.id), '[]')
+                     FROM budgets b WHERE b.tenant_id = $1
+                   )
+                 ) END
+               ) AS "cold!: Json<ColdReserveRow>""#,
+            self.tenant.as_str(),
+            key.as_str(),
+            id.as_str(),
+            self.now.get(),
+            KEY_USE_EVERY,
+        )
+        .fetch_one(&mut *self.conn)
+        .await
+        .context(QuerySnafu {
+            doing: "loading reservation state",
+        })?;
+        let cold = row.0;
+        let key = cold
+            .key
+            .map(|row| {
+                Ok::<_, LedgerError>((
+                    UsedKey {
+                        id: KeyId::parse(&row.id).map_err(invalid("a key's id"))?,
+                        role: key_role(&row.role)?,
+                        app: app_of(row.app_id.as_deref(), "a key's app")?,
+                        environment: EnvironmentId::parse(&row.environment)
+                            .map_err(invalid("a key's environment"))?,
+                    },
+                    row.last_used_at,
+                ))
+            })
+            .transpose()?;
+        let reservation = cold.reservation.map(StoredRow::decode).transpose()?;
+        let snapshot = cold
+            .snapshot
+            .and_then(|snap| snap.decode_cached(generation));
+        Ok(ColdReserve {
+            key,
+            reservation,
+            snapshot,
+        })
+    }
+
+    /// Replays a reservation already read from storage against `grant` and `request`.
+    pub(crate) fn replay_stored(
+        existing: &Stored,
+        grant: &Grant<Spend>,
+        request: &ReserveRequest,
+    ) -> Result<Reservation, ReserveError> {
+        replay(existing, grant, request)
+    }
+
+    /// Attempts to grant `request` in one auto-committed SQL statement planned from `snapshot`,
+    /// re-verifying `tenants.last_change`, `api_keys`, `budgets.status`, `budgets.limit_quantity`,
+    /// `budgets.due_marks`, reservation id uniqueness, and guarded `spend` updates atomically in
+    /// Postgres.
+    pub(crate) async fn reserve_cached(
+        &mut self,
+        grant: &Grant<Spend>,
+        key: &KeyHash,
+        request: &ReserveRequest,
+        snapshot: &CachedTenant,
+    ) -> Result<FastReserve, LedgerError> {
+        // Every requested meter must exist in the snapshot; otherwise fall back so Postgres
+        // confirms `UnknownMeter` rather than trusting a potentially stale cache.
+        if !request
+            .quantities
+            .iter()
+            .all(|(meter, _)| snapshot.meters.contains(meter))
+        {
+            return Ok(FastReserve::Fallback);
+        }
+
+        // Collect candidate active budgets in `budget.id` bytewise order (indices into
+        // `snapshot.budgets`, which is already sorted bytewise).
+        let single_slice: &[usize];
+        let mut multi_indices: Vec<usize> = Vec::new();
+        let candidates: &[usize] = if request.quantities.len() == 1 {
+            if let Some((meter, _)) = request.quantities.iter().next() {
+                single_slice = snapshot
+                    .active_by_meter
+                    .get(meter)
+                    .map_or(&[], Vec::as_slice);
+                single_slice
+            } else {
+                &[]
+            }
+        } else {
+            for (meter, _) in request.quantities.iter() {
+                if let Some(list) = snapshot.active_by_meter.get(meter) {
+                    multi_indices.extend_from_slice(list);
+                }
+            }
+            multi_indices.sort_unstable();
+            multi_indices.dedup();
+            &multi_indices
+        };
+
+        let mut budgets: Vec<&str> = Vec::with_capacity(candidates.len());
+        let mut windows: Vec<i64> = Vec::with_capacity(candidates.len());
+        let mut splits: Vec<String> = Vec::with_capacity(candidates.len());
+        let mut amounts: Vec<i64> = Vec::with_capacity(candidates.len());
+        let mut due_marks: Vec<i64> = Vec::with_capacity(candidates.len());
+        let mut charge_budgets: Vec<&str> = Vec::with_capacity(candidates.len());
+        let mut charge_meters: Vec<&str> = Vec::with_capacity(candidates.len());
+        let mut charge_amounts: Vec<i64> = Vec::with_capacity(candidates.len());
+
+        for &index in candidates {
+            let cached = &snapshot.budgets[index];
+            let budget = &cached.stated.budget;
+            let definition = &budget.definition;
+            let Some(split) = split_of(
+                definition,
+                grant.app(),
+                grant.environment(),
+                &request.labels,
+            ) else {
+                continue;
+            };
+            // Frozen or unanchored budgets go through the diagnostic/transactional path.
+            if budget.status != BudgetStatus::Active {
+                return Ok(FastReserve::Fallback);
+            }
+            let Some(window) = budget.window_at(self.now) else {
+                return Ok(FastReserve::Fallback);
+            };
+            let mut total_amount = Total::ZERO;
+            for meter in definition.meters.ids() {
+                let Some(quantity) = request.quantities.get(meter.as_str()) else {
+                    continue;
+                };
+                let amount = match &definition.meters {
+                    BudgetMeters::Units(_) => Total::from(quantity),
+                    BudgetMeters::Microdollars(_) => {
+                        let Some(price) = snapshot
+                            .schedules
+                            .get(meter)
+                            .and_then(|schedule| schedule.price_at(self.now.get()))
+                        else {
+                            return Ok(FastReserve::Fallback);
+                        };
+                        charged(
+                            quantity,
+                            price.rate_for(|m| request.quantities.get(m.as_str())),
+                        )
+                    }
+                };
+                let Ok(line_i64) = i64::try_from(amount.signed()) else {
+                    return Ok(FastReserve::Fallback);
+                };
+                total_amount += amount;
+                charge_budgets.push(definition.id.as_str());
+                charge_meters.push(meter.as_str());
+                charge_amounts.push(line_i64);
+            }
+            if total_amount > Total::from(definition.limit) {
+                return Ok(FastReserve::Fallback);
+            }
+            let Ok(total_i64) = i64::try_from(total_amount.signed()) else {
+                return Ok(FastReserve::Fallback);
+            };
+            budgets.push(definition.id.as_str());
+            windows.push(window.start);
+            splits.push(split_json(&split)?);
+            amounts.push(total_i64);
+            due_marks.push(cached.due_marks);
+        }
+
+        let line_meters: Vec<&str> = request
+            .quantities
+            .iter()
+            .map(|(meter, _)| meter.as_str())
+            .collect();
+        let estimates: Vec<i64> = request
+            .quantities
+            .iter()
+            .map(|(_, quantity)| quantity.as_i64())
+            .collect();
+
+        let result = sqlx::query_scalar!(
+            r#"WITH current AS (
+                 SELECT 1 FROM tenants WHERE id = $1 AND last_change = $15 FOR KEY SHARE
+               ), caller AS (
+                 SELECT 1 FROM api_keys WHERE tenant_id = $1 AND hash = $2 FOR KEY SHARE
+               ), plan AS (
+                 SELECT p.budget_id, p.window_start, p.split::jsonb AS split, p.amount,
+                        b.limit_quantity AS lim
+                 FROM unnest($8::text[], $9::bigint[], $10::text[], $11::bigint[], $12::bigint[])
+                      AS p (budget_id, window_start, split, amount, due_marks)
+                 JOIN budgets b
+                   ON b.tenant_id = $1 AND b.id = p.budget_id
+                  AND b.status = 'active'
+                  AND p.amount <= b.limit_quantity
+                  AND (b.meter_id IS NOT NULL OR b.due_marks = p.due_marks)
+               ), made AS (
+                 INSERT INTO reservations
+                   (tenant_id, id, app_id, environment, labels, reserved_at)
+                 SELECT $1, $3, $4, $5, $6, $7 FROM current, caller
+                 WHERE (SELECT count(*) FROM plan) = cardinality($8::text[])
+                 ON CONFLICT (tenant_id, id) DO NOTHING
+                 RETURNING id
+               ), posted AS (
+                 INSERT INTO spend AS s (tenant_id, budget_id, window_start, split, quantity)
+                 SELECT $1, p.budget_id, p.window_start, p.split, p.amount
+                 FROM plan p, made
+                 ORDER BY p.budget_id COLLATE "C", p.window_start, p.split
+                 ON CONFLICT (tenant_id, budget_id, window_start, split) DO UPDATE
+                   SET quantity = s.quantity + excluded.quantity
+                   WHERE s.quantity::numeric + excluded.quantity
+                     <= (SELECT q.lim FROM plan q WHERE q.budget_id = s.budget_id)
+                 RETURNING 1
+               ), granted AS (
+                 SELECT count(*) = cardinality($8::text[]) AS ok FROM posted
+               ), lines AS (
+                 INSERT INTO reservation_lines (tenant_id, reservation_id, meter_id, estimate)
+                 SELECT $1, made.id, l.meter_id, l.estimate
+                 FROM made, granted, unnest($13::text[], $14::bigint[]) AS l (meter_id, estimate)
+                 WHERE granted.ok
+               ), charged AS (
+                 INSERT INTO charges
+                   (tenant_id, reservation_id, meter_id, budget_id, window_start, split, amount)
+                 SELECT $1, made.id, c.meter_id, c.budget_id, p.window_start, p.split, c.amount
+                 FROM made, granted,
+                      unnest($16::text[], $17::text[], $18::bigint[])
+                        AS c (budget_id, meter_id, amount)
+                      JOIN plan p USING (budget_id)
+                 WHERE granted.ok
+               )
+               SELECT abort_unless(
+                 EXISTS (SELECT 1 FROM made) AND (SELECT ok FROM granted),
+                 'the reservation was not granted whole'
+               ) AS "whole!""#,
+            self.tenant.as_str(),
+            key.as_str(),
+            request.id.as_str(),
+            grant.app().map(AppId::as_str),
+            grant.environment().as_str(),
+            Json(&request.labels) as _,
+            self.now.get(),
+            &budgets as &[&str],
+            &windows,
+            &splits as &[String],
+            &amounts,
+            &due_marks,
+            &line_meters as &[&str],
+            &estimates,
+            snapshot.last_change,
+            &charge_budgets as &[&str],
+            &charge_meters as &[&str],
+            &charge_amounts,
+        )
+        .fetch_one(&mut *self.conn)
+        .await;
+
+        match result {
+            Ok(_) => Ok(FastReserve::Granted(Reservation {
+                id: request.id.clone(),
+                reserved_at: self.now,
+            })),
+            Err(error) if is_not_whole(&error) => Ok(FastReserve::Fallback),
+            Err(error) => Err(error).context(QuerySnafu {
+                doing: "writing a reservation",
+            }),
+        }
+    }
+
     /// Reserves the request's quantities against every budget that counts them, in the grant's
     /// app and environment, or finds the reservation already made (§5.16), as the key `key`,
     /// which the write finds again: a key revoked since the call found it is unauthenticated.
@@ -282,6 +765,19 @@ impl Ledger<'_> {
         key: &KeyHash,
         request: &ReserveRequest,
     ) -> Result<Answer, LedgerError> {
+        self.reserve_with_change(grant, key, request)
+            .await
+            .map(|(answer, _)| answer)
+    }
+
+    /// [`Self::reserve`], also answering `tenants.last_change` as seen by the final try so the
+    /// tenant cache knows whether another replica changed configuration.
+    pub(crate) async fn reserve_with_change(
+        &mut self,
+        grant: &Grant<Spend>,
+        key: &KeyHash,
+        request: &ReserveRequest,
+    ) -> Result<(Answer, i64), LedgerError> {
         // A try plans again if, as it writes, the tenant has changed since it read (a budget
         // defined meanwhile may count it), or if it finds a budget it planned as never charged
         // anchored, by a call whose first window ended before this call's time. Both are rare:
@@ -289,11 +785,11 @@ impl Ledger<'_> {
         // write, and the second happens at most once for each budget, which is never unanchored
         // again.
         loop {
-            if let Some(answer) = self.try_reserve(grant, key, request).await? {
+            if let Some((answer, last_change)) = self.try_reserve(grant, key, request).await? {
                 if let Ok(Err(ReserveError::Denied(_))) = answer {
                     self.record_denial().await?;
                 }
-                return Ok(answer);
+                return Ok((answer, last_change));
             }
         }
     }
@@ -321,15 +817,19 @@ impl Ledger<'_> {
         grant: &Grant<Spend>,
         key: &KeyHash,
         request: &ReserveRequest,
-    ) -> Result<Option<Answer>, LedgerError> {
+    ) -> Result<Option<(Answer, i64)>, LedgerError> {
         let meters = request
             .quantities
             .iter()
             .map(|(meter, _)| meter.as_str())
             .collect::<Vec<_>>();
         let facts = self.reserve_facts(&request.id, &meters).await?;
+        let last_change = facts.last_change;
         if let Some(existing) = facts.reservation {
-            return Ok(Some(Ok(replay(&existing.decode()?, grant, request))));
+            return Ok(Some((
+                Ok(replay(&existing.decode()?, grant, request)),
+                last_change,
+            )));
         }
         // The first unknown meter in the request's (meter id) order.
         if let Some((meter, _)) = request
@@ -337,25 +837,29 @@ impl Ledger<'_> {
             .iter()
             .find(|(meter, _)| !facts.known.iter().any(|id| id == meter.as_str()))
         {
-            return Ok(Some(Ok(Err(ReserveError::UnknownMeter(UnknownMeter {
-                meter: meter.clone(),
-            })))));
+            return Ok(Some((
+                Ok(Err(ReserveError::UnknownMeter(UnknownMeter {
+                    meter: meter.clone(),
+                }))),
+                last_change,
+            )));
         }
         let schedules = schedules_of(facts.prices)?;
         match self.walk(grant, request, facts.budgets, &schedules) {
-            Walk::Planned(planned) => {
-                self.write(grant, key, request, facts.last_change, &planned)
-                    .await
-            }
+            Walk::Planned(planned) => Ok(self
+                .write(grant, key, request, last_change, &planned)
+                .await?
+                .map(|answer| (answer, last_change))),
             Walk::Stopped { planned, stop } => {
                 // A budget before the one the walk stopped at, refusing now, refuses first.
                 if let Some(denied) = self.first_refusal(&planned).await? {
-                    return Ok(Some(Ok(Err(ReserveError::Denied(denied)))));
+                    return Ok(Some((Ok(Err(ReserveError::Denied(denied))), last_change)));
                 }
                 match stop {
-                    Stop::Unpriced(unpriced) => {
-                        Ok(Some(Ok(Err(ReserveError::UnpricedMeter(unpriced)))))
-                    }
+                    Stop::Unpriced(unpriced) => Ok(Some((
+                        Ok(Err(ReserveError::UnpricedMeter(unpriced))),
+                        last_change,
+                    ))),
                     Stop::Fault(error) => Err(error),
                 }
             }
@@ -846,9 +1350,9 @@ impl Ledger<'_> {
                  JOIN budgets b ON b.tenant_id = c.tenant_id AND b.id = c.budget_id
                  ORDER BY c.meter_id COLLATE "C", c.budget_id COLLATE "C"
                  FOR UPDATE OF c
-               ), priced AS (
-                 SELECT o.*, CASE WHEN NOT o.in_microdollars THEN a.actual::numeric
-                   ELSE (SELECT div(a.actual::numeric * coalesce(p.tier_microdollars[s.step],
+               ), meter_prices AS MATERIALIZED (
+                 SELECT m.meter_id,
+                        (SELECT div(a.actual::numeric * coalesce(p.tier_microdollars[s.step],
                                                                  p.microdollars)
                                     + coalesce(p.tier_units[s.step], p.units) - 1,
                                     coalesce(p.tier_units[s.step], p.units))
@@ -858,11 +1362,18 @@ impl Ledger<'_> {
                            WHERE f.quantity <= (SELECT coalesce(sum(t.actual), 0) FROM asked t
                                                 WHERE t.meter_id = ANY (p.tier_meters))
                          ) s
-                         WHERE p.tenant_id = $1 AND p.meter_id = o.meter_id
-                           AND p.starts_at <= o.reserved_at
-                         ORDER BY p.starts_at DESC LIMIT 1)
-                   END AS new_amount
-                 FROM old o JOIN asked a ON a.meter_id = o.meter_id
+                         WHERE p.tenant_id = $1 AND p.meter_id = m.meter_id
+                           AND p.starts_at <= m.reserved_at
+                         ORDER BY p.starts_at DESC LIMIT 1) AS new_amount
+                 FROM (SELECT DISTINCT meter_id, reserved_at FROM old WHERE in_microdollars) m
+                 JOIN asked a ON a.meter_id = m.meter_id
+               ), priced AS (
+                 SELECT o.*,
+                        CASE WHEN NOT o.in_microdollars THEN a.actual::numeric
+                             ELSE mp.new_amount END AS new_amount
+                 FROM old o
+                 JOIN asked a ON a.meter_id = o.meter_id
+                 LEFT JOIN meter_prices mp ON o.in_microdollars AND mp.meter_id = o.meter_id
                ), moved AS (
                  UPDATE charges c SET amount = n.new_amount::bigint
                  FROM priced n
@@ -1281,11 +1792,19 @@ async fn write_statement(
     })
 }
 
+/// One split as JSON text, avoiding serde for the common empty split `{}`.
+fn split_json(split: &Split) -> Result<String, LedgerError> {
+    if split.as_map().is_empty() {
+        return Ok("{}".to_owned());
+    }
+    serde_json::to_string(split).map_err(invalid("a split"))
+}
+
 /// Each planned charge's split, as the JSON text Postgres reads as `jsonb`.
 fn splits_of(planned: &[Planned]) -> Result<Vec<String>, LedgerError> {
     planned
         .iter()
-        .map(|charge| serde_json::to_string(&charge.split).map_err(invalid("a split")))
+        .map(|charge| split_json(&charge.split))
         .collect()
 }
 

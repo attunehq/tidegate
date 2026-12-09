@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -33,16 +33,17 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use tidegate_domain::access::Refusal;
 use tidegate_domain::config::LoadConfig;
+use tidegate_domain::credentials::{ApiBearer, parse_bearer};
 use tidegate_domain::errors::{Never, TooManyRequests, Unavailable};
 use tidegate_domain::load::{
-    CallerKey, Lane, SPEND_FACTOR, SPEND_PER_CALLER, SPEND_PER_REPLICA, caller, hopeless, lane,
-    retry_after,
+    CallerKey, Lane, SPEND_FACTOR, SPEND_PER_CALLER, SPEND_PER_REPLICA, client_address, hopeless,
+    lane, retry_after,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use crate::http::error::ApiError;
-use crate::http::extract::body_rejection;
+use crate::http::extract::{PreParsedBearer, body_rejection};
 use crate::log::ErrorCause;
 
 /// The header that names the tool an MCP `tools/call` runs.
@@ -90,9 +91,10 @@ struct LaneLines {
 }
 
 /// A caller's line in a lane, and how many of its calls hold or wait for one of its slots.
+/// `line` is created lazily only once a caller saturates `per_caller` slots.
 #[derive(Debug)]
 struct Member {
-    line: Arc<Line>,
+    line: Option<Arc<Line>>,
     calls: usize,
 }
 
@@ -152,12 +154,11 @@ impl Gate {
         };
         let deadline = arrived + lines.budget;
         let held = lines.held.get();
-        let joined = Joined::new(lines, caller);
-        let own = joined
-            .line
-            .enter(deadline, held)
-            .await
-            .map_err(Refused::Caller)?;
+        let (joined, caller_line) = Joined::new(lines, caller);
+        let own = match caller_line {
+            Some(line) => Some(line.enter(deadline, held).await.map_err(Refused::Caller)?),
+            None => None,
+        };
         let lane_slot = match &lines.own {
             Some(line) => Some(line.enter(deadline, held).await.map_err(Refused::Replica)?),
             None => None,
@@ -171,7 +172,7 @@ impl Gate {
         Ok(Admitted {
             lines: Arc::clone(lines),
             started: now(),
-            _slots: [Some(slot), lane_slot, Some(own)],
+            _slots: [Some(slot), lane_slot, own],
             _joined: joined,
         })
     }
@@ -233,29 +234,42 @@ impl IntoResponse for Refused {
     }
 }
 
-/// A caller's place in a lane: its line, made when its first call arrives, and gone once its
-/// last call ends, so the gate keeps nothing of a caller that has none.
+/// A caller's place in a lane: its line, made lazily only when its calls saturate `per_caller`,
+/// and gone once its last call ends, so the gate keeps nothing of a caller that has none.
 struct Joined {
     lines: Arc<LaneLines>,
     caller: CallerKey,
-    line: Arc<Line>,
+    /// True when this call took a caller slot directly without acquiring from `Member::line`.
+    fast_slot: bool,
 }
 
 impl Joined {
-    fn new(lines: &Arc<LaneLines>, caller: CallerKey) -> Self {
+    fn new(lines: &Arc<LaneLines>, caller: CallerKey) -> (Self, Option<Arc<Line>>) {
         let mut callers = lines.callers.lock().unwrap_or_else(PoisonError::into_inner);
         let member = callers.entry(caller.clone()).or_insert_with(|| Member {
-            line: Arc::new(Line::new(lines.per_caller)),
+            line: None,
             calls: 0,
         });
+        let line = if let Some(line) = &member.line {
+            Some(Arc::clone(line))
+        } else if member.calls < lines.per_caller {
+            None
+        } else {
+            let created = Arc::new(Line::with_available(0, lines.per_caller));
+            member.line = Some(Arc::clone(&created));
+            Some(created)
+        };
         member.calls += 1;
-        let line = Arc::clone(&member.line);
         drop(callers);
-        Self {
-            lines: Arc::clone(lines),
-            caller,
+        let fast_slot = line.is_none();
+        (
+            Self {
+                lines: Arc::clone(lines),
+                caller,
+                fast_slot,
+            },
             line,
-        }
+        )
     }
 }
 
@@ -267,6 +281,11 @@ impl Drop for Joined {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(member) = callers.get_mut(&self.caller) {
+            if self.fast_slot
+                && let Some(line) = &member.line
+            {
+                line.slots.add_permits(1);
+            }
             member.calls = member.calls.saturating_sub(1);
             if member.calls == 0 {
                 callers.remove(&self.caller);
@@ -287,8 +306,12 @@ struct Line {
 
 impl Line {
     fn new(size: usize) -> Self {
+        Self::with_available(size, size)
+    }
+
+    fn with_available(available: usize, size: usize) -> Self {
         Self {
-            slots: Arc::new(Semaphore::new(size)),
+            slots: Arc::new(Semaphore::new(available)),
             size,
             waiting: AtomicUsize::new(0),
         }
@@ -334,22 +357,40 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// How long calls hold a slot, of late: a moving average in which each new call counts for a
-/// fifth, so it follows a change in load within a few dozen calls. `None` until a call has ended.
-#[derive(Debug, Default)]
-struct Estimate(Mutex<Option<Duration>>);
+/// Sentinel value in [`Estimate`] before any call has finished.
+const NO_ESTIMATE: u64 = u64::MAX;
+
+/// How long calls hold a slot, of late: a lock-free moving average in which each new call counts
+/// for a fifth, so it follows a change in load within a few dozen calls. `None` until a call has
+/// ended.
+#[derive(Debug)]
+struct Estimate(AtomicU64);
+
+impl Default for Estimate {
+    fn default() -> Self {
+        Self(AtomicU64::new(NO_ESTIMATE))
+    }
+}
 
 impl Estimate {
     fn get(&self) -> Option<Duration> {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        let nanos = self.0.load(Ordering::Relaxed);
+        (nanos != NO_ESTIMATE).then(|| Duration::from_nanos(nanos))
     }
 
     fn add(&self, held: Duration) {
-        let mut estimate = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        *estimate = Some(match *estimate {
-            None => held,
-            Some(before) => before.saturating_mul(4) / 5 + held / 5,
-        });
+        let sample = u64::try_from(held.as_nanos())
+            .unwrap_or(NO_ESTIMATE - 1)
+            .min(NO_ESTIMATE - 1);
+        let _updated = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(if current == NO_ESTIMATE {
+                    sample
+                } else {
+                    current.saturating_mul(4) / 5 + sample / 5
+                })
+            });
     }
 }
 
@@ -371,12 +412,13 @@ pub async fn gate(State(gate): State<Gate>, request: Request, next: Next) -> Res
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(address)| address.ip().to_canonical());
-    let caller = caller_of(headers, peer, gate.inner.proxy_hops);
-    let (parts, body) = request.into_parts();
-    let body = match Bytes::from_request(Request::from_parts(parts.clone(), body), &()).await {
+    let (caller, bearer) = caller_and_bearer(headers, peer, gate.inner.proxy_hops);
+    let (mut parts, body) = request.into_parts();
+    let body = match Bytes::from_request(Request::new(body), &()).await {
         Ok(body) => body,
         Err(rejection) => return body_rejection(&rejection).into_response(),
     };
+    parts.extensions.insert(PreParsedBearer(bearer));
     match gate.admit(lane, caller, arrived).await {
         Ok(admitted) => {
             let response = next.run(Request::from_parts(parts, Body::from(body))).await;
@@ -387,18 +429,26 @@ pub async fn gate(State(gate): State<Gate>, request: Request, next: Next) -> Res
     }
 }
 
-/// Who sent the request, as the gate tells callers apart.
-fn caller_of(headers: &HeaderMap, peer: Option<IpAddr>, proxy_hops: u32) -> CallerKey {
+/// Who sent the request, as the gate tells callers apart, alongside any pre-parsed REST API
+/// bearer credential so [`crate::http::extract::Credential`] doesn't hash the token a second time.
+fn caller_and_bearer(
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+    proxy_hops: u32,
+) -> (CallerKey, Option<ApiBearer>) {
+    if let Some(parsed) = text(headers, AUTHORIZATION.as_str()).and_then(parse_bearer) {
+        let caller = CallerKey::Token(parsed.hash().to_owned());
+        return (caller, parsed.into_api_bearer());
+    }
     let forwarded = headers
         .get_all(FORWARDED_FOR)
         .iter()
         .filter_map(|value| value.to_str().ok());
-    caller(
-        text(headers, AUTHORIZATION.as_str()),
-        forwarded,
-        peer,
-        proxy_hops,
-    )
+    let caller = match client_address(forwarded, peer, proxy_hops) {
+        Some(address) => CallerKey::Address(address),
+        None => CallerKey::Unknown,
+    };
+    (caller, None)
 }
 
 /// A header's value, as text, if it is.

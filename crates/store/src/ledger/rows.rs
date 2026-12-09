@@ -72,10 +72,10 @@ pub(super) fn person_role(text: &str) -> Result<PersonRole, LedgerError> {
 /// A budget, as the ledger works with it: its definition, its effective anchor (the
 /// definition's, else its first reservation's, else none yet), and its status.
 #[derive(Clone, Debug)]
-pub(super) struct Budget {
-    pub(super) definition: BudgetDefinition,
-    pub(super) anchor: Option<Timestamp>,
-    pub(super) status: BudgetStatus,
+pub(crate) struct Budget {
+    pub(crate) definition: BudgetDefinition,
+    pub(crate) anchor: Option<Timestamp>,
+    pub(crate) status: BudgetStatus,
 }
 
 impl Budget {
@@ -83,7 +83,7 @@ impl Budget {
     /// repeat both ways from a definition's anchor; one anchored at its first charge has none
     /// before it, so a charge timed earlier counts in the first. With no lock ordering calls, a
     /// call can read the time, then find the budget anchored by one that read it later.
-    pub(super) fn window_at(&self, at: Timestamp) -> Option<Window> {
+    pub(crate) fn window_at(&self, at: Timestamp) -> Option<Window> {
         let anchor = self.anchor?;
         let at = match self.definition.window.anchor {
             Some(_) => at,
@@ -180,13 +180,14 @@ impl BudgetRow {
 /// A budget, as its state is read: the budget, and its alerts. Only reads of whole budgets for
 /// their states and the alerts job read the alerts; a reservation never does.
 #[derive(Clone, Debug)]
-pub(super) struct Stated {
-    pub(super) budget: Budget,
-    pub(super) alerts: AlertSet,
+pub(crate) struct Stated {
+    pub(crate) budget: Budget,
+    pub(crate) alerts: AlertSet,
 }
 
 /// A row of `budgets` as [`BudgetRow`], with its alerts, as `jsonb`: an array of
 /// `{"kind", "percent"}`.
+#[derive(Deserialize)]
 pub(super) struct StateRow {
     pub(super) id: String,
     pub(super) name: String,
@@ -230,7 +231,7 @@ impl StateRow {
 
 /// A row of `tenant_prices`, also read from JSON with the columns' names. The tier columns are
 /// all null for a price without tiers.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 pub(super) struct PriceRow {
     pub(super) meter_id: String,
     pub(super) starts_at: i64,

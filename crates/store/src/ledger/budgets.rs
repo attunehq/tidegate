@@ -5,6 +5,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::Deserialize;
 use snafu::ResultExt;
 use sqlx::types::Json;
 use tidegate_domain::access::{Define, Grant, Read};
@@ -13,7 +14,7 @@ use tidegate_domain::errors::{
     DefineBudgetError, RenameBudgetError, SetBudgetAlertsError, SetBudgetLimitError,
     SetBudgetStatusError, UnknownApp, UnknownMeter, UnpricedMeter,
 };
-use tidegate_domain::ids::{AppId, BudgetId, BudgetName, EnvironmentId, MeterId};
+use tidegate_domain::ids::{AppId, BudgetId, BudgetName, EnvironmentId, KeyHash, MeterId};
 use tidegate_domain::maps::Split;
 use tidegate_domain::model::{
     AlertSet, BudgetDefinition, BudgetMeters, BudgetState, BudgetStatus, Change, NewBudget, Price,
@@ -30,6 +31,28 @@ use tidegate_domain::rules::totals::Total;
 use super::reconcile::SETTLE_MS;
 use super::rows::{Budget, BudgetRow, PriceRow, StateRow, Stated, invalid, split, total};
 use super::{INSERT_TRIES, Ledger, LedgerError, MissingRowSnafu, QuerySnafu};
+use crate::cache::{CachedBudget, CachedTenant};
+
+/// Outcome of the 1-statement cached budget state read.
+pub(crate) enum FastBudgets {
+    /// Snapshot and key verified in Postgres; states assembled.
+    Hit(Vec<BudgetState>),
+    /// The API key no longer exists in Postgres.
+    Unauthenticated,
+    /// `tenants.last_change`, an unanchored budget's anchor, or a dollar budget's `due_marks`
+    /// moved since the snapshot was cached.
+    Stale,
+    /// A unit budget needs per-period/tiered charge breakdown or the requested id wasn't in cache.
+    Fallback,
+}
+
+/// One spend row returned inside the JSON array of [`Ledger::budgets_fast_for_key`].
+#[derive(Debug, Deserialize)]
+struct FastSpendRow {
+    ord: i64,
+    split: serde_json::Value,
+    quantity: String,
+}
 
 /// What [`Ledger::delete_budgets`] deleted.
 pub(super) struct DeletedBudgets {
@@ -241,6 +264,174 @@ impl Ledger<'_> {
             .fail();
         };
         self.state(&budget).await
+    }
+
+    /// Reads one budget's or every budget's state in one statement against a verified
+    /// [`CachedTenant`] snapshot and API key, avoiding `BEGIN`/`COMMIT` and redundant definition
+    /// and price queries whenever no unit budget needs per-period/tiered charge scanning.
+    pub(crate) async fn budgets_fast_for_key(
+        &mut self,
+        _grant: &Grant<Read>,
+        key: &KeyHash,
+        snapshot: &CachedTenant,
+        only: Option<&BudgetId>,
+    ) -> Result<FastBudgets, LedgerError> {
+        let selected: &[CachedBudget] = match only {
+            Some(id) => match snapshot.budget_index.get(id) {
+                Some(&idx) => std::slice::from_ref(&snapshot.budgets[idx]),
+                None => return Ok(FastBudgets::Fallback),
+            },
+            None => &snapshot.budgets,
+        };
+        let mut windows = Vec::with_capacity(selected.len());
+        let mut unanchored = Vec::new();
+        let mut mark_ids = Vec::new();
+        let mut mark_values = Vec::new();
+        let mut spend_indexes = Vec::new();
+        let mut spend_ids = Vec::new();
+        let mut spend_starts = Vec::new();
+
+        for (index, cached) in selected.iter().enumerate() {
+            let budget = &cached.stated.budget;
+            let window = budget.window_at(self.now);
+            if window.is_none() {
+                unanchored.push(budget.definition.id.as_str());
+            }
+            match &budget.definition.meters {
+                BudgetMeters::Microdollars(_) => {
+                    mark_ids.push(budget.definition.id.as_str());
+                    mark_values.push(cached.due_marks);
+                }
+                BudgetMeters::Units(meter) => {
+                    if let Some(window) = window {
+                        let schedule = snapshot.schedules.get(meter);
+                        let periods = schedule.map(|s| s.periods(window));
+                        if let Some(periods) = &periods
+                            && periods.iter().any(|period| {
+                                !period.spans(window)
+                                    || period.price.is_some_and(|price| price.tiers.is_some())
+                            })
+                        {
+                            return Ok(FastBudgets::Fallback);
+                        }
+                    }
+                }
+            }
+            if let Some(window) = window {
+                spend_indexes.push(index);
+                spend_ids.push(budget.definition.id.as_str());
+                spend_starts.push(window.start);
+            }
+            windows.push(window);
+        }
+
+        let row = sqlx::query!(
+            r#"WITH current AS (
+                 SELECT 1 FROM tenants WHERE id = $1 AND last_change = $2
+               ), caller AS (
+                 SELECT 1 FROM api_keys WHERE tenant_id = $1 AND hash = $3
+               ), anchored_ok AS (
+                 SELECT NOT EXISTS (
+                   SELECT 1 FROM budgets
+                   WHERE tenant_id = $1 AND id = ANY($4::text[]) AND first_charged_at IS NOT NULL
+                 ) AS ok
+               ), marks_ok AS (
+                 SELECT NOT EXISTS (
+                   SELECT 1
+                   FROM unnest($5::text[], $6::bigint[]) AS m (budget_id, due_marks)
+                   JOIN budgets b ON b.tenant_id = $1 AND b.id = m.budget_id
+                   WHERE b.due_marks <> m.due_marks
+                 ) AS ok
+               ), rows AS (
+                 SELECT w.ord, s.split, s.quantity::text AS quantity
+                 FROM current, caller, anchored_ok, marks_ok,
+                      unnest($7::text[], $8::bigint[]) WITH ORDINALITY
+                        AS w (budget_id, window_start, ord)
+                 JOIN spend s
+                   ON s.tenant_id = $1 AND s.budget_id = w.budget_id
+                  AND s.window_start = w.window_start
+                 WHERE anchored_ok.ok AND marks_ok.ok
+               )
+               SELECT EXISTS (SELECT 1 FROM current) AS "current!",
+                      EXISTS (SELECT 1 FROM caller) AS "caller!",
+                      (SELECT ok FROM anchored_ok) AS "anchored_ok!",
+                      (SELECT ok FROM marks_ok) AS "marks_ok!",
+                      coalesce((SELECT json_agg(json_build_object(
+                        'ord', ord, 'split', split, 'quantity', quantity
+                      )) FROM rows), '[]') AS "spend!: Json<Vec<FastSpendRow>>""#,
+            self.tenant.as_str(),
+            snapshot.last_change,
+            key.as_str(),
+            &unanchored as &[&str],
+            &mark_ids as &[&str],
+            &mark_values,
+            &spend_ids as &[&str],
+            &spend_starts,
+        )
+        .fetch_one(&mut *self.conn)
+        .await
+        .context(QuerySnafu {
+            doing: "reading budgets' spend",
+        })?;
+
+        if !row.caller {
+            return Ok(FastBudgets::Unauthenticated);
+        }
+        if !row.current || !row.anchored_ok || !row.marks_ok {
+            return Ok(FastBudgets::Stale);
+        }
+
+        let mut spend = vec![BTreeMap::new(); selected.len()];
+        for point in row.spend.0 {
+            let index = usize::try_from(point.ord - 1)
+                .ok()
+                .and_then(|bound| spend_indexes.get(bound).copied())
+                .ok_or_else(|| LedgerError::InvalidRow {
+                    what: "a budget's spend row",
+                    message: format!("there is no budget {}", point.ord),
+                })?;
+            spend[index].insert(
+                split(point.split)?,
+                total("a budget's spend", &point.quantity)?,
+            );
+        }
+
+        let mut states = Vec::with_capacity(selected.len());
+        for (index, cached) in selected.iter().enumerate() {
+            let budget = &cached.stated.budget;
+            let definition = &budget.definition;
+            let window = windows[index];
+            let totals = std::mem::take(&mut spend[index]);
+            let (limit_microdollars, spend) = match &definition.meters {
+                BudgetMeters::Microdollars(_) => {
+                    (Some(definition.limit.get()), microdollar_spend(&totals))
+                }
+                BudgetMeters::Units(meter) => {
+                    let schedule = snapshot.schedules.get(meter);
+                    let price_now = schedule.and_then(|s| s.price_at(self.now.get()));
+                    let window_price =
+                        window.and_then(|w| schedule.and_then(|s| s.price_at(w.start)));
+                    let parts = [PricedPart {
+                        price: window_price,
+                        spent: PartSpend::WholeWindow,
+                    }];
+                    (
+                        limit_microdollars(definition.limit, price_now),
+                        priced_spend(&totals, &parts),
+                    )
+                }
+            };
+            states.push(BudgetState {
+                definition: definition.clone(),
+                status: budget.status,
+                alerts: cached.stated.alerts.clone(),
+                window,
+                anchor: budget.anchor,
+                limit_microdollars,
+                spend,
+            });
+        }
+        Ok(FastBudgets::Hit(states))
     }
 
     /// Every budget's state, by id (§5.12).
@@ -1197,7 +1388,7 @@ fn alert_columns(alerts: &AlertSet) -> (Vec<&'static str>, Vec<i32>) {
 }
 
 /// Meters' price schedules, by meter.
-pub(super) type Schedules = BTreeMap<MeterId, Schedule>;
+pub(crate) type Schedules = BTreeMap<MeterId, Schedule>;
 
 /// The schedules price rows hold, by meter.
 pub(super) fn schedules_of(rows: Vec<PriceRow>) -> Result<Schedules, LedgerError> {

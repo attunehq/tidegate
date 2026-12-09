@@ -503,6 +503,7 @@ struct OpReport {
     per_second: f64,
     p50_ms: f64,
     p90_ms: f64,
+    p95_ms: f64,
     p99_ms: f64,
     max_ms: f64,
     mean_ms: f64,
@@ -533,6 +534,7 @@ fn report(
                     per_second: latency.len() as f64 / seconds,
                     p50_ms: ms(latency.value_at_quantile(0.5)),
                     p90_ms: ms(latency.value_at_quantile(0.9)),
+                    p95_ms: ms(latency.value_at_quantile(0.95)),
                     p99_ms: ms(latency.value_at_quantile(0.99)),
                     max_ms: ms(latency.max()),
                     mean_ms: latency.mean() / 1000.0,
@@ -567,8 +569,8 @@ fn print(report: &Report) {
     );
     for (op, r) in &report.ops {
         println!(
-            "  {op:<8} {:>8.0}/s  p50 {:>7.2} ms  p90 {:>7.2} ms  p99 {:>7.2} ms  max {:>8.2} ms  {:?}",
-            r.per_second, r.p50_ms, r.p90_ms, r.p99_ms, r.max_ms, r.statuses
+            "  {op:<8} {:>8.0}/s  p50 {:>7.2} ms  p90 {:>7.2} ms  p95 {:>7.2} ms  p99 {:>7.2} ms  max {:>8.2} ms  {:?}",
+            r.per_second, r.p50_ms, r.p90_ms, r.p95_ms, r.p99_ms, r.max_ms, r.statuses
         );
     }
     measure::print(&report.measured);

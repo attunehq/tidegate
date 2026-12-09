@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH current AS (\n                 SELECT 1 FROM tenants WHERE id = $1 AND last_change = $15 FOR KEY SHARE\n               ), caller AS (\n                 SELECT 1 FROM api_keys WHERE tenant_id = $1 AND hash = $2 FOR KEY SHARE\n               ), plan AS (\n                 SELECT p.budget_id, p.window_start, p.split::jsonb AS split, p.amount,\n                        b.limit_quantity AS lim\n                 FROM unnest($8::text[], $9::bigint[], $10::text[], $11::bigint[], $12::bigint[])\n                      AS p (budget_id, window_start, split, amount, due_marks)\n                 JOIN budgets b\n                   ON b.tenant_id = $1 AND b.id = p.budget_id\n                  AND b.status = 'active'\n                  AND p.amount <= b.limit_quantity\n                  AND (b.meter_id IS NOT NULL OR b.due_marks = p.due_marks)\n               ), made AS (\n                 INSERT INTO reservations\n                   (tenant_id, id, app_id, environment, labels, reserved_at)\n                 SELECT $1, $3, $4, $5, $6, $7 FROM current, caller\n                 WHERE (SELECT count(*) FROM plan) = cardinality($8::text[])\n                 ON CONFLICT (tenant_id, id) DO NOTHING\n                 RETURNING id\n               ), posted AS (\n                 INSERT INTO spend AS s (tenant_id, budget_id, window_start, split, quantity)\n                 SELECT $1, p.budget_id, p.window_start, p.split, p.amount\n                 FROM plan p, made\n                 ORDER BY p.budget_id COLLATE \"C\", p.window_start, p.split\n                 ON CONFLICT (tenant_id, budget_id, window_start, split) DO UPDATE\n                   SET quantity = s.quantity + excluded.quantity\n                   WHERE s.quantity::numeric + excluded.quantity\n                     <= (SELECT q.lim FROM plan q WHERE q.budget_id = s.budget_id)\n                 RETURNING 1\n               ), granted AS (\n                 SELECT count(*) = cardinality($8::text[]) AS ok FROM posted\n               ), lines AS (\n                 INSERT INTO reservation_lines (tenant_id, reservation_id, meter_id, estimate)\n                 SELECT $1, made.id, l.meter_id, l.estimate\n                 FROM made, granted, unnest($13::text[], $14::bigint[]) AS l (meter_id, estimate)\n                 WHERE granted.ok\n               ), charged AS (\n                 INSERT INTO charges\n                   (tenant_id, reservation_id, meter_id, budget_id, window_start, split, amount)\n                 SELECT $1, made.id, c.meter_id, c.budget_id, p.window_start, p.split, c.amount\n                 FROM made, granted,\n                      unnest($16::text[], $17::text[], $18::bigint[])\n                        AS c (budget_id, meter_id, amount)\n                      JOIN plan p USING (budget_id)\n                 WHERE granted.ok\n               )\n               SELECT abort_unless(\n                 EXISTS (SELECT 1 FROM made) AND (SELECT ok FROM granted),\n                 'the reservation was not granted whole'\n               ) AS \"whole!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "whole!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int8",
+        "TextArray",
+        "Int8Array",
+        "TextArray",
+        "Int8Array",
+        "Int8Array",
+        "TextArray",
+        "Int8Array",
+        "Int8",
+        "TextArray",
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "539068618932560051f273f5a1807a8eeb7b3575d6da7872ef04a8502f5a7674"
+}

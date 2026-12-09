@@ -247,17 +247,70 @@ pub fn mcp_access_token(header: &str) -> Option<&str> {
         .then_some(token)
 }
 
+/// What a well-formed `Authorization: Bearer` header carries, with its SHA-256 computed once: an
+/// API key (`tg_`), a person's session (`tgs_`), or an agent's access token (`tga_`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BearerToken {
+    /// An API key, by its secret's hash.
+    Key(KeyHash),
+    /// A person's session token and its SHA-256 hex hash.
+    Session {
+        /// The session token.
+        token: Token,
+        /// The token's SHA-256 in lowercase hex.
+        hash: String,
+    },
+    /// An agent's OAuth access token, by its SHA-256 in lowercase hex.
+    Access(String),
+}
+
+impl BearerToken {
+    /// The token's SHA-256 in lowercase hex, for identifying the caller in the load gate.
+    pub fn hash(&self) -> &str {
+        match self {
+            Self::Key(hash) => hash.as_str(),
+            Self::Session { hash, .. } | Self::Access(hash) => hash,
+        }
+    }
+
+    /// The REST API credential this bearer carries, if any (`tga_` is MCP-only).
+    pub fn into_api_bearer(self) -> Option<ApiBearer> {
+        match self {
+            Self::Key(hash) => Some(ApiBearer::Key(hash)),
+            Self::Session { token, .. } => Some(ApiBearer::Session(token)),
+            Self::Access(_) => None,
+        }
+    }
+}
+
+/// Parses a well-formed bearer token (`tg_`, `tgs_`, or `tga_`) from an `Authorization` header
+/// and computes its SHA-256 once, so the load gate and credential extractor share the work.
+pub fn parse_bearer(header: &str) -> Option<BearerToken> {
+    let token = bearer_credential(header)?;
+    if has_random_part(token, TokenKind::Key) {
+        Some(BearerToken::Key(hash_key(token)))
+    } else if has_random_part(token, TokenKind::Session) {
+        Some(BearerToken::Session {
+            hash: sha256_hex(token),
+            token: Token(token.to_owned()),
+        })
+    } else if has_random_part(token, TokenKind::Access) {
+        Some(BearerToken::Access(sha256_hex(token)))
+    } else {
+        None
+    }
+}
+
 /// The SHA-256 of the bearer token an `Authorization` header carries, when it is one a caller
 /// presents in a header (an API key, a session, or an agent's access token), well formed;
 /// `None` for anything else. Nothing is looked up, so it names the caller before any database
 /// call, as the load gate needs; for a key it is the key's own hash ([`hash_key`]), and no one
 /// keeps the token.
 pub fn bearer_token_hash(header: &str) -> Option<String> {
-    let token = bearer_credential(header)?;
-    [TokenKind::Key, TokenKind::Session, TokenKind::Access]
-        .into_iter()
-        .any(|kind| has_random_part(token, kind))
-        .then(|| sha256_hex(token))
+    parse_bearer(header).map(|bearer| match bearer {
+        BearerToken::Key(hash) => hash.as_str().to_owned(),
+        BearerToken::Session { hash, .. } | BearerToken::Access(hash) => hash,
+    })
 }
 
 /// Whether `token` is the kind's prefix and then exactly 43 base64url characters.

@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH caller AS (\n                 SELECT 1 FROM api_keys WHERE tenant_id = $1 AND hash = $2\n               )\n               SELECT EXISTS (SELECT 1 FROM caller) AS \"caller!\",\n                      coalesce((\n                        SELECT json_agg(json_build_object(\n                          'meter_id', p.meter_id, 'starts_at', p.starts_at,\n                          'microdollars', p.microdollars, 'units', p.units, 'listed', p.listed,\n                          'tier_meters', p.tier_meters, 'tier_from', p.tier_from,\n                          'tier_microdollars', p.tier_microdollars, 'tier_units', p.tier_units\n                        ) ORDER BY p.meter_id, p.starts_at)\n                        FROM tenant_prices p, caller\n                        WHERE p.tenant_id = $1\n                      ), '[]') AS \"prices!: Json<Vec<PriceRow>>\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "caller!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "prices!: Json<Vec<PriceRow>>",
+        "type_info": "Json",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "f9f6ce88a03d33900707ef7c706482810d52831f311cc822ef4e842a4906892a"
+}
