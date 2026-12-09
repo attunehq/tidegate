@@ -224,18 +224,23 @@ request logging.
 
 **Same-AZ (1 ms RTT, 1 ms commit delay) vs. baseline:**
 
-| Call                                    | Baseline (Dec 3)                           | Current (Dec 9)                                  | Postgres CPU     |
-| --------------------------------------- | ------------------------------------------ | ------------------------------------------------ | ---------------- |
-| `meters` (16 callers)                   | 3,600/s (4.3 / 6.1 ms p50/p99)             | **11,058/s** (1.41 / 1.79 / 1.99 ms p50/p95/p99) | 0.053 ms/req     |
-| `budget` (16 callers)                   | 1,820/s (10.3 / 11.7 ms p50/p99)           | **7,251/s** (1.43 / 1.81 ms p50/p95)             | 0.276 ms/req     |
-| `budgets` (16 callers)                  | 1,720/s (9.2 / 14.0 ms p50/p99)            | **6,858/s** (1.79 / 2.48 ms p50/p95)             | 0.291 ms/req     |
-| `reserve` (1 caller)                    | 11.6–13.0 ms p50                           | **4.73 ms p50** (3.95 ms at 4 callers)           | 0.83–1.44 ms/req |
-| `settle` (1 caller)                     | 6.7 / 8.6 ms p50/p99                       | **4.31 / 5.13 / 6.59 ms** p50/p95/p99            | 0.36 ms SQL exec |
-| `reserve` (16 callers)                  | —                                          | **2,878/s** (3.72 ms p50)                        | 0.602 ms/req     |
-| `reserve-settle` (16 callers)           | ~10 ms p50                                 | **1,478 settled/s** (3.83 / 3.79 ms p50)         | 0.603 ms/req     |
-| `reserve-hot` (16 / 64 callers)         | 229/s (Dec 3), 455–474/s (Dec 4)           | **470 / 476/s**                                  | 1.31–1.37 ms/req |
-| `saas` mixed (64 callers, skewed)       | 586 (Dec 3), 490–635 (Dec 4) settled/s     | **761 settled/s** (1,707 req/s total)            | 1.160 ms/req     |
-| Single org (`SKEW=20`, 16 / 64 callers) | 168–181 (Dec 3), 236–249 (Dec 4) settled/s | **252 / 247 settled/s**                          | 1.62–1.97 ms/req |
+| Call                                    | Baseline (Dec 3)                           | Current (Dec 9)                                   | Postgres CPU     |
+| --------------------------------------- | ------------------------------------------ | ------------------------------------------------- | ---------------- |
+| `meters` (16 callers)                   | 3,600/s (4.3 / 6.1 ms p50/p99)             | **11,058/s** (1.41 / 1.79 / 1.99 ms p50/p95/p99)  | 0.053 ms/req     |
+| `budget` (16 callers)                   | 1,820/s (10.3 / 11.7 ms p50/p99)           | **7,251/s** (1.43 / 1.81 ms p50/p95)              | 0.276 ms/req     |
+| `budgets` (16 callers)                  | 1,720/s (9.2 / 14.0 ms p50/p99)            | **6,858/s** (1.79 / 2.48 ms p50/p95)              | 0.291 ms/req     |
+| `reserve` (1 caller)                    | 11.6–13.0 ms p50                           | **4.73 / 11.42 / 13.01 ms** p50/p95/p99           | 1.03–1.44 ms/req |
+| `reserve` (4 callers)                   | —                                          | **947/s** (3.95 / 6.47 / 9.58 ms p50/p95/p99)     | 0.834 ms/req     |
+| `settle` (1 caller)                     | 6.7 / 8.6 ms p50/p99                       | **4.31 / 5.13 / 6.59 ms** p50/p95/p99             | 0.36 ms SQL exec |
+| `reserve` (16 callers)                  | —                                          | **2,878/s** (3.72 / 15.62 / 32.75 ms p50/p95/p99) | 0.602 ms/req     |
+| `reserve-settle` (16 callers)           | ~10 ms p50                                 | **1,478 settled/s** (3.83 / 3.79 ms p50)          | 0.603 ms/req     |
+| `reserve-hot` (16 / 64 callers)         | 229/s (Dec 3), 455–474/s (Dec 4)           | **470 / 476/s**                                   | 1.31–1.37 ms/req |
+| `saas` mixed (64 callers, skewed)       | 586 (Dec 3), 490–635 (Dec 4) settled/s     | **761 settled/s** (1,707 req/s total)             | 1.160 ms/req     |
+| Single org (`SKEW=20`, 16 / 64 callers) | 168–181 (Dec 3), 236–249 (Dec 4) settled/s | **252 / 247 settled/s**                           | 1.62–1.97 ms/req |
+
+At 4 callers (947 reservations/sec, 0.79 Postgres cores), the 3.95 ms median reservation breaks down
+into 0.10 ms Rust server CPU, 0.68 ms Postgres SQL execution, 1.00 ms VPC round trip, and ~2.17 ms
+for the durable WAL flush.
 
 **Cross-AZ (2.5 ms RTT, 1 ms commit delay) vs. baseline:**
 
