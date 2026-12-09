@@ -69,6 +69,12 @@ slowest SQL statements with planning, execution, and buffer stats.
 
 ## Results
 
+The latest numbers are in [Single-round-trip verified cache and HTTP hot path](#single-round-trip-verified-cache-and-http-hot-path)
+(December 9, 2026). The sections before it preserve the original December 3 baseline and the
+December 4 single-statement commit milestone on the same 200-organization, 1.5M-reservation harness.
+
+### Baseline (December 3, 2026)
+
 Measured December 3, 2026 on schema 6 (after removing per-tenant locks). Multi-org runs were
 re-captured after fixing a generator bug that had concentrated skewed traffic onto a single org
 and spread uniform traffic across only 25 of 200 orgs. Subsequent changes (counting in-flight
@@ -199,3 +205,76 @@ Single-org throughput still tops out around ~250 settled reservations/sec becaus
 (and each spend-changing settlement) holds org-wide budget row locks through its ~1 ms WAL flush.
 Pushing past that would require relaxing durability (`synchronous_commit`) or sharding spend rows,
 which carry crash-recovery or read-path tradeoffs Tidegate intentionally avoids.
+
+### Single-round-trip verified cache and HTTP hot path
+
+Measured December 9, 2026 on `main` (`bcb51a8`, schema 23) using the same `tools/bench.sh` seed
+(200 organizations, 7,344 budgets, 1,500,000 settled reservations, 7.5M charges, 2 replicas capped
+at 1 CPU each, `db.t4g.small`-sized Postgres 17 with 2 CPUs and 2 GiB RAM, 15-second runs after a
+5-second warm-up).
+
+Warm reservations, settlements, budget state reads, and key-authenticated config reads now execute
+in **1 Postgres round trip** (`1.00–1.04` transactions/request) using a per-replica verified cache
+that re-checks `tenants.last_change`, `api_keys`, budget status/limits/`due_marks`, and guarded
+`spend` updates atomically in Postgres (DESIGN.md, "Concurrency"). Clean connections are reused
+through a brief shelf to avoid per-release `sqlx` `ping()` round trips, settlements materialize
+per-meter prices once, and the HTTP layer enables `TCP_NODELAY`, single-pass bearer hashing,
+zero-clone body reads, lock-free load-gate estimates, borrowing param decoding, and batched stdout
+request logging.
+
+**Same-AZ (1 ms RTT, 1 ms commit delay) vs. baseline:**
+
+| Call                                    | Baseline (Dec 3)                           | Current (Dec 9)                                  | Postgres CPU     |
+| --------------------------------------- | ------------------------------------------ | ------------------------------------------------ | ---------------- |
+| `meters` (16 callers)                   | 3,600/s (4.3 / 6.1 ms p50/p99)             | **11,058/s** (1.41 / 1.79 / 1.99 ms p50/p95/p99) | 0.053 ms/req     |
+| `budget` (16 callers)                   | 1,820/s (10.3 / 11.7 ms p50/p99)           | **7,251/s** (1.43 / 1.81 ms p50/p95)             | 0.276 ms/req     |
+| `budgets` (16 callers)                  | 1,720/s (9.2 / 14.0 ms p50/p99)            | **6,858/s** (1.79 / 2.48 ms p50/p95)             | 0.291 ms/req     |
+| `reserve` (1 caller)                    | 11.6–13.0 ms p50                           | **4.73 ms p50** (3.95 ms at 4 callers)           | 0.83–1.44 ms/req |
+| `settle` (1 caller)                     | 6.7 / 8.6 ms p50/p99                       | **4.31 / 5.13 / 6.59 ms** p50/p95/p99            | 0.36 ms SQL exec |
+| `reserve` (16 callers)                  | —                                          | **2,878/s** (3.72 ms p50)                        | 0.602 ms/req     |
+| `reserve-settle` (16 callers)           | ~10 ms p50                                 | **1,478 settled/s** (3.83 / 3.79 ms p50)         | 0.603 ms/req     |
+| `reserve-hot` (16 / 64 callers)         | 229/s (Dec 3), 455–474/s (Dec 4)           | **470 / 476/s**                                  | 1.31–1.37 ms/req |
+| `saas` mixed (64 callers, skewed)       | 586 (Dec 3), 490–635 (Dec 4) settled/s     | **761 settled/s** (1,707 req/s total)            | 1.160 ms/req     |
+| Single org (`SKEW=20`, 16 / 64 callers) | 168–181 (Dec 3), 236–249 (Dec 4) settled/s | **252 / 247 settled/s**                          | 1.62–1.97 ms/req |
+
+**Cross-AZ (2.5 ms RTT, 1 ms commit delay) vs. baseline:**
+
+Collapsing 3–6 round trips to 1 round trip removes most of the cross-AZ throughput drop. Multi-org
+`reserve-settle` at 64 callers now matches same-AZ throughput on 2 Postgres cores.
+
+| Call                                  | Baseline (Dec 3, 2.5 ms RTT) | Current (Dec 9, 2.5 ms RTT)                     |
+| ------------------------------------- | ---------------------------- | ----------------------------------------------- |
+| `reserve` (1 caller)                  | 19.3 ms p50                  | **6.73–6.87 ms p50**                            |
+| `settle` (1 caller)                   | 10.4 ms p50                  | **6.45 ms p50**                                 |
+| `reserve-settle` (16 callers, skewed) | —                            | **1,377 settled/s** (5.22 / 5.14 ms p50)        |
+| `reserve-settle` (64 callers, skewed) | 540 settled/s                | **1,508 settled/s** (2.8×)                      |
+| `saas` mixed (64 callers, skewed)     | 413 settled/s                | **636 settled/s** (1.54×)                       |
+| `meters` (16 callers)                 | —                            | **4,433/s** (3.52 / 4.55 / 5.12 ms p50/p95/p99) |
+| `budget` / `budgets` (16 callers)     | —                            | **4,326 / 4,599/s** (3.70 / 3.37 ms p50)        |
+
+**Co-located / zero artificial delay (0 ms RTT, `commit_delay=0`):**
+
+With network delay and artificial commit delay disabled on the 1.5M-row container database, server
+CPU stays at **0.02–0.10 ms/request** (0.045 ms/request per replica at 3,123 reserve+settle req/s)
+and warm SQL execution time drops to **0.03–0.06 ms** for reads, **0.33 ms** for settlements, and
+**0.60 ms** for reservations:
+
+| Call (0 ms RTT, 0 µs commit delay)             | Throughput                    | Latency (p50 / p95 / p99)                                       |
+| ---------------------------------------------- | ----------------------------- | --------------------------------------------------------------- |
+| `meters` (1 / 16 callers)                      | 4,434 / 17,542 req/s          | 0.21 / 0.24 / 0.35 ms (1c); 0.88 / 1.11 / 2.24 ms (16c)         |
+| `budget` (1 / 16 callers)                      | 6,529 / 30,047 req/s          | 0.14 / 0.24 / 0.28 ms (1c); 0.33 / 0.67 / 1.78 ms (16c)         |
+| `budgets` (1 / 16 callers)                     | 1,755 / 5,664 req/s           | 0.56 / 0.73 / 0.87 ms (1c); 1.58 / 2.70 / 46.11 ms (16c)        |
+| `reserve` (1 / 4 / 16 callers, container disk) | 309 / 1,349 / 2,839 req/s     | 2.96 / 2.76 / 2.10 ms p50 (0.60 ms SQL exec + ~2.2 ms VM fsync) |
+| `reserve-settle` (16 callers, container disk)  | 1,562 settled/s (3,123 req/s) | 1.88 / 1.90 ms p50                                              |
+
+On fast local storage (NVMe/tmpfs, where WAL fsync takes ~0.15 ms rather than ~2.2 ms on Colima's
+virtual disk, 20 orgs, 10-connection pool), end-to-end warm reservations measure **0.58 ms p50 /
+0.65 ms p95 / 0.91 ms p99** at 1 caller (1,690/s) and **0.57 ms p50 / 0.77 ms p95 / 0.96 ms p99**
+at 4 callers (6,664/s), with warm settlements at **0.54 ms p50 / 0.69 ms p95** (4 callers).
+
+**Remaining bottlenecks.** On single-budget reads (`GET /budgets/{id}`), Postgres re-planned the
+array-parameterized query on most calls under `plan_cache_mode = auto` (0.22 ms plan vs. 0.04 ms
+exec at 1 ms RTT), though throughput still reached 7,251/s (30,047/s at 0 ms RTT). On writes,
+single-organization throughput remains bounded at ~250 settled reservations/sec by durable WAL
+flushes while holding org-wide budget spend rows, and 30-day spend reports remain the dominant CPU
+consumer in mixed workloads (~500–700 ms per report on 1.5M rows).
