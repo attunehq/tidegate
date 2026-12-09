@@ -1,0 +1,58 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH current AS (\n                 SELECT 1 FROM tenants WHERE id = $1 AND last_change = $2\n               ), caller AS (\n                 SELECT 1 FROM api_keys WHERE tenant_id = $1 AND hash = $3\n               ), anchored_ok AS (\n                 SELECT NOT EXISTS (\n                   SELECT 1 FROM budgets\n                   WHERE tenant_id = $1 AND id = ANY($4::text[]) AND first_charged_at IS NOT NULL\n                 ) AS ok\n               ), marks_ok AS (\n                 SELECT NOT EXISTS (\n                   SELECT 1\n                   FROM unnest($5::text[], $6::bigint[]) AS m (budget_id, due_marks)\n                   JOIN budgets b ON b.tenant_id = $1 AND b.id = m.budget_id\n                   WHERE b.due_marks <> m.due_marks\n                 ) AS ok\n               ), rows AS (\n                 SELECT w.ord, s.split, s.quantity::text AS quantity\n                 FROM current, caller, anchored_ok, marks_ok,\n                      unnest($7::text[], $8::bigint[]) WITH ORDINALITY\n                        AS w (budget_id, window_start, ord)\n                 JOIN spend s\n                   ON s.tenant_id = $1 AND s.budget_id = w.budget_id\n                  AND s.window_start = w.window_start\n                 WHERE anchored_ok.ok AND marks_ok.ok\n               )\n               SELECT EXISTS (SELECT 1 FROM current) AS \"current!\",\n                      EXISTS (SELECT 1 FROM caller) AS \"caller!\",\n                      (SELECT ok FROM anchored_ok) AS \"anchored_ok!\",\n                      (SELECT ok FROM marks_ok) AS \"marks_ok!\",\n                      coalesce((SELECT json_agg(json_build_object(\n                        'ord', ord, 'split', split, 'quantity', quantity\n                      )) FROM rows), '[]') AS \"spend!: Json<Vec<FastSpendRow>>\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "current!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "caller!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "anchored_ok!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "marks_ok!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "spend!: Json<Vec<FastSpendRow>>",
+        "type_info": "Json",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "Int8Array",
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "7d68b95b5a1d06ec61ce2741a0a3ff11ace1370a3650b0333f824f6f7596da43"
+}

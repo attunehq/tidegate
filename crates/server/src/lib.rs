@@ -36,6 +36,7 @@ use axum::Router;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Method, Uri};
 use axum::routing::{get, post};
+use axum::serve::ListenerExt as _;
 use snafu::{ResultExt, Snafu};
 use sqlx::PgPool;
 use tidegate_domain::config::LoadConfig;
@@ -403,7 +404,9 @@ pub async fn serve(
         // With each connection's address, which the load gate tells callers without a token
         // apart by.
         axum::serve(
-            listener,
+            listener.tap_io(|stream| match stream.set_nodelay(true) {
+                Ok(()) | Err(_) => {}
+            }),
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(async move {

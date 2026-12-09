@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH touched AS (\n                 UPDATE api_keys SET last_used_at = $4\n                 WHERE tenant_id = $1 AND hash = $2\n                   AND (last_used_at IS NULL OR last_used_at < $4 - $5::bigint)\n                 RETURNING last_used_at\n               ), caller AS (\n                 SELECT id, role, app_id, environment,\n                        coalesce((SELECT last_used_at FROM touched), last_used_at) AS last_used_at\n                 FROM api_keys\n                 WHERE tenant_id = $1 AND hash = $2\n               )\n               SELECT json_build_object(\n                 'key', (SELECT json_build_object(\n                   'id', id, 'role', role, 'app_id', app_id, 'environment', environment,\n                   'last_used_at', last_used_at\n                 ) FROM caller),\n                 'reservation', CASE WHEN EXISTS (SELECT 1 FROM caller) THEN (\n                   SELECT json_build_object(\n                     'app_id', r.app_id, 'environment', r.environment, 'labels', r.labels,\n                     'reserved_at', r.reserved_at, 'settled_at', r.settled_at,\n                     'lines', (\n                       SELECT coalesce(json_agg(json_build_object(\n                                'meter_id', l.meter_id, 'estimate', l.estimate, 'actual', l.actual\n                              ) ORDER BY l.meter_id), '[]')\n                       FROM reservation_lines l\n                       WHERE l.tenant_id = r.tenant_id AND l.reservation_id = r.id\n                     )\n                   )\n                   FROM reservations r WHERE r.tenant_id = $1 AND r.id = $3\n                 ) END,\n                 'snapshot', CASE WHEN EXISTS (SELECT 1 FROM caller) THEN json_build_object(\n                   'last_change', (SELECT last_change FROM tenants WHERE id = $1),\n                   'meters', ARRAY(SELECT id FROM meters WHERE tenant_id = $1 ORDER BY id),\n                   'prices', (\n                     SELECT coalesce(json_agg(json_build_object(\n                              'meter_id', meter_id, 'starts_at', starts_at,\n                              'microdollars', microdollars, 'units', units,\n                              'tier_meters', tier_meters, 'tier_from', tier_from,\n                              'tier_microdollars', tier_microdollars, 'tier_units', tier_units\n                            ) ORDER BY meter_id, starts_at), '[]')\n                     FROM tenant_prices WHERE tenant_id = $1\n                   ),\n                   'budgets', (\n                     SELECT coalesce(json_agg(json_build_object(\n                              'id', b.id, 'name', b.name, 'meter_id', b.meter_id,\n                              'meters', CASE WHEN b.meter_id IS NULL\n                                THEN ARRAY(SELECT bm.meter_id FROM budget_meters bm\n                                           WHERE bm.tenant_id = b.tenant_id AND bm.budget_id = b.id\n                                           ORDER BY bm.meter_id)\n                                ELSE ARRAY[b.meter_id] END,\n                              'limit_quantity', b.limit_quantity, 'app_id', b.app_id,\n                              'environment', b.environment, 'labels', b.labels,\n                              'split_by', b.split_by, 'window_length', b.window_length,\n                              'anchor', b.anchor, 'first_charged_at', b.first_charged_at,\n                              'status', b.status, 'due_marks', b.due_marks,\n                              'alerts', coalesce((SELECT json_agg(json_build_object(\n                                                    'kind', a.kind, 'percent', a.percent))\n                                                  FROM budget_alerts a\n                                                  WHERE a.tenant_id = b.tenant_id\n                                                    AND a.budget_id = b.id), '[]')\n                            ) ORDER BY b.id), '[]')\n                     FROM budgets b WHERE b.tenant_id = $1\n                   )\n                 ) END\n               ) AS \"cold!: Json<ColdReserveRow>\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "cold!: Json<ColdReserveRow>",
+        "type_info": "Json",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "43f12913e31f7f9eed4dd576403d3c803210326514c690dc5a52569225f5c7ae"
+}

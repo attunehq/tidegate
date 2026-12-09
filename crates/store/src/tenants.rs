@@ -51,9 +51,11 @@
 //! | remove_member of oneself | leave | | access | none: any caller the tenant identifies and admits |
 //! | alert_address, slack_channels | audit | | set_alert_address, remove_alert_address, start_slack_install, add_slack_channel, set_slack_channel_alerts, remove_slack_channel | members |
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use snafu::{ResultExt, Snafu};
@@ -88,11 +90,13 @@ use tidegate_domain::num::{GitHubId, Quantity, SafeInt, Timestamp};
 use tidegate_domain::policy::{Joining, SignInPolicy};
 use tidegate_domain::site::Origin;
 use tidegate_domain::slack::{Installed, SlackApp};
+use tokio::sync::oneshot;
 
 use crate::admission::{Admission, AdmitAll, BoxError, Call, Needs, Permit, StandInQuestion};
+use crate::cache::TenantCache;
 use crate::clock::Clock;
 use crate::extension::{Extension, ForPerson};
-use crate::ledger::{Invitation, Ledger, LedgerError, Passes};
+use crate::ledger::{FastBudgets, FastReserve, Invitation, Ledger, LedgerError, Passes};
 
 /// How long the runner waits to close a failed call's connection before it gives the call's
 /// permit back anyway, as sqlx bounds closing a connection dropped to be closed.
@@ -136,6 +140,151 @@ pub enum StoreError {
 /// What a tenant call answers: the failure, the tenant's refusal, or the operation's answer.
 pub type Called<T> = Result<Result<T, Refused>, StoreError>;
 
+/// Every Nth clean connection handoff returns through `PgPool` so sqlx still enforces
+/// `max_lifetime` and `after_release` checks on long-lived connections.
+const HANDOFF_LIFETIME_STRIDE: u64 = 256;
+
+/// Direct clean-connection handoff and brief reuse shelf for tenant calls, avoiding sqlx's
+/// background `ping()` round trip on every release under active traffic. Connections sit on the
+/// shelf for at most ~20 ms of idleness before a lightweight reaper returns them to `PgPool`, and
+/// every [`HANDOFF_LIFETIME_STRIDE`]th cycle returns through `PgPool` directly so `max_lifetime`
+/// and health checks still apply.
+#[derive(Debug, Default)]
+struct Handoff {
+    waiting: AtomicUsize,
+    state: Mutex<HandoffState>,
+    cycles: AtomicU64,
+    tick: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct HandoffState {
+    waiters: VecDeque<oneshot::Sender<PoolConnection<Postgres>>>,
+    /// Recently returned clean connections `(conn, born_tick)` awaiting immediate reuse.
+    ready: VecDeque<(PoolConnection<Postgres>, u64)>,
+    reaper_running: bool,
+}
+
+impl Handoff {
+    /// Pops the most recently returned clean connection if one is available.
+    fn take_ready(&self) -> Option<PoolConnection<Postgres>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.ready.pop_back().map(|(conn, _)| conn)
+    }
+
+    /// Registers a waiter for a handed-off connection.
+    fn register(&self) -> (WaiterGuard<'_>, oneshot::Receiver<PoolConnection<Postgres>>) {
+        let (tx, rx) = oneshot::channel();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.waiters.push_back(tx);
+        self.waiting.fetch_add(1, Ordering::Release);
+        drop(state);
+        (WaiterGuard(self), rx)
+    }
+
+    /// Hands `conn` directly to the oldest live waiter, or places it on the brief reuse shelf if
+    /// the pool has more than two connections; returns `Err(conn)` when the connection should
+    /// return through `PgPool` instead.
+    fn release_clean(
+        self: &Arc<Self>,
+        mut conn: PoolConnection<Postgres>,
+        pool: &PgPool,
+    ) -> Result<(), PoolConnection<Postgres>> {
+        if self
+            .cycles
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(HANDOFF_LIFETIME_STRIDE)
+        {
+            return Err(conn);
+        }
+        if self.waiting.load(Ordering::Acquire) > 0 {
+            loop {
+                let next = {
+                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.waiters.pop_front()
+                };
+                let Some(tx) = next else {
+                    break;
+                };
+                match tx.send(conn) {
+                    Ok(()) => return Ok(()),
+                    Err(returned) => conn = returned,
+                }
+            }
+        }
+        if pool.options().get_max_connections() <= 2 || pool.is_closed() {
+            return Err(conn);
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Err(conn);
+        };
+        let born = self.tick.load(Ordering::Relaxed);
+        let spawn_reaper = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.ready.push_back((conn, born));
+            if state.reaper_running {
+                false
+            } else {
+                state.reaper_running = true;
+                true
+            }
+        };
+        if spawn_reaper {
+            let handoff = Arc::clone(self);
+            let pool = pool.clone();
+            runtime.spawn(async move {
+                handoff.reap(pool).await;
+            });
+        }
+        Ok(())
+    }
+
+    /// Periodically returns idle shelved connections (or all connections when `pool` closes) back
+    /// to `PgPool`, exiting as soon as the shelf is empty.
+    async fn reap(self: Arc<Self>, pool: PgPool) {
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let now_tick = self.tick.fetch_add(1, Ordering::Relaxed) + 1;
+            let closed = pool.is_closed();
+            let mut expired = Vec::new();
+            let empty = {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if closed {
+                    expired.extend(state.ready.drain(..).map(|(conn, _)| conn));
+                } else {
+                    while state
+                        .ready
+                        .front()
+                        .is_some_and(|(_, born)| now_tick.saturating_sub(*born) >= 2)
+                    {
+                        if let Some((conn, _)) = state.ready.pop_front() {
+                            expired.push(conn);
+                        }
+                    }
+                }
+                let empty = state.ready.is_empty();
+                if empty {
+                    state.reaper_running = false;
+                }
+                empty
+            };
+            drop(expired);
+            if empty {
+                break;
+            }
+        }
+    }
+}
+
+/// Decrements [`Handoff::waiting`] when a waiting call either receives a connection or is dropped.
+struct WaiterGuard<'a>(&'a Handoff);
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Every tenant, by its id: an organization's.
 #[derive(Clone, Debug)]
 pub struct Tenants {
@@ -149,6 +298,10 @@ pub struct Tenants {
     /// then posted to the Slack channels that get them, linking to it
     /// ([`Ledger::posting_to_slack`]).
     slack: Option<Origin>,
+    /// Per-replica verified cache of API key metadata and tenant configuration snapshots.
+    cache: Arc<TenantCache>,
+    /// Direct clean-connection handoff when the pool is saturated.
+    handoff: Arc<Handoff>,
 }
 
 impl Tenants {
@@ -165,6 +318,8 @@ impl Tenants {
             admission: Arc::new(AdmitAll),
             spend_timeout,
             slack: None,
+            cache: Arc::new(TenantCache::default()),
+            handoff: Arc::new(Handoff::default()),
         }
     }
 
@@ -212,34 +367,55 @@ enum Shape {
     Change,
 }
 
+/// Result of checking the per-replica API key cache for a call needing capability `C`.
+enum CachedGrant<'a, C: Capability> {
+    /// Key was cached, not due for `last_used_at` refresh, authorized for `C`, and admitted.
+    Granted(&'a KeyHash, Grant<C>),
+    /// Key was cached and authorized for `C`, and admission refused the call.
+    Refused(Refused),
+    /// Caller is not a cached key, needs a `last_used_at` refresh, or lacks `C` (fall back to
+    /// Postgres so unknown/revoked keys still receive `401` and refused keys still update
+    /// `last_used_at`).
+    Miss,
+}
+
 /// A call's connection and the permit admission put in its slot, which go back together: the
 /// permit only once the connection is back in the pool or closed, whether the call returns or is
 /// dropped before it does (as when its client goes away).
-struct Held {
+struct Held<'t> {
     /// The connection, until it is given back.
     connection: Option<PoolConnection<Postgres>>,
     /// The permit, if admission gave one.
     permit: Option<Permit>,
+    /// The pool this connection belongs to (checked before direct handoff).
+    pool: &'t PgPool,
+    /// Direct handoff queue and brief reuse shelf for busy pools when no deployment permit must
+    /// wait on `return_to_pool`.
+    handoff: &'t Arc<Handoff>,
 }
 
-impl Held {
+impl Held<'_> {
     /// Gives the connection back, closing it if `failed`, and drops the permit once it is back.
-    /// sqlx gives a dropped connection back in a task of its own, after a round trip to test it,
-    /// so dropping the permit beside it would free the slot while the connection is still out.
-    /// With a permit, this gives the connection back itself instead, in a task that drops the
-    /// permit only once the connection is in the pool or closed; the caller doesn't wait.
-    /// (`return_to_pool` is the future sqlx's own drop runs; it is public, though hidden from
-    /// its documentation.)
+    ///
+    /// When the call succeeded cleanly and holds no deployment-provided permit value (`AdmitAll` /
+    /// `Permit::none`), a clean connection can be handed directly to a waiting tenant call or held
+    /// briefly for immediate reuse without waiting on sqlx's background `ping()` round trip.
     fn release(&mut self, failed: bool) {
         let Some(mut connection) = self.connection.take() else {
             return;
         };
-        let Some(permit) = self.permit.take() else {
+        let permit = self.permit.take();
+        let has_held = permit.as_ref().is_some_and(Permit::has_held);
+        if !has_held {
             if failed {
                 connection.close_on_drop();
+            } else if !self.pool.is_closed()
+                && let Err(returned) = self.handoff.release_clean(connection, self.pool)
+            {
+                drop(returned);
             }
             return;
-        };
+        }
         let returning: Pin<Box<dyn Future<Output = ()> + Send>> = if failed {
             Box::pin(async move {
                 // As sqlx closes a connection dropped to be closed: bounded, so one that hangs
@@ -262,7 +438,7 @@ impl Held {
     }
 }
 
-impl Drop for Held {
+impl Drop for Held<'_> {
     /// Gives back what a call dropped before it returned still holds. Such a call may have
     /// stopped mid-statement or mid-transaction, so its connection is closed, as a failed call's
     /// is, rather than tested and reused.
@@ -287,6 +463,27 @@ impl Tenant<'_> {
             .posting_to_slack(self.tenants.slack.clone())
     }
 
+    /// Acquires a database connection, preferring a recently returned clean connection or an
+    /// already-idle pool connection, then letting `pool.acquire()` grow the pool up to
+    /// `max_connections` before racing direct handoff against `pool.acquire()` at saturation.
+    async fn acquire_connection(&self) -> Result<PoolConnection<Postgres>, StoreError> {
+        if let Some(connection) = self.tenants.handoff.take_ready() {
+            return Ok(connection);
+        }
+        if let Some(connection) = self.tenants.pool.try_acquire() {
+            return Ok(connection);
+        }
+        if self.tenants.pool.size() < self.tenants.pool.options().get_max_connections() {
+            return self.tenants.pool.acquire().await.context(AcquireSnafu);
+        }
+        let (_guard, rx) = self.tenants.handoff.register();
+        tokio::select! {
+            biased;
+            Ok(connection) = rx => Ok(connection),
+            acquired = self.tenants.pool.acquire() => acquired.context(AcquireSnafu),
+        }
+    }
+
     /// Runs `call` with its connection, closing the connection rather than returning it to the
     /// pool if the call failed, since it may be broken or mid-transaction. The call's moment is
     /// the clock's now once it has its connection. The permit admission puts in the call's slot
@@ -303,14 +500,68 @@ impl Tenant<'_> {
         let mut held = Held {
             connection: None,
             permit: None,
+            pool: &self.tenants.pool,
+            handoff: &self.tenants.handoff,
         };
-        let connection = held
-            .connection
-            .insert(self.tenants.pool.acquire().await.context(AcquireSnafu)?);
+        let connection = held.connection.insert(self.acquire_connection().await?);
         let now = self.tenants.clock.now();
         let answer = call(connection, now, &mut held.permit).await;
         held.release(answer.is_err());
         answer
+    }
+
+    /// Finds `caller` in Postgres, updating the per-replica key cache for API keys.
+    async fn find_caller(
+        &self,
+        ledger: &mut Ledger<'_>,
+        caller: &Caller,
+    ) -> Result<Found, LedgerError> {
+        match caller {
+            Caller::Key(hash) => {
+                let found = ledger.use_key_record(hash).await?;
+                match &found {
+                    Some((used, last_used_at)) => {
+                        self.tenants
+                            .cache
+                            .put_key(&self.tenant, hash, used.clone(), *last_used_at);
+                    }
+                    None => self.tenants.cache.evict_key(&self.tenant, hash),
+                }
+                Ok(Found::Key(found.map(|(used, _)| used)))
+            }
+            Caller::Person { person, .. } => {
+                ledger.membership(person, false).await.map(Found::Person)
+            }
+        }
+    }
+
+    /// Attempts to authorize and admit an API key caller from the per-replica key cache without a
+    /// standalone `use_key` round trip.
+    fn cached_key_grant<'a, C: Capability>(
+        &self,
+        caller: &'a Caller,
+        now: Timestamp,
+        permit: &mut Option<Permit>,
+    ) -> CachedGrant<'a, C> {
+        let Caller::Key(hash) = caller else {
+            return CachedGrant::Miss;
+        };
+        let Some(cached) = self.tenants.cache.get_key(&self.tenant, hash) else {
+            return CachedGrant::Miss;
+        };
+        if cached.needs_touch(now) {
+            return CachedGrant::Miss;
+        }
+        let Ok(identity) = identify(caller, Found::Key(Some(cached.used.clone()))) else {
+            return CachedGrant::Miss;
+        };
+        let Ok(grant) = identity.grant::<C>() else {
+            return CachedGrant::Miss;
+        };
+        match self.admit(caller, &identity, Needs::Capability(C::KIND), now, permit) {
+            Ok(()) => CachedGrant::Granted(hash, grant),
+            Err(refused) => CachedGrant::Refused(refused),
+        }
     }
 
     /// Who the caller is, from what the tenant found of them: for a person who isn't a member,
@@ -463,7 +714,10 @@ impl Tenant<'_> {
     ) -> Called<T> {
         self.with_connection(async |connection, now, permit| {
             let mut ledger = self.ledger(connection, now);
-            let found = ledger.find_caller(caller).await.context(LedgerSnafu)?;
+            let found = self
+                .find_caller(&mut ledger, caller)
+                .await
+                .context(LedgerSnafu)?;
             let entered = self
                 .enter::<C>(
                     &mut ledger,
@@ -477,6 +731,57 @@ impl Tenant<'_> {
                 .await?;
             match entered {
                 Ok(grant) => call(&mut ledger, &grant).await.context(LedgerSnafu),
+                Err(refused) => Ok(Err(refused)),
+            }
+        })
+        .await
+    }
+
+    /// Runs a single-statement `Read` call, taking a 1-RTT key-verified fast path when `caller` is
+    /// a cached API key not due for a `last_used_at` refresh.
+    async fn run_read_key_fast<T>(
+        &self,
+        caller: &Caller,
+        fast: impl AsyncFnOnce(
+            &mut Ledger<'_>,
+            &Grant<Read>,
+            &KeyHash,
+        ) -> Result<Option<T>, LedgerError>,
+        slow: impl AsyncFnOnce(&mut Ledger<'_>, &Grant<Read>) -> Result<T, LedgerError>,
+    ) -> Called<T> {
+        self.with_connection(async |connection, now, permit| {
+            let mut ledger = self.ledger(connection, now);
+            match self.cached_key_grant::<Read>(caller, now, permit) {
+                CachedGrant::Granted(hash, grant) => {
+                    return if let Some(answer) =
+                        fast(&mut ledger, &grant, hash).await.context(LedgerSnafu)?
+                    {
+                        Ok(Ok(answer))
+                    } else {
+                        self.tenants.cache.evict_key(&self.tenant, hash);
+                        Ok(Err(Refused::Unauthenticated))
+                    };
+                }
+                CachedGrant::Refused(refused) => return Ok(Err(refused)),
+                CachedGrant::Miss => {}
+            }
+            let found = self
+                .find_caller(&mut ledger, caller)
+                .await
+                .context(LedgerSnafu)?;
+            let entered = self
+                .enter::<Read>(
+                    &mut ledger,
+                    caller,
+                    found,
+                    false,
+                    None,
+                    Shape::Outside,
+                    permit,
+                )
+                .await?;
+            match entered {
+                Ok(grant) => slow(&mut ledger, &grant).await.map(Ok).context(LedgerSnafu),
                 Err(refused) => Ok(Err(refused)),
             }
         })
@@ -508,7 +813,10 @@ impl Tenant<'_> {
     ) -> Called<T> {
         self.with_connection(async |connection, now, permit| {
             let mut ledger = self.ledger(&mut *connection, now);
-            let found = ledger.find_caller(caller).await.context(LedgerSnafu)?;
+            let found = self
+                .find_caller(&mut ledger, caller)
+                .await
+                .context(LedgerSnafu)?;
             let entered = self
                 .enter::<C>(
                     &mut ledger,
@@ -623,12 +931,14 @@ impl Tenant<'_> {
             // A key is found, and its use recorded, before the transaction, so its row is held no
             // longer than that statement; a key's revocation is not ordered against the change.
             let key_found = match caller {
-                Caller::Key(_) => Some(
-                    self.ledger(&mut *connection, now)
-                        .find_caller(caller)
-                        .await
-                        .context(LedgerSnafu)?,
-                ),
+                Caller::Key(_) => {
+                    let mut ledger = self.ledger(&mut *connection, now);
+                    Some(
+                        self.find_caller(&mut ledger, caller)
+                            .await
+                            .context(LedgerSnafu)?,
+                    )
+                }
                 Caller::Person { .. } => None,
             };
             let mut transaction = connection.begin().await.context(TransactionSnafu {
@@ -667,6 +977,7 @@ impl Tenant<'_> {
                         transaction.commit().await.context(TransactionSnafu {
                             doing: "committing a change",
                         })?;
+                        self.tenants.cache.invalidate_tenant(&self.tenant);
                         let mut ledger = self.ledger(connection, now);
                         return Ok(Ok(Ok(after(&mut ledger, answer).await?)));
                     }
@@ -782,6 +1093,7 @@ impl Tenant<'_> {
                     transaction.commit().await.context(TransactionSnafu {
                         doing: "committing a change",
                     })?;
+                    self.tenants.cache.invalidate_tenant(&self.tenant);
                     Ok(Ok(Ok(answer)))
                 }
                 Err(declined) => {
@@ -828,6 +1140,7 @@ impl Tenant<'_> {
                     transaction.commit().await.context(TransactionSnafu {
                         doing: "committing a change",
                     })?;
+                    self.tenants.cache.invalidate_tenant(&self.tenant);
                     Ok(Ok(answer))
                 }
                 Err(declined) => {
@@ -842,9 +1155,11 @@ impl Tenant<'_> {
     }
     /// The tenant's apps. Needs read.
     pub async fn apps(&self, caller: &Caller) -> Called<Vec<AppDefinition>> {
-        self.run(caller, async |ledger, grant: &Grant<Read>| {
-            ledger.apps(grant).await
-        })
+        self.run_read_key_fast(
+            caller,
+            async |ledger, grant, key| ledger.apps_for_key(grant, key).await,
+            async |ledger, grant| ledger.apps(grant).await,
+        )
         .await
     }
 
@@ -874,17 +1189,21 @@ impl Tenant<'_> {
 
     /// The tenant's environments. Needs read.
     pub async fn environments(&self, caller: &Caller) -> Called<Vec<EnvironmentId>> {
-        self.run(caller, async |ledger, grant: &Grant<Read>| {
-            ledger.environments(grant).await
-        })
+        self.run_read_key_fast(
+            caller,
+            async |ledger, grant, key| ledger.environments_for_key(grant, key).await,
+            async |ledger, grant| ledger.environments(grant).await,
+        )
         .await
     }
 
     /// The tenant's meters. Needs read.
     pub async fn meters(&self, caller: &Caller) -> Called<Vec<MeterDefinition>> {
-        self.run(caller, async |ledger, grant: &Grant<Read>| {
-            ledger.meters(grant).await
-        })
+        self.run_read_key_fast(
+            caller,
+            async |ledger, grant, key| ledger.meters_for_key(grant, key).await,
+            async |ledger, grant| ledger.meters(grant).await,
+        )
         .await
     }
 
@@ -918,9 +1237,11 @@ impl Tenant<'_> {
 
     /// Every price. Needs read.
     pub async fn prices(&self, caller: &Caller) -> Called<Vec<EffectivePrice>> {
-        self.run(caller, async |ledger, grant: &Grant<Read>| {
-            ledger.prices(grant).await
-        })
+        self.run_read_key_fast(
+            caller,
+            async |ledger, grant, key| ledger.prices_for_key(grant, key).await,
+            async |ledger, grant| ledger.prices(grant).await,
+        )
         .await
     }
 
@@ -973,10 +1294,140 @@ impl Tenant<'_> {
         .await
     }
 
+    /// Runs a read-only `REPEATABLE READ` transaction on an already-authorized connection.
+    async fn read_authorized<C: Capability, T>(
+        &self,
+        connection: &mut PgConnection,
+        now: Timestamp,
+        grant: &Grant<C>,
+        call: impl AsyncFnOnce(&mut Ledger<'_>, &Grant<C>) -> Result<T, LedgerError>,
+    ) -> Result<T, StoreError> {
+        let mut transaction = connection
+            .begin_with("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")
+            .await
+            .context(TransactionSnafu {
+                doing: "beginning a read",
+            })?;
+        let answer = call(&mut self.ledger(&mut transaction, now), grant)
+            .await
+            .context(LedgerSnafu)?;
+        transaction.commit().await.context(TransactionSnafu {
+            doing: "ending a read",
+        })?;
+        Ok(answer)
+    }
+
+    /// Attempts the 1-statement cached budget state read for a key caller already admitted via
+    /// [`Self::cached_key_grant`], populating the tenant snapshot on a cold miss. Returns `None`
+    /// when the caller must fall back to a `REPEATABLE READ` snapshot (and a boolean saying
+    /// whether the key was already verified in Postgres).
+    async fn try_budgets_fast(
+        &self,
+        ledger: &mut Ledger<'_>,
+        grant: &Grant<Read>,
+        key: &KeyHash,
+        only: Option<&BudgetId>,
+    ) -> Result<Result<Option<Vec<BudgetState>>, (Refused, bool)>, StoreError> {
+        let snapshot = match self.tenants.cache.get_tenant(&self.tenant) {
+            Some(snapshot) => snapshot,
+            None => match ledger.load_tenant_snapshot().await.context(LedgerSnafu)? {
+                Some(snapshot) => {
+                    self.tenants
+                        .cache
+                        .put_tenant(&self.tenant, Arc::clone(&snapshot));
+                    snapshot
+                }
+                None => return Ok(Ok(None)),
+            },
+        };
+        match ledger
+            .budgets_fast_for_key(grant, key, &snapshot, only)
+            .await
+            .context(LedgerSnafu)?
+        {
+            FastBudgets::Hit(states) => Ok(Ok(Some(states))),
+            FastBudgets::Unauthenticated => {
+                self.tenants.cache.evict_key(&self.tenant, key);
+                Ok(Err((Refused::Unauthenticated, true)))
+            }
+            FastBudgets::Stale => {
+                self.tenants.cache.invalidate_tenant(&self.tenant);
+                Ok(Err((Refused::Forbidden, false)))
+            }
+            FastBudgets::Fallback => Ok(Ok(None)),
+        }
+    }
+
     /// Every budget's state. Needs read.
     pub async fn budgets(&self, caller: &Caller) -> Called<Vec<BudgetState>> {
-        self.read(caller, async |ledger, grant: &Grant<Read>| {
-            ledger.budgets(grant).await
+        self.with_connection(async |connection, now, permit| {
+            match self.cached_key_grant::<Read>(caller, now, permit) {
+                CachedGrant::Granted(hash, grant) => {
+                    let fast = {
+                        let mut ledger = self.ledger(&mut *connection, now);
+                        self.try_budgets_fast(&mut ledger, &grant, hash, None)
+                            .await?
+                    };
+                    match fast {
+                        Ok(Some(states)) => return Ok(Ok(states)),
+                        Err((refused, true)) => return Ok(Err(refused)),
+                        Err((_, false)) => {
+                            // Key was verified in Postgres; snapshot was stale.
+                            return self
+                                .read_authorized(connection, now, &grant, async |ledger, grant| {
+                                    ledger.budgets(grant).await
+                                })
+                                .await
+                                .map(Ok);
+                        }
+                        Ok(None) => {
+                            // Key was not verified yet; confirm before reading.
+                            let mut ledger = self.ledger(&mut *connection, now);
+                            if matches!(
+                                self.find_caller(&mut ledger, caller)
+                                    .await
+                                    .context(LedgerSnafu)?,
+                                Found::Key(None)
+                            ) {
+                                return Ok(Err(Refused::Unauthenticated));
+                            }
+                            return self
+                                .read_authorized(connection, now, &grant, async |ledger, grant| {
+                                    ledger.budgets(grant).await
+                                })
+                                .await
+                                .map(Ok);
+                        }
+                    }
+                }
+                CachedGrant::Refused(refused) => return Ok(Err(refused)),
+                CachedGrant::Miss => {}
+            }
+            let mut ledger = self.ledger(&mut *connection, now);
+            let found = self
+                .find_caller(&mut ledger, caller)
+                .await
+                .context(LedgerSnafu)?;
+            let entered = self
+                .enter::<Read>(
+                    &mut ledger,
+                    caller,
+                    found,
+                    false,
+                    None,
+                    Shape::Outside,
+                    permit,
+                )
+                .await?;
+            let grant = match entered {
+                Ok(grant) => grant,
+                Err(refused) => return Ok(Err(refused)),
+            };
+            self.read_authorized(connection, now, &grant, async |ledger, grant| {
+                ledger.budgets(grant).await
+            })
+            .await
+            .map(Ok)
         })
         .await
     }
@@ -987,8 +1438,76 @@ impl Tenant<'_> {
         caller: &Caller,
         id: &BudgetId,
     ) -> Called<Result<BudgetState, BudgetError>> {
-        self.read(caller, async |ledger, grant: &Grant<Read>| {
-            ledger.budget(grant, id).await
+        self.with_connection(async |connection, now, permit| {
+            match self.cached_key_grant::<Read>(caller, now, permit) {
+                CachedGrant::Granted(hash, grant) => {
+                    let fast = {
+                        let mut ledger = self.ledger(&mut *connection, now);
+                        self.try_budgets_fast(&mut ledger, &grant, hash, Some(id))
+                            .await?
+                    };
+                    match fast {
+                        Ok(Some(mut states)) => {
+                            if let Some(state) = states.pop() {
+                                return Ok(Ok(Ok(state)));
+                            }
+                        }
+                        Err((refused, true)) => return Ok(Err(refused)),
+                        Err((_, false)) => {
+                            return self
+                                .read_authorized(connection, now, &grant, async |ledger, grant| {
+                                    ledger.budget(grant, id).await
+                                })
+                                .await
+                                .map(Ok);
+                        }
+                        Ok(None) => {
+                            let mut ledger = self.ledger(&mut *connection, now);
+                            if matches!(
+                                self.find_caller(&mut ledger, caller)
+                                    .await
+                                    .context(LedgerSnafu)?,
+                                Found::Key(None)
+                            ) {
+                                return Ok(Err(Refused::Unauthenticated));
+                            }
+                            return self
+                                .read_authorized(connection, now, &grant, async |ledger, grant| {
+                                    ledger.budget(grant, id).await
+                                })
+                                .await
+                                .map(Ok);
+                        }
+                    }
+                }
+                CachedGrant::Refused(refused) => return Ok(Err(refused)),
+                CachedGrant::Miss => {}
+            }
+            let mut ledger = self.ledger(&mut *connection, now);
+            let found = self
+                .find_caller(&mut ledger, caller)
+                .await
+                .context(LedgerSnafu)?;
+            let entered = self
+                .enter::<Read>(
+                    &mut ledger,
+                    caller,
+                    found,
+                    false,
+                    None,
+                    Shape::Outside,
+                    permit,
+                )
+                .await?;
+            let grant = match entered {
+                Ok(grant) => grant,
+                Err(refused) => return Ok(Err(refused)),
+            };
+            self.read_authorized(connection, now, &grant, async |ledger, grant| {
+                ledger.budget(grant, id).await
+            })
+            .await
+            .map(Ok)
         })
         .await
     }
@@ -1078,18 +1597,140 @@ impl Tenant<'_> {
         .await
     }
 
+    /// Runs the authoritative reservation path after a cached fast-path fallback, evicting the
+    /// key if revoked or invalidating the tenant snapshot if configuration or anchoring changed.
+    async fn reserve_fallback(
+        &self,
+        ledger: &mut Ledger<'_>,
+        grant: &Grant<Spend>,
+        key: &KeyHash,
+        request: &ReserveRequest,
+        cached_last_change: Option<i64>,
+    ) -> Result<Result<Result<Reservation, ReserveError>, Refused>, StoreError> {
+        let (answer, last_change) = ledger
+            .reserve_with_change(grant, key, request)
+            .await
+            .context(LedgerSnafu)?;
+        if matches!(answer, Err(Refused::Unauthenticated)) {
+            self.tenants.cache.evict_key(&self.tenant, key);
+        } else if cached_last_change.is_some_and(|seen| seen != last_change)
+            || matches!(answer, Ok(Ok(_)))
+        {
+            self.tenants.cache.invalidate_tenant(&self.tenant);
+        }
+        Ok(answer)
+    }
+
     /// Reserves. Needs spend.
     pub async fn reserve(
         &self,
         caller: &Caller,
         request: &ReserveRequest,
     ) -> Called<Result<Reservation, ReserveError>> {
-        self.run_refusable(caller, async |ledger, grant: &Grant<Spend>| {
-            // Only a key may spend, so a grant to spend is a key's.
-            let Caller::Key(key) = caller else {
-                return Ok(Err(Refused::Forbidden));
+        let Caller::Key(key) = caller else {
+            return self
+                .run_refusable(caller, async |_, _: &Grant<Spend>| {
+                    Ok(Err(Refused::Forbidden))
+                })
+                .await;
+        };
+        self.with_connection(async |connection, now, permit| {
+            let mut ledger = self.ledger(connection, now);
+            match self.cached_key_grant::<Spend>(caller, now, permit) {
+                CachedGrant::Granted(hash, grant) => {
+                    let snapshot = if let Some(snapshot) =
+                        self.tenants.cache.get_tenant(&self.tenant)
+                    {
+                        Some(snapshot)
+                    } else {
+                        let loaded = ledger.load_tenant_snapshot().await.context(LedgerSnafu)?;
+                        if let Some(snapshot) = &loaded {
+                            self.tenants
+                                .cache
+                                .put_tenant(&self.tenant, Arc::clone(snapshot));
+                        }
+                        loaded
+                    };
+                    if let Some(snapshot) = snapshot {
+                        if let FastReserve::Granted(reservation) = ledger
+                            .reserve_cached(&grant, hash, request, &snapshot)
+                            .await
+                            .context(LedgerSnafu)?
+                        {
+                            return Ok(Ok(Ok(reservation)));
+                        }
+                        return self
+                            .reserve_fallback(
+                                &mut ledger,
+                                &grant,
+                                hash,
+                                request,
+                                Some(snapshot.last_change),
+                            )
+                            .await;
+                    }
+                    return self
+                        .reserve_fallback(&mut ledger, &grant, hash, request, None)
+                        .await;
+                }
+                CachedGrant::Refused(refused) => return Ok(Err(refused)),
+                CachedGrant::Miss => {}
+            }
+            let cold = ledger
+                .cold_reserve_load(key, &request.id)
+                .await
+                .context(LedgerSnafu)?;
+            match &cold.key {
+                Some((used, last_used_at)) => {
+                    self.tenants
+                        .cache
+                        .put_key(&self.tenant, key, used.clone(), *last_used_at);
+                }
+                None => self.tenants.cache.evict_key(&self.tenant, key),
+            }
+            if let Some(snapshot) = &cold.snapshot {
+                self.tenants
+                    .cache
+                    .put_tenant(&self.tenant, Arc::clone(snapshot));
+            }
+            let entered = self
+                .enter::<Spend>(
+                    &mut ledger,
+                    caller,
+                    Found::Key(cold.key.map(|(used, _)| used)),
+                    false,
+                    None,
+                    Shape::Outside,
+                    permit,
+                )
+                .await?;
+            let grant = match entered {
+                Ok(grant) => grant,
+                Err(refused) => return Ok(Err(refused)),
             };
-            ledger.reserve(grant, key, request).await
+            if let Some(existing) = cold.reservation {
+                return Ok(Ok(Ledger::replay_stored(&existing, &grant, request)));
+            }
+            if let Some(snapshot) = cold.snapshot {
+                if let FastReserve::Granted(reservation) = ledger
+                    .reserve_cached(&grant, key, request, &snapshot)
+                    .await
+                    .context(LedgerSnafu)?
+                {
+                    return Ok(Ok(Ok(reservation)));
+                }
+                return self
+                    .reserve_fallback(
+                        &mut ledger,
+                        &grant,
+                        key,
+                        request,
+                        Some(snapshot.last_change),
+                    )
+                    .await;
+            }
+            self.reserve_fallback(&mut ledger, &grant, key, request, None)
+                .await
         })
         .await
     }
@@ -1100,12 +1741,57 @@ impl Tenant<'_> {
         caller: &Caller,
         request: &SettleRequest,
     ) -> Called<Result<Settlement, SettleError>> {
-        self.run_refusable(caller, async |ledger, grant: &Grant<Spend>| {
-            // Only a key may spend, so a grant to spend is a key's.
-            let Caller::Key(key) = caller else {
-                return Ok(Err(Refused::Forbidden));
-            };
-            ledger.settle(grant, key, request).await
+        let Caller::Key(key) = caller else {
+            return self
+                .run_refusable(caller, async |_, _: &Grant<Spend>| {
+                    Ok(Err(Refused::Forbidden))
+                })
+                .await;
+        };
+        self.with_connection(async |connection, now, permit| {
+            let mut ledger = self.ledger(connection, now);
+            match self.cached_key_grant::<Spend>(caller, now, permit) {
+                CachedGrant::Granted(hash, grant) => {
+                    let answer = ledger
+                        .settle(&grant, hash, request)
+                        .await
+                        .context(LedgerSnafu)?;
+                    if matches!(answer, Err(Refused::Unauthenticated)) {
+                        self.tenants.cache.evict_key(&self.tenant, hash);
+                    }
+                    return Ok(answer);
+                }
+                CachedGrant::Refused(refused) => return Ok(Err(refused)),
+                CachedGrant::Miss => {}
+            }
+            let found = self
+                .find_caller(&mut ledger, caller)
+                .await
+                .context(LedgerSnafu)?;
+            let entered = self
+                .enter::<Spend>(
+                    &mut ledger,
+                    caller,
+                    found,
+                    false,
+                    None,
+                    Shape::Outside,
+                    permit,
+                )
+                .await?;
+            match entered {
+                Ok(grant) => {
+                    let answer = ledger
+                        .settle(&grant, key, request)
+                        .await
+                        .context(LedgerSnafu)?;
+                    if matches!(answer, Err(Refused::Unauthenticated)) {
+                        self.tenants.cache.evict_key(&self.tenant, key);
+                    }
+                    Ok(answer)
+                }
+                Err(refused) => Ok(Err(refused)),
+            }
         })
         .await
     }
@@ -1123,11 +1809,20 @@ impl Tenant<'_> {
 
     /// Where the tenant's kept spend starts. Needs read.
     pub async fn retention(&self, caller: &Caller) -> Called<Retention> {
-        self.run(caller, async |ledger, _grant: &Grant<Read>| {
-            Ok(Retention {
-                kept_since: ledger.kept_since().await?,
-            })
-        })
+        self.run_read_key_fast(
+            caller,
+            async |ledger, grant, key| {
+                Ok(ledger
+                    .retention_for_key(grant, key)
+                    .await?
+                    .map(|kept_since| Retention { kept_since }))
+            },
+            async |ledger, _grant| {
+                Ok(Retention {
+                    kept_since: ledger.kept_since().await?,
+                })
+            },
+        )
         .await
     }
 
@@ -1162,12 +1857,17 @@ impl Tenant<'_> {
         caller: &Caller,
         id: &KeyId,
     ) -> Called<Result<(), RevokeKeyError>> {
-        self.change(
-            caller,
-            Share::Locked,
-            async |ledger, grant: &Grant<Keys>| ledger.revoke_key(grant, id).await,
-        )
-        .await
+        let answer = self
+            .change(
+                caller,
+                Share::Locked,
+                async |ledger, grant: &Grant<Keys>| ledger.revoke_key(grant, id).await,
+            )
+            .await?;
+        if matches!(answer, Ok(Ok(()))) {
+            self.tenants.cache.evict_tenant_keys(&self.tenant);
+        }
+        Ok(answer)
     }
 
     /// The organization's GitHub connections. Needs audit.
@@ -1229,12 +1929,19 @@ impl Tenant<'_> {
         caller: &Caller,
         installation: GitHubId,
     ) -> Called<Result<(), DisconnectGitHubError>> {
-        self.change(
-            caller,
-            Share::Locked,
-            async |ledger, grant: &Grant<Keys>| ledger.disconnect_github(grant, installation).await,
-        )
-        .await
+        let answer = self
+            .change(
+                caller,
+                Share::Locked,
+                async |ledger, grant: &Grant<Keys>| {
+                    ledger.disconnect_github(grant, installation).await
+                },
+            )
+            .await?;
+        if matches!(answer, Ok(Ok(()))) {
+            self.tenants.cache.evict_tenant_keys(&self.tenant);
+        }
+        Ok(answer)
     }
 
     /// A page of the change history, newest first, from before `before` if given. Needs audit.
@@ -1519,7 +2226,10 @@ impl Tenant<'_> {
     pub async fn access(&self, caller: &Caller) -> Called<Access> {
         self.with_connection(async |connection, now, permit| {
             let mut ledger = self.ledger(connection, now);
-            let found = ledger.find_caller(caller).await.context(LedgerSnafu)?;
+            let found = self
+                .find_caller(&mut ledger, caller)
+                .await
+                .context(LedgerSnafu)?;
             let identity = match self.identity(&mut ledger, caller, found, false).await? {
                 Ok(identity) => identity,
                 Err(refused) => return Ok(Err(refused)),

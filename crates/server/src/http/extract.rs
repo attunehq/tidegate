@@ -14,6 +14,8 @@
 //! its body, and sending one is the fix. A body sent without `content-type: application/json` (or
 //! with another type) is 415, since it may be well formed but undeclared.
 
+use std::borrow::Cow;
+
 use axum::RequestPartsExt;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -21,7 +23,8 @@ use axum::extract::{FromRequest, FromRequestParts, RawPathParams, Request};
 use axum::http::StatusCode;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::request::Parts;
-use serde::de::DeserializeOwned;
+use serde::de::value::{Error as DeValueError, StrDeserializer};
+use serde::de::{DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, Visitor};
 use tidegate_domain::access::{Caller, SignedIn};
 use tidegate_domain::credentials::{ApiBearer, Token, bearer_credential, classify_bearer};
 use tidegate_domain::errors::{BadRequest, UnsupportedMediaType};
@@ -29,6 +32,11 @@ use tidegate_domain::ids::{KeyHash, PersonId};
 
 use crate::AppState;
 use crate::http::error::{ApiError, Rejection};
+
+/// Bearer credential already parsed and hashed by [`crate::load::gate`], avoiding a second
+/// SHA-256 pass in [`Credential::from_request_parts`].
+#[derive(Clone, Debug)]
+pub(crate) struct PreParsedBearer(pub(crate) Option<ApiBearer>);
 
 /// The most bytes of a request body the server reads (2 MiB, axum's default, set explicitly in
 /// the router). The largest body any endpoint takes is a few kilobytes.
@@ -63,12 +71,15 @@ impl FromRequestParts<AppState> for Credential {
     type Rejection = Rejection;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Rejection> {
-        let token = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|header| header.to_str().ok())
-            .and_then(bearer_credential)
-            .and_then(classify_bearer);
+        let token = match parts.extensions.remove::<PreParsedBearer>() {
+            Some(PreParsedBearer(token)) => token,
+            None => parts
+                .headers
+                .get(AUTHORIZATION)
+                .and_then(|header| header.to_str().ok())
+                .and_then(bearer_credential)
+                .and_then(classify_bearer),
+        };
         match token {
             None => Err(ApiError::Unauthorized),
             Some(ApiBearer::Key(hash)) => Ok(Self::Key(hash)),
@@ -139,7 +150,9 @@ impl<T: DeserializeOwned + Send> FromRequestParts<AppState> for Params<T> {
                     ApiError::failed(&rejection)
                 }
             })?;
-        let pairs = params.iter().map(|(name, value)| (name, value.to_owned()));
+        let pairs = params
+            .iter()
+            .map(|(name, value)| (Cow::Borrowed(name), Cow::Borrowed(value)));
         decode_strings("path", pairs).map(Self)
     }
 }
@@ -173,28 +186,72 @@ fn decode_query<T: DeserializeOwned>(query: &str) -> Result<T, Rejection> {
         }
         seen.push(name);
     }
-    decode_strings(
-        "query",
-        pairs.map(|(name, value)| (name, value.into_owned())),
+    decode_strings("query", pairs)
+}
+
+/// `T` from named strings, borrowing each entry without constructing an intermediate
+/// `serde_json::Map`, so each type's string rules (and `deny_unknown_fields`) apply; a refusal
+/// names `place` and the parameter.
+fn decode_strings<'a, T: DeserializeOwned>(
+    place: &str,
+    pairs: impl Iterator<Item = (Cow<'a, str>, Cow<'a, str>)>,
+) -> Result<T, Rejection> {
+    serde_path_to_error::deserialize(StringMapDeserializer { pairs, value: None }).map_err(
+        |error| {
+            let location = located(place, error.path());
+            ApiError::BadRequest(BadRequest::new(format!("{location}: {}", error.inner())))
+        },
     )
 }
 
-/// `T` from named strings, as a JSON object of them, so each type's string rules (and
-/// `deny_unknown_fields`) apply; a refusal names `place` and the parameter.
-fn decode_strings<T: DeserializeOwned>(
-    place: &str,
-    pairs: impl Iterator<Item = (impl Into<String>, String)>,
-) -> Result<T, Rejection> {
-    let object: serde_json::Map<String, serde_json::Value> = pairs
-        .map(|(name, value)| (name.into(), serde_json::Value::String(value)))
-        .collect();
-    serde_path_to_error::deserialize(serde_json::Value::Object(object)).map_err(|error| {
-        let location = located(place, error.path());
-        ApiError::BadRequest(BadRequest::new(format!(
-            "{location}: {}",
-            without_position(error.inner())
-        )))
-    })
+/// A borrowing serde `Deserializer` over `(key, value)` string pairs.
+struct StringMapDeserializer<'a, I> {
+    pairs: I,
+    value: Option<Cow<'a, str>>,
+}
+
+impl<'de, 'a, I> Deserializer<'de> for StringMapDeserializer<'a, I>
+where
+    I: Iterator<Item = (Cow<'a, str>, Cow<'a, str>)>,
+{
+    type Error = DeValueError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_map(self)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+impl<'de, 'a, I> MapAccess<'de> for StringMapDeserializer<'a, I>
+where
+    I: Iterator<Item = (Cow<'a, str>, Cow<'a, str>)>,
+{
+    type Error = DeValueError;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        let Some((key, value)) = self.pairs.next() else {
+            return Ok(None);
+        };
+        self.value = Some(value);
+        seed.deserialize(StrDeserializer::<DeValueError>::new(key.as_ref()))
+            .map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        let value = self.value.take().unwrap_or(Cow::Borrowed(""));
+        seed.deserialize(StrDeserializer::<DeValueError>::new(value.as_ref()))
+    }
 }
 
 /// A JSON request body, decoded by its type's rules (unknown fields refused). A body not sent as
@@ -207,17 +264,19 @@ impl<T: DeserializeOwned> FromRequest<AppState> for Payload<T> {
     type Rejection = Rejection;
 
     async fn from_request(request: Request, state: &AppState) -> Result<Self, Rejection> {
-        let content_type = request
-            .headers()
-            .get(CONTENT_TYPE)
-            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
-        if let Some(given) = &content_type
-            && !is_json(given)
-        {
-            return Err(ApiError::UnsupportedMediaType(UnsupportedMediaType::new(
-                Some(given),
-            )));
-        }
+        let has_content_type = match request.headers().get(CONTENT_TYPE) {
+            Some(header) => {
+                let valid = header.to_str().is_ok_and(is_json);
+                if !valid {
+                    let given = String::from_utf8_lossy(header.as_bytes());
+                    return Err(ApiError::UnsupportedMediaType(UnsupportedMediaType::new(
+                        Some(&given),
+                    )));
+                }
+                true
+            }
+            None => false,
+        };
         let body = Bytes::from_request(request, state)
             .await
             .map_err(|rejection| body_rejection(&rejection))?;
@@ -226,7 +285,7 @@ impl<T: DeserializeOwned> FromRequest<AppState> for Payload<T> {
                 "body: the request has none; send a JSON value, with content-type: application/json",
             )));
         }
-        if content_type.is_none() {
+        if !has_content_type {
             return Err(ApiError::UnsupportedMediaType(UnsupportedMediaType::new(
                 None,
             )));
@@ -258,6 +317,11 @@ pub(crate) fn is_json(content_type: &str) -> bool {
 
 /// `T` from a body's JSON, which must be one value with nothing after it.
 fn decode_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, Rejection> {
+    // Fast path: deserialize directly without path tracking; only re-run with
+    // `serde_path_to_error` when decoding fails so happy-path requests skip path-wrapper overhead.
+    if let Ok(value) = serde_json::from_slice::<T>(body) {
+        return Ok(value);
+    }
     // A value that breaks a rule is placed by its path. Malformed or cut-short JSON is placed by
     // its line and column instead, since the field it broke off in may have no name yet.
     let refuse = |path: Option<&serde_path_to_error::Path>, error: &serde_json::Error| {

@@ -101,21 +101,28 @@ pub struct StandInQuestion<'a> {
 /// that caps an organization's calls in flight. Tidegate's own policy gives an empty one, which
 /// allocates nothing.
 pub struct Permit {
-    /// What the permit holds, kept only to be dropped when the call ends.
-    _held: Box<dyn Any + Send>,
+    /// What the permit holds, kept only to be dropped when the call ends. `None` for
+    /// [`Permit::none`], which allocates nothing and needs no return-to-pool task.
+    held: Option<Box<dyn Any + Send>>,
 }
 
 impl Permit {
     /// A permit holding `held`, which is dropped when the call ends.
     pub fn new(held: impl Any + Send) -> Self {
         Self {
-            _held: Box::new(held),
+            held: Some(Box::new(held)),
         }
     }
 
     /// A permit that holds nothing.
     pub fn none() -> Self {
-        Self::new(())
+        Self { held: None }
+    }
+
+    /// Whether the permit holds a deployment value whose drop must wait for the connection to
+    /// return to the pool.
+    pub(crate) fn has_held(&self) -> bool {
+        self.held.is_some()
     }
 }
 

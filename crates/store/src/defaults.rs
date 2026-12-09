@@ -10,6 +10,16 @@
 //! Writing refuses a build that would, before it changes anything.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Monotonic counter bumped whenever [`write_defaults`] commits changes in this process, so any
+/// in-memory tenant snapshot sees list-price updates immediately (e.g., in integration tests).
+static DEFAULTS_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Current in-process generation of deployment list prices.
+pub(crate) fn defaults_generation() -> u64 {
+    DEFAULTS_GENERATION.load(Ordering::Acquire)
+}
 
 use serde::Serialize;
 use snafu::{ResultExt, Snafu};
@@ -247,6 +257,9 @@ pub async fn write_defaults(
     transaction.commit().await.context(QuerySnafu {
         doing: "committing the defaults",
     })?;
+    if !added.is_empty() || !changed.is_empty() {
+        DEFAULTS_GENERATION.fetch_add(1, Ordering::Release);
+    }
     Ok(DefaultsWritten {
         meters: u64::try_from(added.len()).unwrap_or(u64::MAX),
         prices: u64::try_from(changed.len()).unwrap_or(u64::MAX),

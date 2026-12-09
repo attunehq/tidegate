@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH caller AS (\n                 SELECT 1 FROM api_keys WHERE tenant_id = $1 AND hash = $2\n               )\n               SELECT EXISTS (SELECT 1 FROM caller) AS \"caller!\",\n                      ARRAY(SELECT a.id FROM apps a, caller\n                            WHERE a.tenant_id = $1 ORDER BY a.id) AS \"ids!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "caller!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "ids!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "d7a4c8fcb1dc8619b53a8315ea69e3cd94ecc131d7604ae53ecb79fdc642a296"
+}

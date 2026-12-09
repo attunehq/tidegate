@@ -136,13 +136,15 @@ async fn a_reservation_in_the_benchs_shape() {
         .await
         .unwrap();
 
-    let (granted, count) = statements(shop.reserve(&shop.manager, &bench_reservation("r1"))).await;
+    let (first, cold) = statements(shop.reserve(&shop.manager, &bench_reservation("r1"))).await;
+    let (second, warm) = statements(shop.reserve(&shop.manager, &bench_reservation("r2"))).await;
 
-    // Finding the key; reading the request's facts (its meters, their prices, and the budgets
-    // that count them) in one statement; and writing the reservation, its lines, their charges,
-    // and their spend in another, which commits alone, every budget being anchored.
-    granted.unwrap();
-    assert_eq!(count, 3);
+    // On a cold tenant snapshot, loading the snapshot and writing the reservation (2 statements);
+    // once warm, one auto-committed statement verifies the key, tenant generation, budgets, and
+    // spend atomically in Postgres.
+    first.unwrap();
+    second.unwrap();
+    assert_eq!((cold, warm), (2, 1));
 }
 
 #[tokio::test]
@@ -199,11 +201,18 @@ async fn a_reservation_in_an_llm_calls_shape() {
         "quantities": { "input": 4000, "output": 800 },
         "labels": { "member": "ada" },
     });
+    let second = json!({
+        "id": "r2",
+        "quantities": { "input": 4000, "output": 800 },
+        "labels": { "member": "ada" },
+    });
 
-    let (granted, count) = statements(shop.reserve(&summarizer, &request)).await;
+    let (granted_cold, cold) = statements(shop.reserve(&summarizer, &request)).await;
+    let (granted_warm, warm) = statements(shop.reserve(&summarizer, &second)).await;
 
-    granted.unwrap();
-    assert_eq!(count, 3);
+    granted_cold.unwrap();
+    granted_warm.unwrap();
+    assert_eq!((cold, warm), (2, 1));
 }
 
 /// A tenant with meters `a`, `b`, and `c`, priced, and four budgets in micro-dollars over all
@@ -228,15 +237,21 @@ fn three_meters(id: &str) -> Value {
 async fn a_reservation_of_three_meters_four_budgets_count() {
     let shop = three_by_four().await;
 
-    let (granted, count) = statements(shop.reserve(&shop.manager, &three_meters("r1"))).await;
+    let (granted_cold, cold) = statements(shop.reserve(&shop.manager, &three_meters("r1"))).await;
+    let (granted_warm, warm) = statements(shop.reserve(&shop.manager, &three_meters("r2"))).await;
 
-    granted.unwrap();
-    assert_eq!(count, 3);
+    granted_cold.unwrap();
+    granted_warm.unwrap();
+    assert_eq!((cold, warm), (2, 1));
 }
 
 #[tokio::test]
 async fn a_retried_reservation() {
     let shop = bench().await;
+    // Anchor the monthly budget, then warm the tenant snapshot with `r1`.
+    shop.reserve(&shop.manager, &bench_reservation("warm"))
+        .await
+        .unwrap();
     let first = shop
         .reserve(&shop.manager, &bench_reservation("r1"))
         .await
@@ -244,7 +259,8 @@ async fn a_retried_reservation() {
 
     let (again, count) = statements(shop.reserve(&shop.manager, &bench_reservation("r1"))).await;
 
-    // Finding the key and reading the facts, which hold the reservation already made.
+    // On a warm cache, the fast write self-aborts on the duplicate id, then `reserve_facts` reads
+    // and replays the existing reservation.
     assert_eq!(again.unwrap(), first);
     assert_eq!(count, 2);
 }
@@ -291,9 +307,9 @@ async fn a_settlement_of_one_line_and_of_three_and_a_retried_one() {
     let one = one.unwrap();
     three.unwrap();
     assert_eq!(again.unwrap(), one);
-    // Finding the key and settling in one statement, outside a transaction; a retry also reads
-    // the settlement it repeats.
-    assert_eq!((one_line, three_lines, retried), (2, 2, 3));
+    // With the key cached, settling verifies the key and settles in one statement, outside a
+    // transaction; a retry also reads the settlement it repeats.
+    assert_eq!((one_line, three_lines, retried), (1, 1, 2));
 }
 
 #[tokio::test]
@@ -303,8 +319,10 @@ async fn the_budgets_list_of_the_benchs_two_budgets_and_of_twenty() {
         .await
         .unwrap();
 
-    let (two, of_two) = statements(shop.org.tenant().budgets(&shop.manager)).await;
-    assert_eq!(allowed(two).len(), 2);
+    let (two_cold, of_two_cold) = statements(shop.org.tenant().budgets(&shop.manager)).await;
+    let (two_warm, of_two_warm) = statements(shop.org.tenant().budgets(&shop.manager)).await;
+    assert_eq!(allowed(two_cold).len(), 2);
+    assert_eq!(allowed(two_warm).len(), 2);
 
     // Eighteen more, each in units, anchored.
     for index in 0..18 {
@@ -313,12 +331,17 @@ async fn the_budgets_list_of_the_benchs_two_budgets_and_of_twenty() {
         }))
         .await;
     }
-    let (twenty, of_twenty) = statements(shop.org.tenant().budgets(&shop.manager)).await;
-    assert_eq!(allowed(twenty).len(), 20);
+    let (twenty_cold, of_twenty_cold) = statements(shop.org.tenant().budgets(&shop.manager)).await;
+    let (twenty_warm, of_twenty_warm) = statements(shop.org.tenant().budgets(&shop.manager)).await;
+    assert_eq!(allowed(twenty_cold).len(), 20);
+    assert_eq!(allowed(twenty_warm).len(), 20);
 
-    // Finding the key, then the budgets, their meters, their prices, and their spend, a
-    // statement each in one read-only snapshot, and its commit, however many budgets there are.
-    assert_eq!((of_two, of_twenty), (5, 5));
+    // Loading the snapshot after a change plus reading spend (2 statements); once warm, one
+    // verified statement reads every budget's spend regardless of how many budgets exist.
+    assert_eq!(
+        (of_two_cold, of_two_warm, of_twenty_cold, of_twenty_warm),
+        (2, 1, 2, 1)
+    );
 }
 
 #[tokio::test]
@@ -413,7 +436,7 @@ async fn the_environments() {
     let (environments, count) = statements(shop.org.tenant().environments(&shop.manager)).await;
 
     assert_eq!(allowed(environments).len(), 1);
-    assert_eq!(count, 2);
+    assert_eq!(count, 1);
 }
 
 #[tokio::test]

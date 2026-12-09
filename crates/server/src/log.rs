@@ -23,8 +23,9 @@
 //! A probe that fails is logged, as the record of when and why a replica left service.
 
 use std::fmt;
-use std::io::Write as _;
-use std::sync::Arc;
+use std::io::{BufWriter, Write as _};
+use std::sync::mpsc::{self, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use axum::extract::{Request, State};
@@ -76,11 +77,22 @@ pub trait RawLog: Send + Sync + 'static {
     fn write(&self, line: &str);
 }
 
+/// Where a [`Log`] sends its lines.
+#[derive(Clone)]
+enum Sink {
+    /// Standard output: request lines are formatted and flushed in batches on a dedicated writer
+    /// thread so hot-path handlers never block on stdout's lock or syscall; lifecycle/warning/
+    /// error lines write synchronously so CLI commands and shutdown never lose a line.
+    Stdout,
+    /// Any other sink (`stderr` or a test's [`RawLog`]): every line writes synchronously.
+    Sync(Arc<dyn RawLog>),
+}
+
 /// The log capability: a cheap, shareable handle on a [`RawLog`], with the clock its lines are
 /// stamped by.
 #[derive(Clone)]
 pub struct Log {
-    sink: Arc<dyn RawLog>,
+    sink: Sink,
     clock: Clock,
 }
 
@@ -94,14 +106,17 @@ impl Log {
     /// A log that writes to `sink`, stamping lines with `clock`.
     pub fn new(sink: impl RawLog, clock: Clock) -> Self {
         Self {
-            sink: Arc::new(sink),
+            sink: Sink::Sync(Arc::new(sink)),
             clock,
         }
     }
 
     /// The process's log: JSON lines on stdout, stamped by the system clock.
     pub fn stdout() -> Self {
-        Self::new(Stdout, Clock::system())
+        Self {
+            sink: Sink::Stdout,
+            clock: Clock::system(),
+        }
     }
 
     /// The same lines on stderr, for a command whose stdout is its result.
@@ -131,35 +146,126 @@ impl Log {
         message: &str,
         fields: serde_json::Map<String, serde_json::Value>,
     ) {
-        self.write(&Line {
-            timestamp: self.timestamp(),
+        self.write_sync(&Line {
+            timestamp: format_timestamp(self.clock.now().get()),
             level,
             message,
             fields,
         });
     }
 
-    /// The time now, as lines carry it.
-    fn timestamp(&self) -> String {
-        let now = self.clock.now().get();
-        match jiff::Timestamp::from_millisecond(now) {
-            Ok(at) => at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
-            // The clock's timestamps are within 1970 to 9999, which jiff holds; were one not,
-            // its milliseconds still say when.
-            Err(_out_of_range) => now.to_string(),
-        }
-    }
-
-    /// Writes a line's JSON.
-    fn write(&self, line: &impl Serialize) {
-        match serde_json::to_string(line) {
-            Ok(text) => self.sink.write(&text),
+    /// Writes a line's JSON synchronously.
+    fn write_sync(&self, line: &impl Serialize) {
+        let encoded = serde_json::to_string(line);
+        let text = match &encoded {
+            Ok(text) => text.as_str(),
             // Every line is strings, numbers, and a map with string keys, which always encode.
-            Err(_encoding_error) => self
-                .sink
-                .write(r#"{"level":"ERROR","message":"a log line could not be encoded"}"#),
+            Err(_encoding_error) => {
+                r#"{"level":"ERROR","message":"a log line could not be encoded"}"#
+            }
+        };
+        match &self.sink {
+            Sink::Stdout => write_stdout_line(text),
+            Sink::Sync(sink) => sink.write(text),
         }
     }
+}
+
+/// Formats an epoch millisecond timestamp as ISO 8601 UTC to the millisecond.
+fn format_timestamp(now: i64) -> String {
+    match jiff::Timestamp::from_millisecond(now) {
+        Ok(at) => at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+        // The clock's timestamps are within 1970 to 9999, which jiff holds; were one not,
+        // its milliseconds still say when.
+        Err(_out_of_range) => now.to_string(),
+    }
+}
+
+/// Writes one line straight to stdout.
+fn write_stdout_line(line: &str) {
+    let mut out = std::io::stdout().lock();
+    match writeln!(out, "{line}") {
+        // The log is where a failure would be reported; a write it can't make has nowhere
+        // else to go, and the request it records must not fail over it.
+        Ok(()) | Err(_) => {}
+    }
+}
+
+/// A request log record sent to the background stdout writer thread.
+struct OwnedRequestLine {
+    now_ms: i64,
+    level: Level,
+    method: Method,
+    path: String,
+    status: u16,
+    duration_ms: u64,
+    cause: Option<String>,
+}
+
+impl OwnedRequestLine {
+    /// Serializes this record directly into `writer` followed by a newline.
+    fn write_to(&self, writer: &mut impl std::io::Write) {
+        let record = RequestLine {
+            timestamp: format_timestamp(self.now_ms),
+            level: self.level,
+            message: "request",
+            method: self.method.as_str(),
+            path: &self.path,
+            status: self.status,
+            duration_ms: self.duration_ms,
+            cause: self.cause.as_deref(),
+        };
+        match serde_json::to_writer(&mut *writer, &record) {
+            Ok(()) => match writer.write_all(b"\n") {
+                Ok(()) | Err(_) => {}
+            },
+            Err(_encoding_error) => match writer.write_all(
+                b"{\"level\":\"ERROR\",\"message\":\"a log line could not be encoded\"}\n",
+            ) {
+                Ok(()) | Err(_) => {}
+            },
+        }
+    }
+}
+
+/// Maximum request log lines buffered in memory for the background stdout writer.
+const LOG_QUEUE_CAPACITY: usize = 4_096;
+
+/// Maximum lines written to the buffer before flushing even while more lines are queued.
+const LOG_FLUSH_BATCH: usize = 64;
+
+/// Returns the background stdout writer channel, starting its thread on first use.
+fn stdout_queue() -> Option<&'static SyncSender<OwnedRequestLine>> {
+    static QUEUE: OnceLock<Option<SyncSender<OwnedRequestLine>>> = OnceLock::new();
+    QUEUE
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<OwnedRequestLine>(LOG_QUEUE_CAPACITY);
+            std::thread::Builder::new()
+                .name("tidegate-log".to_owned())
+                .spawn(move || {
+                    let stdout = std::io::stdout();
+                    let mut writer = BufWriter::with_capacity(16 * 1024, stdout);
+                    while let Ok(first) = rx.recv() {
+                        first.write_to(&mut writer);
+                        let mut batched = 1_usize;
+                        while batched < LOG_FLUSH_BATCH {
+                            match rx.try_recv() {
+                                Ok(next) => {
+                                    next.write_to(&mut writer);
+                                    batched += 1;
+                                }
+                                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                            }
+                        }
+                        match writer.flush() {
+                            Ok(()) | Err(_) => {}
+                        }
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
 }
 
 /// A lifecycle line.
@@ -184,20 +290,6 @@ struct RequestLine<'a> {
     duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     cause: Option<&'a str>,
-}
-
-/// Standard output, one line per write.
-struct Stdout;
-
-impl RawLog for Stdout {
-    fn write(&self, line: &str) {
-        let mut out = std::io::stdout().lock();
-        match writeln!(out, "{line}") {
-            // The log is where a failure would be reported; a write it can't make has nowhere
-            // else to go, and the request it records must not fail over it.
-            Ok(()) | Err(_) => {}
-        }
-    }
 }
 
 /// Standard error, one line per write.
@@ -230,20 +322,50 @@ pub async fn requests(State(log): State<Log>, request: Request, next: Next) -> R
         return response;
     }
     let cause = cause.filter(|_| status.is_server_error());
-    log.write(&RequestLine {
-        timestamp: log.timestamp(),
-        level: if cause.is_some() {
-            Level::Error
-        } else {
-            Level::Info
-        },
-        message: "request",
-        method: method.as_str(),
-        path: &path,
-        status: status.as_u16(),
-        duration_ms: duration_ms(started.elapsed()),
-        cause: cause.as_ref().map(|cause| cause.0.as_str()),
-    });
+    let level = if cause.is_some() {
+        Level::Error
+    } else {
+        Level::Info
+    };
+    let elapsed = duration_ms(started.elapsed());
+    let now_ms = log.clock.now().get();
+    match &log.sink {
+        Sink::Stdout => {
+            let record = OwnedRequestLine {
+                now_ms,
+                level,
+                method,
+                path,
+                status: status.as_u16(),
+                duration_ms: elapsed,
+                cause: cause.map(|cause| cause.0),
+            };
+            if let Some(queue) = stdout_queue() {
+                match queue.try_send(record) {
+                    Ok(()) => return response,
+                    Err(TrySendError::Full(record) | TrySendError::Disconnected(record)) => {
+                        let mut out = std::io::stdout().lock();
+                        record.write_to(&mut out);
+                    }
+                }
+            } else {
+                let mut out = std::io::stdout().lock();
+                record.write_to(&mut out);
+            }
+        }
+        Sink::Sync(_) => {
+            log.write_sync(&RequestLine {
+                timestamp: format_timestamp(now_ms),
+                level,
+                message: "request",
+                method: method.as_str(),
+                path: &path,
+                status: status.as_u16(),
+                duration_ms: elapsed,
+                cause: cause.as_ref().map(|cause| cause.0.as_str()),
+            });
+        }
+    }
     response
 }
 

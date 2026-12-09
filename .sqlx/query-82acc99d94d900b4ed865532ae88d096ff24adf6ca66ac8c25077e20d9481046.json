@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH RECURSIVE caller AS (\n                 SELECT 1 FROM api_keys WHERE tenant_id = $1 AND hash = $2\n               ), spent (environment) AS (\n                 SELECT min(r.environment) FROM reservations r, caller WHERE r.tenant_id = $1\n                 UNION ALL\n                 SELECT (SELECT min(r.environment) FROM reservations r\n                         WHERE r.tenant_id = $1 AND r.environment > spent.environment)\n                 FROM spent WHERE spent.environment IS NOT NULL\n               ), all_envs AS (\n                 SELECT $3::text COLLATE \"C\" AS environment FROM caller\n                 UNION SELECT environment FROM api_keys WHERE tenant_id = $1\n                   AND EXISTS (SELECT 1 FROM caller)\n                 UNION SELECT environment FROM budgets\n                   WHERE tenant_id = $1 AND environment IS NOT NULL\n                     AND EXISTS (SELECT 1 FROM caller)\n                 UNION SELECT environment FROM spent WHERE environment IS NOT NULL\n               )\n               SELECT EXISTS (SELECT 1 FROM caller) AS \"caller!\",\n                      ARRAY(SELECT environment FROM all_envs ORDER BY environment) AS \"names!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "caller!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "names!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "82acc99d94d900b4ed865532ae88d096ff24adf6ca66ac8c25077e20d9481046"
+}
