@@ -1,0 +1,18 @@
+# Track transitive duplicate major versions in Cargo.lock without forcing [patch.crates-io]
+# overrides. New major-version duplicates fail `cargo deny check bans`; existing upstream
+# constraints are documented below and can be removed as upstream crates upgrade.
+
+[bans]
+multiple-versions = "deny"
+wildcards = "allow"
+highlight = "all"
+
+skip = [
+  { crate = "base64@0.22.1", reason = "pulled by sqlx-core and sqlx-postgres 0.9.1 alongside direct base64 0.23.1" },
+  { crate = "getrandom@0.2.17", reason = "pulled by ring 0.17.14 alongside getrandom 0.4.3" },
+  { crate = "hashbrown@0.16.1", reason = "pulled by sqlx-core and hashlink alongside hashbrown 0.17.2" },
+  { crate = "syn@2.0.119", reason = "pulled by snafu-derive, sqlx-macros, and tracing-attributes alongside syn 3.0.10" },
+  { crate = "tower-http@0.6.11", reason = "pulled by reqwest 0.13.5 alongside direct tower-http 0.7.1" },
+  { crate = "untrusted@0.7.1", reason = "pulled by ring 0.17.14 alongside aws-lc-rs 1.19.0 using untrusted 0.9.0" },
+  { crate = "windows-sys@0.52.0", reason = "pulled by ring 0.17.14 alongside windows-sys 0.61.2" },
+]

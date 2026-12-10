@@ -30,6 +30,7 @@ tidegate-store.workspace = true
 # Paused time, so the load gate's tests reach its deadlines at once.
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
+tower-http.workspace = true
 tracing.workspace = true
 trybuild.workspace = true
 url.workspace = true
