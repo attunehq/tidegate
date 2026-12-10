@@ -37,13 +37,13 @@ pub enum Lane {
 
 /// The lane a request waits in, by its method and path (and, for MCP, the `Mcp-Name` header,
 /// which names the tool a `tools/call` runs, and which the MCP endpoint refuses unless it matches
-/// the body): every route that uses the database, which is the tenant and account APIs, MCP,
-/// OAuth's token and registration endpoints, the sign-in callbacks, confirming an alert
-/// address, and the GitHub App's webhook. `None` for everything else, which passes untouched: liveness and readiness, the
-/// OpenAPI document, the features the deployment offers, the web app's files,
-/// the guide's old addresses, OAuth's metadata and preflights, and starting a sign-in, none of
-/// which reads the database (`/ready` does, but must answer while the replica is busy, so the
-/// load balancer keeps it in rotation).
+/// the body): every route that uses the database, which is the tenant and account APIs,
+/// organization creation, MCP, OAuth's token and registration endpoints, the sign-in callbacks,
+/// confirming an alert address, and the GitHub App's webhook. `None` for everything else, which
+/// passes untouched: liveness and readiness, the OpenAPI document, the features the deployment
+/// offers, the web app's files, the guide's old addresses, OAuth's metadata and preflights, and
+/// starting a sign-in, none of which reads the database (`/ready` does, but must answer while the
+/// replica is busy, so the load balancer keeps it in rotation).
 pub fn lane(method: &Method, path: &str, mcp_name: Option<&str>) -> Option<Lane> {
     let post = method == Method::POST;
     if let Some(rest) = path.strip_prefix("/tenants/") {
@@ -63,7 +63,11 @@ pub fn lane(method: &Method, path: &str, mcp_name: Option<&str>) -> Option<Lane>
         } else {
             Lane::General
         }),
-        "/oauth/token" | "/oauth/register" | "/alert-address-confirmations" | "/github/webhook"
+        "/oauth/token"
+        | "/oauth/register"
+        | "/alert-address-confirmations"
+        | "/github/webhook"
+        | "/organizations"
             if post =>
         {
             Some(Lane::General)

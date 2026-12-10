@@ -34,6 +34,7 @@ fn every_route_that_uses_the_database_waits_and_nothing_else_does() {
         (Method::GET, "/auth/callback"),
         (Method::GET, "/auth/github/callback"),
         (Method::POST, "/mcp"),
+        (Method::POST, "/organizations"),
     ] {
         assert_eq!(lane(&method, path, None), general, "{method} {path}");
     }
@@ -54,6 +55,7 @@ fn every_route_that_uses_the_database_waits_and_nothing_else_does() {
         (Method::OPTIONS, "/oauth/token"),
         (Method::GET, "/mcp"),
         (Method::GET, "/accounts"),
+        (Method::GET, "/organizations"),
     ] {
         assert_eq!(lane(&method, path, None), None, "{method} {path}");
     }
