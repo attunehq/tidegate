@@ -298,11 +298,16 @@ pub fn router(state: AppState) -> Router {
 /// web app for GET and HEAD when it is served and no route claims the path, else 404 `NotFound`;
 /// a known path with another method is 405 `MethodNotAllowed`, with `Allow`. Every request,
 /// added routes' too, is logged, and answered with 500 if its handler panics. Every request to a
-/// server route that uses the database waits its turn in the load gate first ([`load`]); a
-/// deployment's routes don't.
+/// server route that uses the database waits its turn in the load gate first ([`load`]), as does
+/// any added route that registers a lane ([`Routes::lane`]).
 pub fn router_with(state: AppState, added: Routes) -> Router {
-    let (routes, paths) = routes().merge(added).into_parts();
+    let (routes, paths, lanes) = routes().merge(added).into_parts();
     let paths: Arc<[ServerPath]> = paths.into();
+    let gate = if lanes.is_empty() {
+        state.load.clone()
+    } else {
+        state.load.with_lanes(lanes)
+    };
     let fallback =
         async move |State(state): State<AppState>, method: Method, uri: Uri, headers: HeaderMap| {
             web::fallback(&state, &paths, &method, &uri, &headers)
@@ -314,10 +319,7 @@ pub fn router_with(state: AppState, added: Routes) -> Router {
         .method_not_allowed_fallback(http::error::method_not_allowed)
         // Inside the body limit, which it reads a body by, and the panic handler, so a call that
         // panics gives its slots back.
-        .layer(axum::middleware::from_fn_with_state(
-            state.load.clone(),
-            load::gate,
-        ))
+        .layer(axum::middleware::from_fn_with_state(gate, load::gate))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         // Inside the log, so a panic is answered with a 500 that the log records.
         .layer(CatchPanicLayer::custom(http::error::panicked))

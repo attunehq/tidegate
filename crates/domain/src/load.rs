@@ -40,7 +40,7 @@ pub enum Lane {
 /// The lane a request waits in, by its method and path (and, for MCP, the `Mcp-Name` header,
 /// which names the tool a `tools/call` runs, and which the MCP endpoint refuses unless it matches
 /// the body): every route that uses the database, which is the tenant and account APIs, MCP,
-/// OAuth's token and registration endpoints, the sign-in callbacks, confirming an alert
+/// OAuth's token and registration endpoints, the sign-in and Slack callbacks, confirming an alert
 /// address, and the GitHub App's webhook. `None` for everything else, which passes untouched: liveness and readiness, the
 /// OpenAPI document, the features the deployment offers, the web app's files,
 /// the guide's old addresses, OAuth's metadata and preflights, and starting a sign-in, none of
@@ -76,7 +76,11 @@ pub fn lane(method: &Method, path: &str, mcp_name: Option<&str>) -> Option<Lane>
         {
             Some(Lane::General)
         }
-        "/tenants" | "/account" | "/auth/callback" | "/auth/github/callback" => Some(Lane::General),
+        "/tenants"
+        | "/account"
+        | "/auth/callback"
+        | "/auth/github/callback"
+        | "/auth/slack/callback" => Some(Lane::General),
         _ if path.starts_with("/account/") => Some(Lane::General),
         _ => None,
     }
