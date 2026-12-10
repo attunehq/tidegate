@@ -5,7 +5,11 @@ allowBuilds:
   # startup. The Node launcher it keeps execs the same native binary.
   tsc-rs: false
 
+minimumReleaseAgeExclude:
+  - "@types/node@26.6.12"
+  - playwright-core@1.66.0
+
 overrides:
   # @effect/platform-node accepts any 4.x of its shared half, whose latest needs a newer Effect
   # than the one pinned here. Keep the two at Effect's version, and raise them together.
-  "@effect/platform-node-shared": 4.0.6
+  "@effect/platform-node-shared": 4.2.1
