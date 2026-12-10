@@ -7,7 +7,8 @@ use std::time::Duration;
 use axum::http::Method;
 use tidegate_domain::credentials::hash_key;
 use tidegate_domain::load::{
-    CallerKey, Lane, caller, client_address, expected_wait, hopeless, lane, retry_after,
+    CallerKey, Lane, caller, client_address, expected_wait, hopeless, lane, mcp_routing_header,
+    retry_after,
 };
 
 fn ip(text: &str) -> IpAddr {
@@ -70,7 +71,23 @@ fn a_spend_report_waits_in_its_own_lane_from_the_api_or_mcp() {
         Some(Lane::Spend)
     );
     assert_eq!(
+        lane(&Method::POST, "/mcp", Some("=?base64?c3BlbmRfcmVwb3J0?=")),
+        Some(Lane::Spend)
+    );
+    assert_eq!(
         lane(&Method::POST, "/mcp", Some("list_budgets")),
+        Some(Lane::General)
+    );
+    assert_eq!(
+        lane(&Method::POST, "/mcp", Some("=?base64?bGlzdF9hcHBz?=")),
+        Some(Lane::General)
+    );
+    assert_eq!(
+        lane(&Method::POST, "/mcp", Some("=?base64?!!?=")),
+        Some(Lane::General)
+    );
+    assert_eq!(
+        lane(&Method::POST, "/mcp", Some("=?base64?/w==?=")),
         Some(Lane::General)
     );
     // An empty tenant isn't a tenant's report.
@@ -78,6 +95,26 @@ fn a_spend_report_waits_in_its_own_lane_from_the_api_or_mcp() {
         lane(&Method::POST, "/tenants//spend", None),
         Some(Lane::General)
     );
+}
+
+#[test]
+fn mcp_routing_header_decodes_plain_ascii_and_base64_and_rejects_malformed() {
+    assert_eq!(
+        mcp_routing_header(b"spend_report").as_deref(),
+        Some("spend_report")
+    );
+    assert_eq!(
+        mcp_routing_header(b"=?base64?c3BlbmRfcmVwb3J0?=").as_deref(),
+        Some("spend_report")
+    );
+    assert_eq!(
+        mcp_routing_header(b"=?base64?bGlzdF9hcHBz?=").as_deref(),
+        Some("list_apps")
+    );
+    assert_eq!(mcp_routing_header(b"=?base64?!!?="), None);
+    assert_eq!(mcp_routing_header(b"=?base64?/w==?="), None);
+    assert_eq!(mcp_routing_header(b"\xff"), None);
+    assert_eq!(mcp_routing_header("caf\u{00e9}".as_bytes()), None);
 }
 
 #[test]

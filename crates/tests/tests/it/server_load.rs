@@ -89,6 +89,7 @@ fn gated(pool_size: u32, per_caller: u32) -> (Router, Gate, Calls) {
         .route("/tenants/org_a/apps", get(second))
         .route("/tenants/org_a/keys", get(failing))
         .route("/tenants/org_a/spend", post(held))
+        .route("/mcp", post(held))
         .route("/ready", get(held))
         .with_state(calls.clone())
         .layer(axum::middleware::from_fn_with_state(
@@ -103,6 +104,28 @@ fn key(name: char) -> String {
     format!("Bearer tg_{}", name.to_string().repeat(43))
 }
 
+/// Sends `method path` as `caller`, named `call`, with `extra` headers, in a task of its own.
+fn call_with(
+    app: &Router,
+    method: &'static str,
+    path: &'static str,
+    caller: char,
+    call: &str,
+    extra: Vec<(&'static str, String)>,
+) -> JoinHandle<Answer> {
+    let app = app.clone();
+    let authorization = key(caller);
+    let call = call.to_owned();
+    tokio::spawn(async move {
+        let mut headers: Vec<(&str, &str)> =
+            vec![("authorization", &authorization), ("x-call", &call)];
+        for (name, value) in &extra {
+            headers.push((name, value));
+        }
+        send(&app, method, path, &headers, Body::empty()).await
+    })
+}
+
 /// Sends `method path` as `caller`, named `call`, in a task of its own.
 fn call(
     app: &Router,
@@ -111,19 +134,7 @@ fn call(
     caller: char,
     call: &str,
 ) -> JoinHandle<Answer> {
-    let app = app.clone();
-    let authorization = key(caller);
-    let call = call.to_owned();
-    tokio::spawn(async move {
-        send(
-            &app,
-            method,
-            path,
-            &[("authorization", &authorization), ("x-call", &call)],
-            Body::empty(),
-        )
-        .await
-    })
+    call_with(app, method, path, caller, call, Vec::new())
 }
 
 /// Lets every task run until none can go further, without moving the paused clock.
@@ -327,4 +338,51 @@ async fn a_route_that_doesnt_use_the_database_never_waits() {
     calls.release(2);
     assert_eq!(ready.await.unwrap().status, StatusCode::NO_CONTENT);
     assert_eq!(held.await.unwrap().status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_spend_reports_wait_in_the_spend_lane_whether_plain_or_base64() {
+    let (app, _, calls) = gated(10, 4);
+    let mcp = |caller: char, name: &str, mcp_name: &str| {
+        call_with(
+            &app,
+            "POST",
+            "/mcp",
+            caller,
+            name,
+            vec![("mcp-name", mcp_name.to_owned())],
+        )
+    };
+
+    // Three concurrent base64 spend_report calls from one caller: only one enters at a time.
+    let mut answers = vec![
+        mcp('a', "b64_a1", "=?base64?c3BlbmRfcmVwb3J0?="),
+        mcp('a', "b64_a2", "=?base64?c3BlbmRfcmVwb3J0?="),
+        mcp('a', "b64_a3", "=?base64?c3BlbmRfcmVwb3J0?="),
+    ];
+    settle().await;
+    assert_eq!(calls.entered(), ["b64_a1"]);
+
+    // Plain spend_report from a second caller takes the replica's second spend slot; a third
+    // caller's base64 spend_report waits behind both.
+    answers.push(mcp('b', "plain_b1", "spend_report"));
+    answers.push(mcp('c', "b64_c1", "=?base64?c3BlbmRfcmVwb3J0?="));
+    settle().await;
+    assert_eq!(calls.entered(), ["b64_a1", "plain_b1"]);
+
+    // Non-spend base64 and malformed base64 Mcp-Name headers stay in the general lane and do not
+    // wait behind spend reports.
+    answers.push(mcp('a', "list_apps", "=?base64?bGlzdF9hcHBz?="));
+    answers.push(mcp('a', "malformed", "=?base64?!!?="));
+    settle().await;
+    assert_eq!(
+        calls.entered(),
+        ["b64_a1", "plain_b1", "list_apps", "malformed"]
+    );
+
+    calls.release(answers.len());
+    for answer in answers {
+        assert_eq!(answer.await.unwrap().status, StatusCode::NO_CONTENT);
+    }
+    assert_eq!(calls.entered().len(), 7);
 }
