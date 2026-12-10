@@ -101,6 +101,7 @@ and 6); see [Migration notes](#migration-notes) for upgrade details across schem
 | `DATABASE_POOL_SIZE`        | no               | `10`              | Maximum Postgres connections per replica.                                                                                                                                                                                                                                                                |
 | `DATABASE_TIMEOUT_MS`       | no               | `5000`            | Statement and lock-wait timeout in milliseconds before failing a query.                                                                                                                                                                                                                                  |
 | `LOAD_PER_CALLER`           | no               | 1/3 of pool (`4`) | Max concurrent DB-backed requests per caller (API key, user session, agent, or client IP) per replica (`1`–`1,000`). Defaults to `ceil(DATABASE_POOL_SIZE / 3)`. Excess requests queue; see [Load](#load).                                                                                               |
+| `LOAD_PER_IP`               | no               | `LOAD_PER_CALLER` | Max concurrent general-lane DB-backed requests per client IP per replica across all bearer tokens and unauthenticated requests (`1`–`1,000`). Defaults to `LOAD_PER_CALLER`. Raise this if many legitimate tenants share a single NAT egress IP.                                                        |
 | `LOAD_BUDGET_MS`            | no               | `5000`            | Maximum total latency budget (queue wait + execution) in milliseconds before shedding load (`100`–`600,000`; 3× for spend reports).                                                                                                                                                                      |
 | `TRUSTED_PROXY_HOPS`        | no               | `0`               | Number of trusted reverse proxies appending to `X-Forwarded-For` (`0`–`10`), used to identify unauthenticated callers by IP (`1` behind a single ALB; `0` uses the direct peer address).                                                                                                                 |
 | `SHUTDOWN_DRAIN_MS`         | no               | `5000`            | Duration in milliseconds a shutting-down replica reports `/ready` as `503` while still accepting traffic.                                                                                                                                                                                                |
@@ -223,16 +224,19 @@ least 30s for the 25s defaults). No `preStop` hook is needed.
 ## Load
 
 Each replica gates database-backed requests through a per-replica FIFO queue bounded by
-`DATABASE_POOL_SIZE` concurrent slots. A single caller (identified by its bearer token hash, or by
-client IP for unauthenticated endpoints like OAuth callbacks) can hold at most `LOAD_PER_CALLER`
-slots at once. Heavy spend reports are further capped at 1 per caller and 2 per replica, with a
-3× query timeout (`15s` default) and 3× load budget.
+`DATABASE_POOL_SIZE` concurrent slots. A single caller (identified by its bearer token hash on
+authenticated endpoints, or by client IP on unauthenticated endpoints like OAuth callbacks) can hold
+at most `LOAD_PER_CALLER` slots at once. Each client IP is also capped at `LOAD_PER_IP` concurrent
+general-lane slots across all bearer tokens and unauthenticated requests (default equal to
+`LOAD_PER_CALLER`; raise `LOAD_PER_IP` when many legitimate tenants share one NAT egress IP). Heavy
+spend reports are further capped at 1 per caller, 1 per IP, and 2 per replica, with a 3× query
+timeout (`15s` default) and 3× load budget.
 
 If a queued request cannot finish within `LOAD_BUDGET_MS` based on recent latency estimates,
 Tidegate sheds it immediately before executing anything:
 
-- `429 TooManyRequests` (with `Retry-After`) when the caller's own concurrency saturated its
-  per-caller cap.
+- `429 TooManyRequests` (with `Retry-After`) when the caller's or client IP's concurrency saturated
+  its cap.
 - `503 Unavailable` (`code: "busy"`, with `Retry-After`) when the replica's overall pool is
   saturated.
 

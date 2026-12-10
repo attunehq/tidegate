@@ -7,7 +7,8 @@ use std::time::Duration;
 use axum::http::Method;
 use tidegate_domain::credentials::hash_key;
 use tidegate_domain::load::{
-    CallerKey, Lane, caller, client_address, expected_wait, hopeless, lane, retry_after,
+    CallerKey, GatedRoute, Lane, caller, client_address, expected_wait, hopeless, lane,
+    retry_after, route,
 };
 
 fn ip(text: &str) -> IpAddr {
@@ -78,6 +79,51 @@ fn a_spend_report_waits_in_its_own_lane_from_the_api_or_mcp() {
         lane(&Method::POST, "/tenants//spend", None),
         Some(Lane::General)
     );
+}
+
+#[test]
+fn gated_routes_classify_whether_they_accept_bearer_authentication() {
+    for (method, path, mcp_name, expected_lane) in [
+        (Method::GET, "/tenants/org_a/meters", None, Lane::General),
+        (
+            Method::POST,
+            "/tenants/org_a/reservations",
+            None,
+            Lane::General,
+        ),
+        (Method::POST, "/tenants/org_a/spend", None, Lane::Spend),
+        (Method::GET, "/tenants", None, Lane::General),
+        (Method::GET, "/account", None, Lane::General),
+        (Method::POST, "/account/sign-out", None, Lane::General),
+        (Method::POST, "/mcp", None, Lane::General),
+        (Method::POST, "/mcp", Some("spend_report"), Lane::Spend),
+    ] {
+        assert_eq!(
+            route(&method, path, mcp_name),
+            Some(GatedRoute {
+                lane: expected_lane,
+                accepts_bearer: true,
+            }),
+            "{method} {path}"
+        );
+    }
+    for (method, path) in [
+        (Method::POST, "/oauth/register"),
+        (Method::POST, "/oauth/token"),
+        (Method::POST, "/alert-address-confirmations"),
+        (Method::POST, "/github/webhook"),
+        (Method::GET, "/auth/callback"),
+        (Method::GET, "/auth/github/callback"),
+    ] {
+        assert_eq!(
+            route(&method, path, None),
+            Some(GatedRoute {
+                lane: Lane::General,
+                accepts_bearer: false,
+            }),
+            "{method} {path}"
+        );
+    }
 }
 
 #[test]

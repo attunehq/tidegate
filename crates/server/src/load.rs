@@ -36,8 +36,8 @@ use tidegate_domain::config::LoadConfig;
 use tidegate_domain::credentials::{ApiBearer, parse_bearer};
 use tidegate_domain::errors::{Never, TooManyRequests, Unavailable};
 use tidegate_domain::load::{
-    CallerKey, Lane, SPEND_FACTOR, SPEND_PER_CALLER, SPEND_PER_REPLICA, client_address, hopeless,
-    lane, retry_after,
+    CallerKey, Lane, SPEND_FACTOR, SPEND_PER_CALLER, SPEND_PER_IP, SPEND_PER_REPLICA,
+    client_address, hopeless, retry_after, route,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
@@ -81,7 +81,11 @@ struct LaneLines {
     budget: Duration,
     /// How many of the lane's slots each caller has.
     per_caller: usize,
-    /// Each caller's line, while it has a call in flight or waiting, and how many it has.
+    /// How many of the lane's slots each client IP has, across all bearer tokens and
+    /// unauthenticated requests.
+    per_ip: usize,
+    /// Each caller's or client IP's line, while it has a call in flight or waiting, and how many
+    /// it has.
     callers: Mutex<HashMap<CallerKey, Member>>,
     /// The replica's line of the lane's own, before its slots every call shares: the spend
     /// lane's, none for the general lane.
@@ -91,7 +95,7 @@ struct LaneLines {
 }
 
 /// A caller's line in a lane, and how many of its calls hold or wait for one of its slots.
-/// `line` is created lazily only once a caller saturates `per_caller` slots.
+/// `line` is created lazily only once a caller saturates its slot limit.
 #[derive(Debug)]
 struct Member {
     line: Option<Arc<Line>>,
@@ -101,10 +105,11 @@ struct Member {
 impl Gate {
     /// The gate for a replica whose pool has `pool_size` connections, by `config`.
     pub fn new(pool_size: u32, config: &LoadConfig) -> Self {
-        let lanes = |budget: Duration, per_caller: usize, own: Option<Line>| {
+        let lanes = |budget: Duration, per_caller: usize, per_ip: usize, own: Option<Line>| {
             Arc::new(LaneLines {
                 budget,
                 per_caller,
+                per_ip,
                 callers: Mutex::new(HashMap::new()),
                 own,
                 held: Estimate::default(),
@@ -114,10 +119,16 @@ impl Gate {
             inner: Arc::new(Inner {
                 proxy_hops: config.proxy_hops,
                 replica: Line::new(count(pool_size)),
-                general: lanes(config.budget, count(config.per_caller), None),
+                general: lanes(
+                    config.budget,
+                    count(config.per_caller),
+                    count(config.per_ip),
+                    None,
+                ),
                 spend: lanes(
                     config.budget.saturating_mul(SPEND_FACTOR),
                     SPEND_PER_CALLER,
+                    SPEND_PER_IP,
                     Some(Line::new(SPEND_PER_REPLICA)),
                 ),
             }),
@@ -139,13 +150,14 @@ impl Gate {
             .sum()
     }
 
-    /// Takes the slots a call of `lane` from `caller`, arrived at `arrived`, needs, waiting its
-    /// turn for each; or the refusal, once it is clear the call can't be served within the lane's
-    /// budget.
+    /// Takes the slots a call of `lane` from `caller` (and `address`, when keyed by bearer token
+    /// with a known client IP), arrived at `arrived`, needs, waiting its turn for each; or the
+    /// refusal, once it is clear the call can't be served within the lane's budget.
     async fn admit(
         &self,
         lane: Lane,
         caller: CallerKey,
+        address: Option<IpAddr>,
         arrived: Instant,
     ) -> Result<Admitted, Refused> {
         let lines = match lane {
@@ -158,6 +170,17 @@ impl Gate {
         let own = match caller_line {
             Some(line) => Some(line.enter(deadline, held).await.map_err(Refused::Caller)?),
             None => None,
+        };
+        let (joined_ip, ip_slot) = match address {
+            Some(ip) => {
+                let (joined_ip, ip_line) = Joined::new(lines, CallerKey::Address(ip));
+                let ip_slot = match ip_line {
+                    Some(line) => Some(line.enter(deadline, held).await.map_err(Refused::Caller)?),
+                    None => None,
+                };
+                (Some(joined_ip), ip_slot)
+            }
+            None => (None, None),
         };
         let lane_slot = match &lines.own {
             Some(line) => Some(line.enter(deadline, held).await.map_err(Refused::Replica)?),
@@ -172,7 +195,8 @@ impl Gate {
         Ok(Admitted {
             lines: Arc::clone(lines),
             started: now(),
-            _slots: [Some(slot), lane_slot, own],
+            _slots: [Some(slot), lane_slot, ip_slot, own],
+            _joined_ip: joined_ip,
             _joined: joined,
         })
     }
@@ -184,9 +208,12 @@ struct Admitted {
     lines: Arc<LaneLines>,
     /// When it took the replica's slot.
     started: Instant,
-    /// The replica's slot, the lane's own if it has one, and the caller's, given back in that
-    /// order.
-    _slots: [Option<OwnedSemaphorePermit>; 3],
+    /// The replica's slot, the lane's own if it has one, the client IP's if it has one, and the
+    /// caller's, given back in that order.
+    _slots: [Option<OwnedSemaphorePermit>; 4],
+    /// The call's place among its client IP's calls (when keyed by token with a known IP), which
+    /// lets the IP's line go once its last call ends.
+    _joined_ip: Option<Joined>,
     /// The call's place among its caller's calls, which lets the caller's line go once the last
     /// one ends.
     _joined: Joined,
@@ -245,6 +272,10 @@ struct Joined {
 
 impl Joined {
     fn new(lines: &Arc<LaneLines>, caller: CallerKey) -> (Self, Option<Arc<Line>>) {
+        let limit = match caller {
+            CallerKey::Address(_) => lines.per_ip,
+            CallerKey::Token(_) | CallerKey::Unknown => lines.per_caller,
+        };
         let mut callers = lines.callers.lock().unwrap_or_else(PoisonError::into_inner);
         let member = callers.entry(caller.clone()).or_insert_with(|| Member {
             line: None,
@@ -252,10 +283,10 @@ impl Joined {
         });
         let line = if let Some(line) = &member.line {
             Some(Arc::clone(line))
-        } else if member.calls < lines.per_caller {
+        } else if member.calls < limit {
             None
         } else {
-            let created = Arc::new(Line::with_available(0, lines.per_caller));
+            let created = Arc::new(Line::with_available(0, limit));
             member.line = Some(Arc::clone(&created));
             Some(created)
         };
@@ -395,13 +426,13 @@ impl Estimate {
 }
 
 /// The middleware: a request to a route that uses the database waits in its lane
-/// ([`lane`]) for its slots, which it holds until it has answered; any other passes untouched.
+/// ([`route`]) for its slots, which it holds until it has answered; any other passes untouched.
 /// Its body is read whole first, before it waits, so a client that sends one slowly holds no
 /// slot while it does; the budget runs from when its headers arrived.
 pub async fn gate(State(gate): State<Gate>, request: Request, next: Next) -> Response {
     let arrived = now();
     let headers = request.headers();
-    let Some(lane) = lane(
+    let Some(gated) = route(
         request.method(),
         request.uri().path(),
         text(headers, MCP_NAME),
@@ -412,14 +443,15 @@ pub async fn gate(State(gate): State<Gate>, request: Request, next: Next) -> Res
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(address)| address.ip().to_canonical());
-    let (caller, bearer) = caller_and_bearer(headers, peer, gate.inner.proxy_hops);
+    let (caller, address, bearer) =
+        caller_and_bearer(headers, peer, gate.inner.proxy_hops, gated.accepts_bearer);
     let (mut parts, body) = request.into_parts();
     let body = match Bytes::from_request(Request::new(body), &()).await {
         Ok(body) => body,
         Err(rejection) => return body_rejection(&rejection).into_response(),
     };
     parts.extensions.insert(PreParsedBearer(bearer));
-    match gate.admit(lane, caller, arrived).await {
+    match gate.admit(gated.lane, caller, address, arrived).await {
         Ok(admitted) => {
             let response = next.run(Request::from_parts(parts, Body::from(body))).await;
             admitted.finish();
@@ -429,26 +461,33 @@ pub async fn gate(State(gate): State<Gate>, request: Request, next: Next) -> Res
     }
 }
 
-/// Who sent the request, as the gate tells callers apart, alongside any pre-parsed REST API
-/// bearer credential so [`crate::http::extract::Credential`] doesn't hash the token a second time.
+/// Who sent the request, as the gate tells callers apart, alongside the client IP (when keyed by
+/// bearer token so the gate also enforces the per-IP cap) and any pre-parsed REST API bearer
+/// credential so [`crate::http::extract::Credential`] doesn't hash the token a second time.
+/// Unauthenticated routes (`accepts_bearer == false`) ignore `Authorization` and always key by
+/// client address.
 fn caller_and_bearer(
     headers: &HeaderMap,
     peer: Option<IpAddr>,
     proxy_hops: u32,
-) -> (CallerKey, Option<ApiBearer>) {
-    if let Some(parsed) = text(headers, AUTHORIZATION.as_str()).and_then(parse_bearer) {
-        let caller = CallerKey::Token(parsed.hash().to_owned());
-        return (caller, parsed.into_api_bearer());
-    }
+    accepts_bearer: bool,
+) -> (CallerKey, Option<IpAddr>, Option<ApiBearer>) {
     let forwarded = headers
         .get_all(FORWARDED_FOR)
         .iter()
         .filter_map(|value| value.to_str().ok());
-    let caller = match client_address(forwarded, peer, proxy_hops) {
+    let address = client_address(forwarded, peer, proxy_hops);
+    if accepts_bearer
+        && let Some(parsed) = text(headers, AUTHORIZATION.as_str()).and_then(parse_bearer)
+    {
+        let caller = CallerKey::Token(parsed.hash().to_owned());
+        return (caller, address, parsed.into_api_bearer());
+    }
+    let caller = match address {
         Some(address) => CallerKey::Address(address),
         None => CallerKey::Unknown,
     };
-    (caller, None)
+    (caller, None, None)
 }
 
 /// A header's value, as text, if it is.

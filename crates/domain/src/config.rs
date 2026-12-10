@@ -44,13 +44,19 @@ impl fmt::Debug for DatabaseConfig {
 }
 
 /// The load gate in front of the pool (DESIGN.md, "Load"): each replica takes at most the pool's
-/// size of calls that use the database at once, and each caller at most `per_caller` of them;
-/// the rest wait their turn, for up to `budget`.
+/// size of calls that use the database at once, each caller at most `per_caller` of them, and
+/// each client IP at most `per_ip` of them; the rest wait their turn, for up to `budget`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadConfig {
     /// `LOAD_PER_CALLER`: 1 to 1000, default a third of `DATABASE_POOL_SIZE`, rounded up (4 of
     /// 10). How many of a replica's calls one caller has in flight at once.
     pub per_caller: u32,
+    /// `LOAD_PER_IP`: 1 to 1000, default equal to `LOAD_PER_CALLER` (a third of
+    /// `DATABASE_POOL_SIZE`, rounded up). How many of a replica's general-lane calls one client
+    /// IP has in flight at once across all bearer tokens and unauthenticated requests, preventing
+    /// a single IP from exhausting replica slots by rotating synthetic bearer tokens. Raise this
+    /// for deployments where many legitimate tenants share one NAT egress IP.
+    pub per_ip: u32,
     /// `LOAD_BUDGET_MS`: 100 to 600000, default 5000. How long a call may take, waiting for its
     /// turn included, before it is refused for want of a slot: refused as soon as it is clear
     /// that it can't be served in that time, and at the latest when the time is up.
@@ -65,8 +71,10 @@ pub struct LoadConfig {
 impl LoadConfig {
     /// The defaults for a pool of `pool_size` connections.
     pub fn for_pool(pool_size: u32) -> Self {
+        let per_caller = default_per_caller(pool_size);
         Self {
-            per_caller: default_per_caller(pool_size),
+            per_caller,
+            per_ip: per_caller,
             budget: Duration::from_millis(DEFAULT_LOAD_BUDGET_MS),
             proxy_hops: 0,
         }
@@ -397,7 +405,8 @@ fn read_database(read: &mut Reader<'_>) -> Option<DatabaseConfig> {
     })
 }
 
-/// `LOAD_PER_CALLER`, `LOAD_BUDGET_MS`, and `TRUSTED_PROXY_HOPS`, for a pool of `pool_size`.
+/// `LOAD_PER_CALLER`, `LOAD_PER_IP`, `LOAD_BUDGET_MS`, and `TRUSTED_PROXY_HOPS`, for a pool of
+/// `pool_size`.
 fn read_load(read: &mut Reader<'_>, pool_size: u32) -> LoadConfig {
     let per_caller = read.integer(
         "LOAD_PER_CALLER",
@@ -405,10 +414,12 @@ fn read_load(read: &mut Reader<'_>, pool_size: u32) -> LoadConfig {
         1,
         1_000,
     );
+    let per_ip = read.integer("LOAD_PER_IP", per_caller, 1, 1_000);
     let budget = read.integer("LOAD_BUDGET_MS", DEFAULT_LOAD_BUDGET_MS, 100, 600_000);
     let proxy_hops = read.integer("TRUSTED_PROXY_HOPS", 0, 0, 10);
     LoadConfig {
         per_caller: u32::try_from(per_caller).unwrap_or(1),
+        per_ip: u32::try_from(per_ip).unwrap_or(1),
         budget: Duration::from_millis(budget),
         proxy_hops: u32::try_from(proxy_hops).unwrap_or(0),
     }

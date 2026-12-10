@@ -867,16 +867,22 @@ Every database-backed route passes through an in-memory per-replica load gate
 calls rather than requests per second. Concurrency limits track actual pool and Postgres saturation
 directly, preventing one bursty caller or slow spend report from exhausting a replica's connections.
 
-- **Slots:** Each replica allows as many concurrent DB calls as its pool size, and each caller is
-  capped at `LOAD_PER_CALLER` slots (default `ceil(pool_size / 3)`, e.g., 4 of 10), so at least
-  three callers are needed to saturate a replica. Slots are held until the response completes or the
-  client disconnects; per-caller semaphores are allocated lazily only when a caller saturates its
-  slots, and the hold-time EWMA is updated lock-free.
-- **Caller identification:** Identified synchronously from the request before any DB query: the
-  SHA-256 of any Tidegate-prefixed bearer token (API key, session, or agent token), computed once
-  and passed to the `Credential` extractor via request extensions to avoid hashing twice. Floods of
-  invalid tokens stay bounded in their own queue. Unauthenticated DB routes (OAuth callbacks,
-  token exchange, client registration) key by client IP: either the socket IP or, when
+- **Slots:** Each replica allows as many concurrent DB calls as its pool size. Each caller is
+  capped at `LOAD_PER_CALLER` slots (default `ceil(pool_size / 3)`, e.g., 4 of 10), and each client
+  IP is capped at `LOAD_PER_IP` slots across all bearer tokens and unauthenticated requests (default
+  equal to `LOAD_PER_CALLER`; raise `LOAD_PER_IP` for deployments where many legitimate tenants
+  share one NAT egress IP), so at least three callers or IPs are needed to saturate a replica. Slots
+  are held until the response completes or the client disconnects; per-caller and per-IP semaphores
+  are allocated lazily only when a key saturates its slots, and the hold-time EWMA is updated
+  lock-free.
+- **Caller identification:** Identified synchronously from the request before any DB query, based on
+  whether the route accepts bearer authentication (`tidegate_domain::load::route`). Authenticated
+  routes (tenant APIs, account APIs, MCP) key by the SHA-256 of any Tidegate-prefixed bearer token
+  (API key, session, or agent token), computed once and passed to the `Credential` extractor via
+  request extensions to avoid hashing twice, and also enforce the per-IP cap so rotating synthetic
+  tokens from one IP cannot exhaust replica slots. Unauthenticated DB routes (OAuth token exchange
+  and client registration, sign-in callbacks, alert-address confirmations, GitHub webhook) ignore
+  `Authorization` and always key by client IP: either the socket IP or, when
   `TRUSTED_PROXY_HOPS > 0`, the Nth entry from the right in `X-Forwarded-For` (falling back to the
   socket IP if malformed or too short; default `0` ignores the header).
 - **Queueing and early rejection:** Calls finding no free slot wait FIFO (fair tokio semaphore) up
@@ -888,14 +894,14 @@ directly, preventing one bursty caller or slow spend report from exhausting a re
   directly without intermediate JSON maps, JSON payloads fast-path `serde_json::from_slice` before
   invoking `serde_path_to_error` on failure, and stdout request logs format and flush in batches on
   a dedicated background writer thread.
-- **Refusals:** Per-caller saturation returns `429 TooManyRequests`; replica saturation returns
-  `503 Unavailable` (`code: "busy"`). Both include an integer `Retry-After` header (at least `1`
-  second) based on estimated drain time, and execute no database work.
+- **Refusals:** Per-caller or per-IP saturation returns `429 TooManyRequests`; replica saturation
+  returns `503 Unavailable` (`code: "busy"`). Both include an integer `Retry-After` header (at least
+  `1` second) based on estimated drain time, and execute no database work.
 - **Spend report lane:** Because spend reports can run for seconds, they use a separate nested lane
-  (1 per caller, 2 per replica, plus a shared replica slot) with 3× timeouts (15 s DB statement
-  timeout, 15 s load budget). Reports cannot starve reservations, and reservations cannot block
-  reports. MCP spend reports enter the same lane via the `Mcp-Name` header (validated against the
-  JSON-RPC body).
+  (1 per caller, 1 per IP, 2 per replica, plus a shared replica slot) with 3× timeouts (15 s DB
+  statement timeout, 15 s load budget). Reports cannot starve reservations, and reservations cannot
+  block reports. MCP spend reports enter the same lane via the `Mcp-Name` header (validated against
+  the JSON-RPC body).
 - **Ungated routes:** `/health`, `/ready` (must answer even under saturation so load balancers keep
   the replica in rotation), `/openapi.json`, static web assets, legacy guide redirects, OAuth
   metadata/preflights, sign-in initiation, and deployment-specific routes.

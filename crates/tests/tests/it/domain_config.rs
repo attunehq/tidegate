@@ -73,11 +73,12 @@ fn defaults_every_optional_setting() {
     assert_eq!(config.shutdown_drain, Duration::from_secs(5));
     assert_eq!(config.shutdown_timeout, Duration::from_secs(20));
     assert_eq!(config.client_dir, None);
-    // A third of the pool a caller, five seconds a call, and no proxy's header trusted.
+    // A third of the pool a caller and per IP, five seconds a call, and no proxy's header trusted.
     assert_eq!(
         config.load,
         LoadConfig {
             per_caller: 4,
+            per_ip: 4,
             budget: Duration::from_secs(5),
             proxy_hops: 0,
         }
@@ -99,6 +100,14 @@ fn gives_each_caller_a_third_of_the_pool_it_is_given_unless_told() {
         ("LOAD_PER_CALLER", "2"),
     ]));
     assert_eq!(config.load.per_caller, 2);
+    assert_eq!(config.load.per_ip, 2);
+    let shared_egress = accept(&env(&[
+        ("DATABASE_POOL_SIZE", "30"),
+        ("LOAD_PER_CALLER", "2"),
+        ("LOAD_PER_IP", "8"),
+    ]));
+    assert_eq!(shared_egress.load.per_caller, 2);
+    assert_eq!(shared_egress.load.per_ip, 8);
 }
 
 /// GitHub's OAuth App, as a deploy sets it.
@@ -173,6 +182,7 @@ fn reads_every_setting_it_is_given() {
         ("SHUTDOWN_TIMEOUT_MS", "1000"),
         ("CLIENT_DIR", "/app/client"),
         ("LOAD_PER_CALLER", "3"),
+        ("LOAD_PER_IP", "6"),
         ("LOAD_BUDGET_MS", "2500"),
         ("TRUSTED_PROXY_HOPS", "1"),
     ]));
@@ -180,6 +190,7 @@ fn reads_every_setting_it_is_given() {
         config.load,
         LoadConfig {
             per_caller: 3,
+            per_ip: 6,
             budget: Duration::from_millis(2500),
             proxy_hops: 1,
         }
@@ -227,6 +238,7 @@ fn names_every_malformed_variable_at_once_in_the_order_read() {
         ("DATABASE_POOL_SIZE", "0"),
         ("DATABASE_TIMEOUT_MS", "1e3"),
         ("LOAD_PER_CALLER", "0"),
+        ("LOAD_PER_IP", "1001"),
         ("LOAD_BUDGET_MS", "50"),
         ("TRUSTED_PROXY_HOPS", "-1"),
         ("GOOGLE_CLIENT_ID", "not-a-google-client"),
@@ -255,6 +267,7 @@ fn names_every_malformed_variable_at_once_in_the_order_read() {
             "DATABASE_POOL_SIZE",
             "DATABASE_TIMEOUT_MS",
             "LOAD_PER_CALLER",
+            "LOAD_PER_IP",
             "LOAD_BUDGET_MS",
             "TRUSTED_PROXY_HOPS",
             "GOOGLE_CLIENT_ID",

@@ -72,23 +72,20 @@ async fn failing(State(calls): State<Calls>, headers: HeaderMap) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
-/// The routes, behind a gate for a pool of `pool_size` with `per_caller` slots each and a
-/// five-second budget.
-fn gated(pool_size: u32, per_caller: u32) -> (Router, Gate, Calls) {
-    let gate = Gate::new(
-        pool_size,
-        &LoadConfig {
-            per_caller,
-            budget: Duration::from_secs(5),
-            proxy_hops: 0,
-        },
-    );
+/// The routes, behind a gate for a pool of `pool_size` with `config`.
+fn gated_with(pool_size: u32, config: &LoadConfig) -> (Router, Gate, Calls) {
+    let gate = Gate::new(pool_size, config);
     let calls = Calls::new();
     let app = Router::new()
         .route("/tenants/org_a/meters", get(held))
+        .route("/tenants/org_legit/meters", get(held))
         .route("/tenants/org_a/apps", get(second))
         .route("/tenants/org_a/keys", get(failing))
         .route("/tenants/org_a/spend", post(held))
+        .route("/tenants/org_test/spend", post(held))
+        .route("/oauth/register", post(held))
+        .route("/oauth/token", post(held))
+        .route("/auth/callback", get(held))
         .route("/ready", get(held))
         .with_state(calls.clone())
         .layer(axum::middleware::from_fn_with_state(
@@ -96,6 +93,20 @@ fn gated(pool_size: u32, per_caller: u32) -> (Router, Gate, Calls) {
             load::gate,
         ));
     (app, gate, calls)
+}
+
+/// The routes, behind a gate for a pool of `pool_size` with `per_caller` slots each and a
+/// five-second budget.
+fn gated(pool_size: u32, per_caller: u32) -> (Router, Gate, Calls) {
+    gated_with(
+        pool_size,
+        &LoadConfig {
+            per_caller,
+            per_ip: per_caller,
+            budget: Duration::from_secs(5),
+            proxy_hops: 0,
+        },
+    )
 }
 
 /// A caller's bearer token: a well-formed key, told apart by `name`'s letter.
@@ -120,6 +131,35 @@ fn call(
             method,
             path,
             &[("authorization", &authorization), ("x-call", &call)],
+            Body::empty(),
+        )
+        .await
+    })
+}
+
+/// Sends `method path` as `caller`, named `call`, with `X-Forwarded-For: forwarded`, in a task of
+/// its own.
+fn call_from(
+    app: &Router,
+    method: &'static str,
+    path: &'static str,
+    caller: char,
+    forwarded: &'static str,
+    call: &str,
+) -> JoinHandle<Answer> {
+    let app = app.clone();
+    let authorization = key(caller);
+    let call = call.to_owned();
+    tokio::spawn(async move {
+        send(
+            &app,
+            method,
+            path,
+            &[
+                ("authorization", &authorization),
+                ("x-forwarded-for", forwarded),
+                ("x-call", &call),
+            ],
             Body::empty(),
         )
         .await
@@ -327,4 +367,180 @@ async fn a_route_that_doesnt_use_the_database_never_waits() {
     calls.release(2);
     assert_eq!(ready.await.unwrap().status, StatusCode::NO_CONTENT);
     assert_eq!(held.await.unwrap().status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rotating_synthetic_tokens_from_one_ip_cannot_starve_other_tenants_on_spend() {
+    let (app, gate, calls) = gated_with(
+        2,
+        &LoadConfig {
+            per_caller: 1,
+            per_ip: 1,
+            budget: Duration::from_secs(5),
+            proxy_hops: 1,
+        },
+    );
+    let first = call_from(
+        &app,
+        "POST",
+        "/tenants/org_test/spend",
+        'A',
+        "198.51.100.10",
+        "flood-1",
+    );
+    settle().await;
+    let second = call_from(
+        &app,
+        "POST",
+        "/tenants/org_test/spend",
+        'B',
+        "198.51.100.10",
+        "flood-2",
+    );
+    settle().await;
+    // Only one concurrent spend report from 198.51.100.10 may enter SPEND_PER_REPLICA.
+    assert_eq!(calls.entered(), ["flood-1"]);
+
+    // A legitimate tenant on another IP still gets a replica slot and succeeds with 204.
+    let legit = call_from(
+        &app,
+        "GET",
+        "/tenants/org_legit/meters",
+        'L',
+        "203.0.113.20",
+        "legit",
+    );
+    settle().await;
+    assert_eq!(calls.entered(), ["flood-1", "legit"]);
+
+    // The second flooding request from the same IP is refused with 429 and Retry-After.
+    let refused = second.await.unwrap();
+    refused.envelope(429, "TooManyRequests");
+    assert_eq!(refused.header("retry-after"), "1");
+    assert_eq!(calls.entered(), ["flood-1", "legit"]);
+
+    calls.release(2);
+    assert_eq!(legit.await.unwrap().status, StatusCode::NO_CONTENT);
+    assert_eq!(first.await.unwrap().status, StatusCode::NO_CONTENT);
+    assert_eq!(gate.callers(), 0, "idle token and IP buckets are evicted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn unauthenticated_routes_ignore_authorization_and_share_one_ip_bucket() {
+    let (app, gate, calls) = gated_with(
+        2,
+        &LoadConfig {
+            per_caller: 1,
+            per_ip: 1,
+            budget: Duration::from_secs(5),
+            proxy_hops: 1,
+        },
+    );
+    let first = call_from(
+        &app,
+        "POST",
+        "/oauth/register",
+        'A',
+        "198.51.100.10",
+        "reg-1",
+    );
+    settle().await;
+    let second = call_from(
+        &app,
+        "POST",
+        "/oauth/register",
+        'B',
+        "198.51.100.10",
+        "reg-2",
+    );
+    let third = call_from(&app, "GET", "/auth/callback", 'C', "198.51.100.10", "cb-1");
+    settle().await;
+    assert_eq!(calls.entered(), ["reg-1"]);
+
+    // Legitimate tenant on another IP still gets the free replica slot.
+    let legit = call_from(
+        &app,
+        "GET",
+        "/tenants/org_legit/meters",
+        'L',
+        "203.0.113.20",
+        "legit",
+    );
+    settle().await;
+    assert_eq!(calls.entered(), ["reg-1", "legit"]);
+
+    for waiting in [second, third] {
+        let refused = waiting.await.unwrap();
+        refused.envelope(429, "TooManyRequests");
+        assert_eq!(refused.header("retry-after"), "1");
+    }
+
+    calls.release(2);
+    assert_eq!(legit.await.unwrap().status, StatusCode::NO_CONTENT);
+    assert_eq!(first.await.unwrap().status, StatusCode::NO_CONTENT);
+    assert_eq!(gate.callers(), 0, "idle IP buckets are evicted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_egress_per_ip_allows_multiple_tokens_without_one_token_starving_another() {
+    let (app, gate, calls) = gated_with(
+        4,
+        &LoadConfig {
+            per_caller: 1,
+            per_ip: 2,
+            budget: Duration::from_secs(5),
+            proxy_hops: 1,
+        },
+    );
+    // Token A takes 1 caller slot + 1 IP slot; a second call from Token A queues on Token A
+    // without consuming the second IP slot.
+    let a1 = call_from(
+        &app,
+        "GET",
+        "/tenants/org_a/meters",
+        'A',
+        "198.51.100.10",
+        "a1",
+    );
+    settle().await;
+    let a2 = call_from(
+        &app,
+        "GET",
+        "/tenants/org_a/meters",
+        'A',
+        "198.51.100.10",
+        "a2",
+    );
+    settle().await;
+    // Token B from the same NAT IP can still take the second IP slot.
+    let b1 = call_from(
+        &app,
+        "GET",
+        "/tenants/org_a/meters",
+        'B',
+        "198.51.100.10",
+        "b1",
+    );
+    settle().await;
+    // Token C from the same NAT IP hits the per_ip = 2 cap (even with a spoofed leftmost XFF).
+    let c1 = call_from(
+        &app,
+        "GET",
+        "/tenants/org_a/meters",
+        'C',
+        "203.0.113.99, 198.51.100.10",
+        "c1",
+    );
+    settle().await;
+    assert_eq!(calls.entered(), ["a1", "b1"]);
+
+    let refused_a2 = a2.await.unwrap();
+    refused_a2.envelope(429, "TooManyRequests");
+    let refused_c1 = c1.await.unwrap();
+    refused_c1.envelope(429, "TooManyRequests");
+
+    calls.release(2);
+    assert_eq!(a1.await.unwrap().status, StatusCode::NO_CONTENT);
+    assert_eq!(b1.await.unwrap().status, StatusCode::NO_CONTENT);
+    assert_eq!(gate.callers(), 0);
 }

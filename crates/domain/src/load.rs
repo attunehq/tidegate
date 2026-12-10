@@ -16,6 +16,9 @@ use crate::credentials::bearer_token_hash;
 /// The most spend reports one caller has in flight on a replica.
 pub const SPEND_PER_CALLER: usize = 1;
 
+/// The most spend reports one client IP has in flight on a replica, across all tokens.
+pub const SPEND_PER_IP: usize = 1;
+
 /// The most spend reports a replica has in flight, of every caller.
 pub const SPEND_PER_REPLICA: usize = 2;
 
@@ -35,43 +38,80 @@ pub enum Lane {
     Spend,
 }
 
-/// The lane a request waits in, by its method and path (and, for MCP, the `Mcp-Name` header,
+/// How the load gate classifies a route that uses the database: which lane it waits in and
+/// whether it accepts bearer authentication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatedRoute {
+    /// The lane the request waits in.
+    pub lane: Lane,
+    /// Whether the route accepts `Authorization: Bearer` tokens. Unauthenticated routes ignore
+    /// `Authorization` and always key by client address so rotating synthetic tokens cannot
+    /// bypass their per-IP cap.
+    pub accepts_bearer: bool,
+}
+
+/// How the gate handles a request, by its method and path (and, for MCP, the `Mcp-Name` header,
 /// which names the tool a `tools/call` runs, and which the MCP endpoint refuses unless it matches
 /// the body): every route that uses the database, which is the tenant and account APIs, MCP,
 /// OAuth's token and registration endpoints, the sign-in callbacks, confirming an alert
-/// address, and the GitHub App's webhook. `None` for everything else, which passes untouched: liveness and readiness, the
-/// OpenAPI document, the features the deployment offers, the web app's files,
-/// the guide's old addresses, OAuth's metadata and preflights, and starting a sign-in, none of
-/// which reads the database (`/ready` does, but must answer while the replica is busy, so the
-/// load balancer keeps it in rotation).
-pub fn lane(method: &Method, path: &str, mcp_name: Option<&str>) -> Option<Lane> {
+/// address, and the GitHub App's webhook. `None` for everything else, which passes untouched:
+/// liveness and readiness, the OpenAPI document, the features the deployment offers, the web
+/// app's files, the guide's old addresses, OAuth's metadata and preflights, and starting a
+/// sign-in, none of which reads the database (`/ready` does, but must answer while the replica is
+/// busy, so the load balancer keeps it in rotation).
+pub fn route(method: &Method, path: &str, mcp_name: Option<&str>) -> Option<GatedRoute> {
     let post = method == Method::POST;
     if let Some(rest) = path.strip_prefix("/tenants/") {
         // `/tenants/{tenant}/spend`: one segment, then the report.
         let spend = rest
             .split_once('/')
             .is_some_and(|(tenant, after)| !tenant.is_empty() && after == "spend");
-        return Some(if post && spend {
-            Lane::Spend
-        } else {
-            Lane::General
+        return Some(GatedRoute {
+            lane: if post && spend {
+                Lane::Spend
+            } else {
+                Lane::General
+            },
+            accepts_bearer: true,
         });
     }
     match path {
-        "/mcp" if post => Some(if mcp_name == Some("spend_report") {
-            Lane::Spend
-        } else {
-            Lane::General
+        "/mcp" if post => Some(GatedRoute {
+            lane: if mcp_name == Some("spend_report") {
+                Lane::Spend
+            } else {
+                Lane::General
+            },
+            accepts_bearer: true,
         }),
         "/oauth/token" | "/oauth/register" | "/alert-address-confirmations" | "/github/webhook"
             if post =>
         {
-            Some(Lane::General)
+            Some(GatedRoute {
+                lane: Lane::General,
+                accepts_bearer: false,
+            })
         }
-        "/tenants" | "/account" | "/auth/callback" | "/auth/github/callback" => Some(Lane::General),
-        _ if path.starts_with("/account/") => Some(Lane::General),
+        "/auth/callback" | "/auth/github/callback" => Some(GatedRoute {
+            lane: Lane::General,
+            accepts_bearer: false,
+        }),
+        "/tenants" | "/account" => Some(GatedRoute {
+            lane: Lane::General,
+            accepts_bearer: true,
+        }),
+        _ if path.starts_with("/account/") => Some(GatedRoute {
+            lane: Lane::General,
+            accepts_bearer: true,
+        }),
         _ => None,
     }
+}
+
+/// The lane a request waits in, by its method and path (and, for MCP, the `Mcp-Name` header).
+/// See [`route`] for the full route classification.
+pub fn lane(method: &Method, path: &str, mcp_name: Option<&str>) -> Option<Lane> {
+    route(method, path, mcp_name).map(|gated| gated.lane)
 }
 
 /// Who a request's caller is, to the gate, which gives each its own slots.
