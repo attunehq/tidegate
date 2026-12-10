@@ -29,6 +29,8 @@ integration.
   key, pricing a meter, setting a budget, and making a reservation.
 - [Calling Tidegate from a service](services.md) covers the HTTP API for reserving, settling, and
   handling errors.
+- [Performance](performance.md) covers how much latency a reservation adds and the throughput
+  limits to design around.
 
 ### Core concepts
 

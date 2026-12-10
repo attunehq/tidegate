@@ -1,7 +1,7 @@
 ---
 title: "Spend"
 summary: "Break down what your services spent over any time range by app, environment, vendor, meter, or label."
-order: 9
+order: 10
 ---
 
 # Spend

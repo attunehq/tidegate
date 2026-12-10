@@ -10,7 +10,8 @@ See [DESIGN.md](DESIGN.md) for the data model and architecture. The user guide l
 [docs/user-guide](docs/user-guide/_index.md) and is published at
 <https://attune.inc/tidegate/docs>. For self-hosting instructions see [Self-host](#self-host), for
 troubleshooting see [docs/operating.md](docs/operating.md), and for performance and load limits
-see [docs/benchmarks.md](docs/benchmarks.md). Ask questions in
+see [Performance](docs/user-guide/performance.md) (the full report is in
+[docs/benchmarks.md](docs/benchmarks.md)). Ask questions in
 [Discussions](https://tidegate.attune.inc/community) and file bugs in issues; see
 [SUPPORT.md](SUPPORT.md) for more.
 

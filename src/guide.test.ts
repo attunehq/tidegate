@@ -36,6 +36,7 @@ const PUBLISHED = [
   "getting-started",
   "organizations",
   "plans",
+  "performance",
 ];
 
 type Frontmatter = { title: string; summary: string; order: number };

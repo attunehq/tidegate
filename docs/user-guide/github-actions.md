@@ -1,7 +1,7 @@
 ---
 title: "GitHub Actions"
 summary: "Cap CI spend by metering GitHub Actions jobs with Tidegate's GitHub App or workflow action and stopping jobs that exceed a budget."
-order: 11
+order: 12
 ---
 
 # GitHub Actions

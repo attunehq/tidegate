@@ -1,7 +1,7 @@
 ---
 title: "Signing up and organizations"
 summary: "Signing in with Google or GitHub, creating an organization, inviting teammates, accepting invitations, and closing an organization or deleting your account."
-order: 14
+order: 15
 ---
 
 # Signing up and organizations

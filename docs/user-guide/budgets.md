@@ -1,7 +1,7 @@
 ---
 title: "Budgets"
 summary: "Budgets cap spend in repeating time windows, either in a single meter's units or in dollars across multiple meters."
-order: 5
+order: 6
 ---
 
 # Budgets

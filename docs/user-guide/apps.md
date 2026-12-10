@@ -1,7 +1,7 @@
 ---
 title: "Apps"
 summary: "Apps separate spend across your services or products, giving each its own API keys and budgets."
-order: 7
+order: 8
 ---
 
 # Apps

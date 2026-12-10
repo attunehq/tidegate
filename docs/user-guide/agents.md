@@ -1,7 +1,7 @@
 ---
 title: "Connecting an agent"
 summary: "Connect Claude Code, Codex, Antigravity, Grok Build, or another MCP client to Tidegate so an agent can inspect spend and manage your budgets."
-order: 12
+order: 13
 ---
 
 # Connecting an agent

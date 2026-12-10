@@ -1,7 +1,7 @@
 ---
 title: "API keys"
 summary: "How services authenticate with Tidegate: spender vs. manager roles, apps, environments, and rotation."
-order: 13
+order: 14
 ---
 
 # API keys

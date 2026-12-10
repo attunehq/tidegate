@@ -1,7 +1,7 @@
 ---
 title: "Plans and billing"
 summary: "Hosted Tidegate plans (Free, Pro, and Enterprise): what counts as a request, overage behavior, spend retention, and managing billing."
-order: 18
+order: 19
 ---
 
 # Plans and billing

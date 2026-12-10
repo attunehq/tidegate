@@ -1,7 +1,7 @@
 ---
 title: "History"
 summary: "The History page logs every change to your organization's configuration, including who made it and when."
-order: 16
+order: 17
 ---
 
 # History
