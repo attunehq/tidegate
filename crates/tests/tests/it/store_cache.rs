@@ -376,3 +376,72 @@ async fn key_last_used_at_refreshes_once_per_minute_with_warm_cache() {
     allowed(tenant.reserve(&key, &reserve_req("r3", "m", 1)).await).unwrap();
     assert_eq!(used_at().await, Some(Timestamp::try_from(later).unwrap()));
 }
+
+#[tokio::test]
+async fn cross_replica_spend_detects_price_change_and_key_revocation() {
+    let start = october() + 9 * HOUR;
+    let org = Org::new(start).await;
+    let replica_a = org.tenants.clone();
+    let replica_b = second_replica(&org);
+    let tenant_a = replica_a.get(org.id.clone());
+    let tenant_b = replica_b.get(org.id.clone());
+
+    let key = create_key(&tenant_a, "svc", KeyRole::Manager, None, None).await;
+    let meter: MeterDefinition = decode(json!({ "id": "m", "vendor": "acme", "vendorMeter": "m" }));
+    allowed(tenant_a.define_meter(&key, &meter).await).unwrap();
+    let initial_price: Price = decode(json!({
+        "meter": "m",
+        "startsAt": october(),
+        "microdollars": 2_000_000,
+        "units": 1_000_000,
+    }));
+    allowed(tenant_a.set_price(&key, &initial_price).await).unwrap();
+    allowed(tenant_a.reserve(&key, &reserve_req("r1", "m", 100)).await).unwrap();
+
+    let query = decode(json!({
+        "boundaries": [october(), october() + DAY],
+        "groupBy": [{ "_tag": "Meter" }],
+    }));
+
+    // Warm replica A's cache, then assert a warm cached `spend` takes at most 2 statements.
+    let first = allowed(tenant_a.spend(&key, &query).await);
+    assert_eq!(first.rows.len(), 1);
+    assert_eq!(first.rows[0].microdollars, 200);
+
+    let (warm_report, warm_stmts) = statements(tenant_a.spend(&key, &query)).await;
+    let warm_report = allowed(warm_report);
+    assert_eq!(warm_report.rows[0].microdollars, 200);
+    assert!(
+        warm_stmts <= 2,
+        "warm cached spend should execute at most 2 statements, got {warm_stmts}"
+    );
+
+    // Replica B adds a newer price starting at +8h (before the +9h reservation), advancing `tenants.last_change`.
+    let updated_price: Price = decode(json!({
+        "meter": "m",
+        "startsAt": october() + 8 * HOUR,
+        "microdollars": 5_000_000,
+        "units": 1_000_000,
+    }));
+    allowed(tenant_b.set_price(&admin(), &updated_price).await).unwrap();
+
+    // Replica A has a stale cached schedule (rate=2) yet MUST detect `last_change` mismatch,
+    // fall back cleanly, and report the new cost (500 microdollars).
+    let repriced = allowed(tenant_a.spend(&key, &query).await);
+    assert_eq!(repriced.rows.len(), 1);
+    assert_eq!(repriced.rows[0].microdollars, 500);
+
+    // Replica B revokes the API key.
+    let key_id = allowed(tenant_b.keys(&admin()).await)
+        .into_iter()
+        .find(|k| k.name.as_str() == "svc")
+        .unwrap()
+        .id;
+    allowed(tenant_b.revoke_key(&admin(), &key_id).await).unwrap();
+
+    // Replica A has a cached key yet MUST detect revocation inside Postgres and refuse.
+    assert_eq!(
+        refusal(tenant_a.spend(&key, &query).await),
+        Err(Refused::Unauthenticated)
+    );
+}

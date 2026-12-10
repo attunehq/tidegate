@@ -94,6 +94,7 @@ pub(crate) use self::reserve::FastReserve;
 use self::rows::{PriceRow, invalid, json, key_role, person_role};
 pub(crate) use self::rows::{Stated, TierColumns};
 pub use self::slack::{StartedInstall, take_slack_install};
+pub(crate) use self::spend::{FastSpend, spend_begin_sql};
 
 /// Why a ledger call failed. Each is a 500 for the call, and its transaction rolls back.
 #[derive(Debug, Snafu)]
@@ -790,15 +791,6 @@ impl<'c> Ledger<'c> {
             .await?
             .into_iter()
             .map(PriceRow::effective)
-            .collect()
-    }
-
-    /// Every price in effect of every meter, by meter, then start.
-    async fn all_prices(&mut self) -> Result<Vec<Price>, LedgerError> {
-        self.price_rows()
-            .await?
-            .into_iter()
-            .map(PriceRow::decode)
             .collect()
     }
 

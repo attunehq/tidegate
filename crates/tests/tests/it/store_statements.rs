@@ -487,3 +487,31 @@ async fn setting_the_alert_address() {
     // The address and its confirmation's mail are a statement each.
     assert_eq!(count, 5);
 }
+
+#[tokio::test]
+async fn a_spend_report_warm_cached_and_as_a_person() {
+    let shop = bench().await;
+    shop.reserve(&shop.manager, &bench_reservation("r1"))
+        .await
+        .unwrap();
+    let query = decode(json!({
+        "boundaries": [october(), october() + 24 * HOUR],
+        "groupBy": [{ "_tag": "App" }, { "_tag": "Meter" }],
+    }));
+
+    // Warm the key and tenant snapshot caches.
+    let first = allowed(shop.org.tenant().spend(&shop.manager, &query).await);
+    assert_eq!(first.rows.len(), 1);
+
+    // Warm key-authenticated spend: single-pass verified query + COMMIT (2 logged statements).
+    let (warm_report, warm_count) =
+        statements(shop.org.tenant().spend(&shop.manager, &query)).await;
+    assert_eq!(allowed(warm_report), first);
+    assert_eq!(warm_count, 2);
+
+    // Person-authenticated spend: membership lookup + metadata + single-pass query + COMMIT (4 logged statements).
+    let (person_report, person_count) =
+        statements(shop.org.tenant().spend(&member(), &query)).await;
+    assert_eq!(allowed(person_report), first);
+    assert_eq!(person_count, 4);
+}
