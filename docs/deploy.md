@@ -262,14 +262,15 @@ Based on load-testing the container image pinned to 1 CPU against co-located Pos
   throttling: a throttled replica holds Postgres row locks longer, stalling other reservations on
   the same budget.
 - **Throughput:** Postgres CPU and network round trips, not the Tidegate server, determine
-  throughput ([docs/benchmarks.md](benchmarks.md#results)). A reservation takes five round trips
-  and a settlement two, so co-locate replicas in the same availability zone as Postgres (cross-AZ
-  latency raises reservation latency from ~12 ms to ~19 ms). Reservations only contend when
-  charging the same budget's spend rows, capping a single organization's org-wide budgets at ~175
-  settled reservations/sec regardless of replica count. Across many organizations, two replicas
-  sustained ~1,100 settled reservations/sec before saturating a 2-core Postgres instance. Adding
-  replicas increases read and multi-tenant capacity, not single-org write throughput or Postgres
-  CPU.
+  throughput ([docs/benchmarks.md](benchmarks.md#results)). A warm reservation, settlement, or
+  budget read takes one round trip, so co-locate replicas in the same availability zone as Postgres
+  (a 2.5 ms cross-AZ round trip raises median reservation latency from ~4.7 ms to ~6.8 ms).
+  Reservations only contend when charging the same budget's spend rows, capping a single
+  organization's org-wide budgets at ~250 settled reservations/sec regardless of replica count.
+  Across many organizations, two replicas sustained ~1,500 settled reservations/sec on a 2-core
+  Postgres instance. Adding replicas increases read and multi-tenant capacity, not single-org write
+  throughput or Postgres CPU. The user guide's
+  [Performance](user-guide/performance.md#self-hosting) page summarizes this for self-hosters.
 
 ## Networking
 

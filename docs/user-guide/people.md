@@ -1,7 +1,7 @@
 ---
 title: "People and roles"
 summary: "What admins and members can view or change in an organization, and how to manage your team."
-order: 15
+order: 16
 ---
 
 # People and roles

@@ -1,7 +1,7 @@
 ---
 title: "Reservations and settlements"
 summary: "How services reserve a call's estimated cost beforehand and settle it afterward with the actual cost."
-order: 10
+order: 11
 ---
 
 # Reservations and settlements

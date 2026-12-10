@@ -52,7 +52,7 @@ against an already seeded database.
 
 | Scenario         | Workload per worker                                                                                                            |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `saas`           | Mixed traffic: 75% reserve-then-settle; 25% reading a single budget, listing budgets, listing meters, or a 30-day spend report |
+| `saas`           | Mixed traffic: 80% reserve-then-settle; 20% reading a single budget, listing budgets, listing meters, or a 30-day spend report |
 | `reserve-settle` | Reserve followed by settle                                                                                                     |
 | `reserve`        | Reservations only                                                                                                              |
 | `reserve-hot`    | Maximum contention: every reservation hits the exact same spend rows (busiest org, one meter, one customer)                    |

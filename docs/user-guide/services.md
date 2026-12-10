@@ -19,7 +19,8 @@ where `{organization}` is your organization ID. You can copy this full base URL 
 **Settings > Keys**. The examples below read it from `$TIDEGATE_ORGANIZATION`.
 
 The full API is specified by our OpenAPI schema at `https://tidegate.attune.inc/openapi.json`,
-which you can use to generate a typed client in most languages.
+which you can use to generate a typed client in most languages. For how much latency each call adds
+and how to keep it low, see [Performance](performance.md).
 
 ## Reserve before the call
 

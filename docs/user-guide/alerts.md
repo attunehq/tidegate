@@ -1,7 +1,7 @@
 ---
 title: "Budget alerts"
 summary: "Budget alerts post to Slack channels as spend approaches a limit, before reservations get denied. Channels can also get access changes."
-order: 6
+order: 7
 ---
 
 # Budget alerts

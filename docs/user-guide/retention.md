@@ -1,7 +1,7 @@
 ---
 title: "Data retention"
 summary: "How long your organization retains reservations, and how purges affect the Spend page and API reports."
-order: 17
+order: 18
 ---
 
 # Data retention

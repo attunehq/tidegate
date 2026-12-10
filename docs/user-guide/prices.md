@@ -1,7 +1,7 @@
 ---
 title: "Prices"
 summary: "Prices convert a meter's units into dollars for spend reports and dollar-based budgets."
-order: 4
+order: 5
 ---
 
 # Prices
