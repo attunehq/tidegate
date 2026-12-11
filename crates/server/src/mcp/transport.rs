@@ -17,9 +17,8 @@
 use axum::http::header::{ACCEPT, CONTENT_TYPE, ORIGIN};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value};
+use tidegate_domain::load::mcp_routing_header;
 
 use crate::http::extract::is_json;
 use crate::mcp::rpc::{
@@ -284,7 +283,7 @@ fn check_request(
         // A request without the parameter fails as the method's own invalid params, later.
         let named = headers
             .get("mcp-name")
-            .and_then(|raw| routing_header(raw.as_bytes()));
+            .and_then(|raw| mcp_routing_header(raw.as_bytes()));
         if named.as_deref() != Some(value) {
             return Err(mismatch(format!(
                 "the Mcp-Name header must carry params.{key}, {value:?}"
@@ -302,23 +301,6 @@ fn check_request(
 /// A header's value as text, if it is present and visible ASCII.
 fn header<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
     headers.get(name).and_then(|value| value.to_str().ok())
-}
-
-/// The value a routing header (`Mcp-Name`) carries: its text, or, for a value written as
-/// `=?base64?…?=`, the UTF-8 that the base64 between the markers decodes to. `None` for a value
-/// that is neither.
-fn routing_header(raw: &[u8]) -> Option<String> {
-    if let Some(encoded) = raw
-        .strip_prefix(b"=?base64?")
-        .and_then(|rest| rest.strip_suffix(b"?="))
-    {
-        let bytes = STANDARD.decode(encoded).ok()?;
-        return String::from_utf8(bytes).ok();
-    }
-    let text = std::str::from_utf8(raw).ok()?;
-    text.bytes()
-        .all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
-        .then(|| text.to_owned())
 }
 
 /// Whether the body is declared JSON ([`is_json`]).

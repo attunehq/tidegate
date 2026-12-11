@@ -9,6 +9,8 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use http::Method;
 
 use crate::credentials::bearer_token_hash;
@@ -58,11 +60,17 @@ pub fn lane(method: &Method, path: &str, mcp_name: Option<&str>) -> Option<Lane>
         });
     }
     match path {
-        "/mcp" if post => Some(if mcp_name == Some("spend_report") {
-            Lane::Spend
-        } else {
-            Lane::General
-        }),
+        "/mcp" if post => Some(
+            if mcp_name
+                .and_then(|raw| mcp_routing_header(raw.as_bytes()))
+                .as_deref()
+                == Some("spend_report")
+            {
+                Lane::Spend
+            } else {
+                Lane::General
+            },
+        ),
         "/oauth/token" | "/oauth/register" | "/alert-address-confirmations" | "/github/webhook"
             if post =>
         {
@@ -72,6 +80,23 @@ pub fn lane(method: &Method, path: &str, mcp_name: Option<&str>) -> Option<Lane>
         _ if path.starts_with("/account/") => Some(Lane::General),
         _ => None,
     }
+}
+
+/// The value a routing header (`Mcp-Name`) carries: its text, or, for a value written as
+/// `=?base64?…?=`, the UTF-8 that the base64 between the markers decodes to. `None` for a value
+/// that is neither.
+pub fn mcp_routing_header(raw: &[u8]) -> Option<String> {
+    if let Some(encoded) = raw
+        .strip_prefix(b"=?base64?")
+        .and_then(|rest| rest.strip_suffix(b"?="))
+    {
+        let bytes = STANDARD.decode(encoded).ok()?;
+        return String::from_utf8(bytes).ok();
+    }
+    let text = std::str::from_utf8(raw).ok()?;
+    text.bytes()
+        .all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
+        .then(|| text.to_owned())
 }
 
 /// Who a request's caller is, to the gate, which gives each its own slots.
