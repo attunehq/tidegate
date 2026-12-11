@@ -366,3 +366,185 @@ async fn a_price_keeps_its_tiers_and_refuses_tiers_on_a_meter_it_doesnt_have() {
     assert_eq!(history["entries"][0]["change"]["_tag"], "PriceRemoved");
     assert_eq!(history["entries"][0]["change"]["price"], same);
 }
+
+#[tokio::test]
+async fn a_spend_report_matches_the_domains_totals_across_tiers_cuts_vendors_and_labels() {
+    use tidegate_domain::ids::{LabelKey, MeterId};
+    use tidegate_domain::model::{Boundaries, Price, SpendQuery};
+    use tidegate_domain::num::Quantity;
+    use tidegate_domain::rules::prices::Schedules;
+    use tidegate_domain::rules::spend::{SpendTotals, spend_parts};
+    use tidegate_domain::rules::totals::Total;
+
+    let books = Books::new().await;
+    let tenant = books.org.tenant();
+
+    // Add a second vendor `beta` with a meter whose tiers measure `acme`'s `input` meter.
+    let beta_meter = decode(json!({
+        "id": "beta-out", "vendor": "beta", "vendorMeter": "out",
+    }));
+    allowed(tenant.define_meter(&books.manager, &beta_meter).await).unwrap();
+
+    // Multi-cut prices on `output` and `beta-out`:
+    // - [october, +4h): `output` uses Books::new's tiered [10, 15, 20]; `beta-out` is untiered at 5.
+    // - [+4h, +8h): `output` changes to untiered at 7; `beta-out` becomes tiered over ["input"]
+    //   at [5, 12] (step 1 from 100).
+    // - [+8h, +24h): `output` becomes tiered again over ["input", "cache"] at [11, 17, 25].
+    books.set(price("beta-out", october(), 5)).await.unwrap();
+    books
+        .set(price("output", october() + 4 * HOUR, 7))
+        .await
+        .unwrap();
+    let mut beta_tiered = price("beta-out", october() + 4 * HOUR, 5);
+    beta_tiered["tiers"] = json!({
+        "over": ["input"],
+        "steps": [{ "from": 100, "microdollars": 12, "units": 1 }],
+    });
+    books.set(beta_tiered).await.unwrap();
+    books
+        .set(tiered("output", october() + 8 * HOUR, [11, 17, 25]))
+        .await
+        .unwrap();
+
+    // Reservation 1 at +1h (cut 1): no labels, input=200 (step 1 for output), output=10, beta-out=10.
+    books.org.clock.set(october() + HOUR);
+    let r1 = decode(json!({
+        "id": "r1",
+        "quantities": { "input": 200, "output": 10, "beta-out": 10 },
+        "labels": {},
+    }));
+    allowed(tenant.reserve(&books.manager, &r1).await).unwrap();
+
+    // Reservation 2 at +5h (cut 2): labels {"zeta": "z", "alpha": "a"}, input=150 (step 1 for beta-out),
+    // output=10 (untiered=7), beta-out=10 (tiered step 1=12).
+    books.org.clock.set(october() + 5 * HOUR);
+    let r2 = decode(json!({
+        "id": "r2",
+        "quantities": { "input": 150, "output": 10, "beta-out": 10 },
+        "labels": { "zeta": "z", "alpha": "a" },
+    }));
+    allowed(tenant.reserve(&books.manager, &r2).await).unwrap();
+
+    // Reservation 3 at +9h (cut 3): labels {"beta": "b"}, cache=600 (step 2 for output),
+    // output=10 (tiered step 2=25), no beta-out.
+    books.org.clock.set(october() + 9 * HOUR);
+    let r3 = decode(json!({
+        "id": "r3",
+        "quantities": { "cache": 600, "output": 10 },
+        "labels": { "beta": "b" },
+    }));
+    allowed(tenant.reserve(&books.manager, &r3).await).unwrap();
+
+    // Build reference Schedules from the tenant's stored prices.
+    let stored_prices: Vec<Price> = allowed(tenant.prices(&books.manager).await)
+        .into_iter()
+        .map(|ep| ep.price())
+        .collect();
+    let schedules = Schedules::new(stored_prices);
+    let boundaries: Boundaries = decode(json!([october(), october() + 6 * HOUR, october() + DAY]));
+    let parts = spend_parts(&boundaries, &schedules);
+
+    // Helper computing exact reference SpendTotals for a reservation list grouped by [Vendor, Meter].
+    let vendor_of = |meter: &str| match meter {
+        "beta-out" => "beta",
+        _ => "acme",
+    };
+    let records: Vec<(i64, Vec<(&str, u64)>)> = vec![
+        (
+            october() + HOUR,
+            vec![("input", 200), ("output", 10), ("beta-out", 10)],
+        ),
+        (
+            october() + 5 * HOUR,
+            vec![("input", 150), ("output", 10), ("beta-out", 10)],
+        ),
+        (october() + 9 * HOUR, vec![("cache", 600), ("output", 10)]),
+    ];
+    let compute_ref = |vendor_filter: Option<&str>, meter_filter: Option<&str>| {
+        let mut totals = SpendTotals::new(&schedules);
+        for (at, lines) in &records {
+            let part = parts
+                .iter()
+                .find(|p| p.start.get() <= *at && *at < p.end.get())
+                .unwrap();
+            for &(meter, qty) in lines {
+                if vendor_filter.is_some_and(|v| vendor_of(meter) != v) {
+                    continue;
+                }
+                if meter_filter.is_some_and(|m| meter != m) {
+                    continue;
+                }
+                let step = schedules
+                    .price_at(meter, part.start.get())
+                    .map_or(0, |price| {
+                        price.step_for(|over: &MeterId| {
+                            lines
+                                .iter()
+                                .find(|&&(lm, _)| lm == over.as_str())
+                                .map(|&(_, q)| Quantity::try_from(q.cast_signed()).unwrap())
+                        })
+                    });
+                totals.add(
+                    part,
+                    vec![Some(vendor_of(meter).to_owned()), Some(meter.to_owned())],
+                    MeterId::parse(meter).unwrap(),
+                    step,
+                    Total::from(qty),
+                );
+            }
+        }
+        totals.rows()
+    };
+
+    // 1. The unfiltered query matches the reference exactly, with label keys sorted bytewise.
+    let full_query: SpendQuery = decode(json!({
+        "boundaries": [october(), october() + 6 * HOUR, october() + DAY],
+        "groupBy": [{ "_tag": "Vendor" }, { "_tag": "Meter" }],
+    }));
+    let full_report = allowed(tenant.spend(&books.manager, &full_query).await);
+    assert_eq!(full_report.rows, compute_ref(None, None));
+    assert_eq!(
+        full_report
+            .label_keys
+            .iter()
+            .map(LabelKey::as_str)
+            .collect::<Vec<_>>(),
+        vec!["alpha", "beta", "zeta"]
+    );
+
+    // 2. Vendor-filtered query ("beta") still computes `beta-out` step from `acme`'s `input`,
+    //    and only returns label keys from reservations that have `beta` lines (excluding "beta" from r3).
+    let vendor_query: SpendQuery = decode(json!({
+        "boundaries": [october(), october() + 6 * HOUR, october() + DAY],
+        "groupBy": [{ "_tag": "Vendor" }, { "_tag": "Meter" }],
+        "filter": { "vendors": ["beta"] },
+    }));
+    let vendor_report = allowed(tenant.spend(&books.manager, &vendor_query).await);
+    assert_eq!(vendor_report.rows, compute_ref(Some("beta"), None));
+    assert_eq!(
+        vendor_report
+            .label_keys
+            .iter()
+            .map(LabelKey::as_str)
+            .collect::<Vec<_>>(),
+        vec!["alpha", "zeta"]
+    );
+
+    // 3. Meter-filtered query ("output") still computes `output` step from `input` + `cache`.
+    let meter_query: SpendQuery = decode(json!({
+        "boundaries": [october(), october() + 6 * HOUR, october() + DAY],
+        "groupBy": [{ "_tag": "Vendor" }, { "_tag": "Meter" }],
+        "filter": { "meters": ["output"] },
+    }));
+    let meter_report = allowed(tenant.spend(&books.manager, &meter_query).await);
+    assert_eq!(meter_report.rows, compute_ref(None, Some("output")));
+
+    // 4. Range covering only r1 (empty label set `{}`) returns empty `label_keys`.
+    let empty_labels_query: SpendQuery = decode(json!({
+        "boundaries": [october(), october() + 3 * HOUR],
+        "groupBy": [{ "_tag": "Meter" }],
+    }));
+    let empty_labels_report = allowed(tenant.spend(&books.manager, &empty_labels_query).await);
+    assert_eq!(empty_labels_report.label_keys, Vec::<LabelKey>::new());
+    assert_eq!(empty_labels_report.rows.len(), 3);
+}

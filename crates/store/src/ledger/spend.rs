@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use snafu::ResultExt;
+use sqlx::types::Json;
 use sqlx::{Postgres, QueryBuilder, Row};
 use tidegate_domain::access::{Grant, Read};
 use tidegate_domain::ids::{AppId, EnvironmentId, LabelKey, LabelValue, MeterId, Vendor};
@@ -16,7 +17,7 @@ use tidegate_domain::num::Timestamp;
 use tidegate_domain::rules::prices::Schedules;
 use tidegate_domain::rules::spend::{Group, SpendTotals, spend_parts};
 
-use super::rows::{invalid, json, total};
+use super::rows::{PriceRow, invalid, json, total};
 use super::{Ledger, LedgerError, QuerySnafu};
 
 /// The join that adds each reservation line's meter, as `m`, which only its vendor needs: every
@@ -24,44 +25,33 @@ use super::{Ledger, LedgerError, QuerySnafu};
 const METERS: &str = " JOIN meters m ON m.tenant_id = l.tenant_id AND m.id = l.meter_id";
 
 impl Ledger<'_> {
-    /// Gives the rest of the read's transaction's statements `timeout`, in place of the database
-    /// timeout every connection starts with: a spend report reads every reservation in its range,
-    /// which for a busy organization's month takes seconds of the database's time.
-    pub async fn spend_timeout(&mut self, timeout: Duration) -> Result<(), LedgerError> {
-        let milliseconds = format!("{}ms", timeout.as_millis());
-        sqlx::query!(
-            "SELECT set_config('statement_timeout', $1, true)",
-            milliseconds
-        )
-        .fetch_one(&mut *self.conn)
-        .await
-        .context(QuerySnafu {
-            doing: "giving a spend report its timeout",
-        })?;
-        Ok(())
-    }
-
-    /// The spend report (§5.27), of the reservations the tenant still keeps.
+    /// The spend report (§5.27), of the reservations the tenant still keeps, its statements
+    /// given `timeout` in place of the database timeout every connection starts with: a report
+    /// reads every reservation in its range, which for a busy organization's month takes seconds
+    /// of the database's time. It runs in a read's transaction, which the timeout lasts until.
     ///
     /// Each reservation counts at its settled quantity, or its estimate until it settles, in the
     /// period it was made in, priced at its meter's price then. The range is cut at every
     /// boundary and wherever any meter's price starts inside it, and each part's spend is priced
-    /// once; every part is added up in one query.
+    /// once; every part is added up in one query. The prices are read from the database for each
+    /// report, never from a replica's cache, so a list price `tidegate migrate` changed counts at
+    /// once.
     pub async fn spend(
         &mut self,
         _grant: &Grant<Read>,
         query: &SpendQuery,
+        timeout: Duration,
     ) -> Result<SpendReport, LedgerError> {
-        let schedules = Schedules::new(self.all_prices().await?);
+        let (schedules, kept_since) = self.spend_prices(timeout).await?;
         let parts = spend_parts(&query.boundaries, &schedules);
         let starts = parts
             .iter()
             .map(|part| part.start.get())
             .collect::<Vec<_>>();
+        let numbers = (1..=i64::try_from(parts.len()).unwrap_or(i64::MAX)).collect::<Vec<_>>();
         // Only what the tenant still keeps: reservations from where its kept spend starts. A
         // few older ones a budget's current window still holds may remain, and counting them
         // would show a past that is part there and part gone.
-        let kept_since = self.kept_since().await?;
         let (from, to) = (
             query
                 .boundaries
@@ -78,10 +68,12 @@ impl Ledger<'_> {
 
         // Only the range's reservations, read by time. The parts are back to back, in order, and
         // cover the range, so each of them is in the part whose start `width_bucket` finds by a
-        // binary search of the parts' starts, counting from 1.
-        let mut sql = QueryBuilder::<Postgres>::new("SELECT width_bucket(r.reserved_at, ");
-        sql.push_bind(starts)
-            .push("::bigint[])::bigint AS part, jsonb_build_array(");
+        // binary search of the parts' starts, counting from 1. Grouping by that number joined to
+        // the list of the parts' numbers, rather than by `width_bucket` itself, tells the planner
+        // how few parts there are: it then adds the lines up in a hash table in memory, where
+        // otherwise it expects a group for nearly every line and sorts them all, on disk for a
+        // busy month (docs/benchmarks.md).
+        let mut sql = QueryBuilder::<Postgres>::new("SELECT p.part, jsonb_build_array(");
         let mut groups = sql.separated(", ");
         for facet in query.group_by.as_slice() {
             match facet {
@@ -98,7 +90,8 @@ impl Ledger<'_> {
         sql.push(") AS grp, l.meter_id, ");
         // The step of its price's tiers each line reached, read from its reservation's lines,
         // only on a meter that has a price with tiers; every other line is at step 0. Every
-        // part has one price per meter, so the step is that price's.
+        // part has one price per meter, so the step is that price's. Reading it through
+        // `price_step` keeps one SQL definition of a step (DESIGN.md, "Invariants").
         let tiered = schedules
             .prices()
             .filter(|price| price.tiers.is_some())
@@ -116,9 +109,17 @@ impl Ledger<'_> {
                      ELSE 0 END",
                 );
         }
+        // A left join, so a reservation outside every part would fail to read as a row with no
+        // part rather than go uncounted.
         sql.push(
             " AS step, sum(coalesce(l.actual, l.estimate))::text AS quantity
-             FROM reservations r
+             FROM reservations r LEFT JOIN unnest(",
+        )
+        .push_bind(numbers)
+        .push("::bigint[]) AS p (part) ON p.part = width_bucket(r.reserved_at, ")
+        .push_bind(starts)
+        .push(
+            "::bigint[])
              JOIN reservation_lines l ON l.tenant_id = r.tenant_id AND l.reservation_id = r.id",
         );
         if by_vendor || query.filter.vendors.is_some() {
@@ -127,7 +128,7 @@ impl Ledger<'_> {
         push_range(&mut sql, self.tenant.as_str(), from, to);
         push_reservation_filter(&mut sql, &query.filter);
         push_line_filter(&mut sql, &query.filter);
-        sql.push(" GROUP BY part, grp, l.meter_id, step");
+        sql.push(" GROUP BY p.part, grp, l.meter_id, step");
         let rows = sql
             .build()
             .fetch_all(&mut *self.conn)
@@ -164,11 +165,13 @@ impl Ledger<'_> {
             );
         }
 
-        // The label keys of the range's reservations the filter counts. A filter on lines keeps
-        // those with a line it counts; without one, every reservation in the range counts, and
-        // its lines go unread. That takes each reservation to have a line, as every request
-        // names a meter at least: one without would add its label keys here, where joining its
-        // lines would leave it out.
+        // The label keys of the range's reservations the filter counts, in a scan of their own:
+        // adding them up in the spend's pass would group by every distinct labels object, which
+        // for a label unique to each reservation is a group per reservation (docs/benchmarks.md).
+        // A filter on lines keeps those with a line it counts; without one, every reservation in
+        // the range counts, and its lines go unread. That takes each reservation to have a line,
+        // as every request names a meter at least: one without would add its label keys here,
+        // where joining its lines would leave it out.
         let mut sql = QueryBuilder::<Postgres>::new(
             r#"SELECT DISTINCT j.key COLLATE "C" AS key
                FROM reservations r CROSS JOIN LATERAL jsonb_object_keys(r.labels) AS j (key)"#,
@@ -202,6 +205,48 @@ impl Ledger<'_> {
             label_keys,
             kept_since,
         })
+    }
+
+    /// Every price in effect and where the tenant's kept spend starts, for a spend report, in
+    /// one statement that also gives the rest of the read's transaction's statements `timeout`.
+    async fn spend_prices(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(Schedules, Option<Timestamp>), LedgerError> {
+        let milliseconds = format!("{}ms", timeout.as_millis());
+        let row = sqlx::query!(
+            r#"SELECT set_config('statement_timeout', $2, true) AS "timeout!",
+                      (SELECT kept_since FROM retention WHERE tenant_id = $1) AS kept_since,
+                      coalesce((
+                        SELECT json_agg(json_build_object(
+                          'meter_id', p.meter_id, 'starts_at', p.starts_at,
+                          'microdollars', p.microdollars, 'units', p.units,
+                          'tier_meters', p.tier_meters, 'tier_from', p.tier_from,
+                          'tier_microdollars', p.tier_microdollars, 'tier_units', p.tier_units
+                        ) ORDER BY p.meter_id, p.starts_at)
+                        FROM tenant_prices p
+                        WHERE p.tenant_id = $1
+                      ), '[]') AS "prices!: Json<Vec<PriceRow>>""#,
+            self.tenant.as_str(),
+            milliseconds,
+        )
+        .fetch_one(&mut *self.conn)
+        .await
+        .context(QuerySnafu {
+            doing: "reading a spend report's prices",
+        })?;
+        let prices = row
+            .prices
+            .0
+            .into_iter()
+            .map(PriceRow::decode)
+            .collect::<Result<Vec<_>, _>>()?;
+        let kept_since = row
+            .kept_since
+            .map(Timestamp::try_from)
+            .transpose()
+            .map_err(invalid("where the kept spend starts"))?;
+        Ok((Schedules::new(prices), kept_since))
     }
 }
 

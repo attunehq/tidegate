@@ -376,3 +376,53 @@ async fn key_last_used_at_refreshes_once_per_minute_with_warm_cache() {
     allowed(tenant.reserve(&key, &reserve_req("r3", "m", 1)).await).unwrap();
     assert_eq!(used_at().await, Some(Timestamp::try_from(later).unwrap()));
 }
+
+#[tokio::test]
+async fn a_list_price_changed_elsewhere_counts_at_once_in_a_keys_spend_report() {
+    let org = Org::new(october() + 9 * HOUR).await;
+    let tenant = org.tenant();
+    let key = create_key(&tenant, "svc", KeyRole::Manager, None, None).await;
+    // A list-priced meter at 2 micro-dollars a unit, with no budget to mark due when it changes.
+    let mut meters = default_meters().unwrap();
+    let mut prices = default_prices().unwrap();
+    let listed: MeterDefinition =
+        decode(json!({ "id": "list-m", "vendor": "acme", "vendorMeter": "list-m" }));
+    meters.push(listed.clone());
+    prices.push(decode(json!({
+        "meter": "list-m", "startsAt": 0, "microdollars": 2, "units": 1,
+    })));
+    write_defaults(
+        &org.database.pool,
+        &meters,
+        &prices,
+        Clock::new(org.clock.clone()).now(),
+    )
+    .await
+    .unwrap();
+    allowed(tenant.define_meter(&key, &listed).await).unwrap();
+    allowed(
+        tenant
+            .reserve(&key, &reserve_req("r1", "list-m", 100))
+            .await,
+    )
+    .unwrap();
+    let query = decode(json!({
+        "boundaries": [october(), october() + DAY],
+        "groupBy": [{ "_tag": "Meter" }],
+    }));
+    // The key and the tenant's snapshot are now in this replica's cache.
+    let before = allowed(tenant.spend(&key, &query).await);
+    assert_eq!(before.rows[0].microdollars, 200);
+
+    // Another replica's `tidegate migrate` raises the list price, which changes neither
+    // `tenants.last_change` nor this process's defaults generation.
+    sqlx::query("UPDATE default_prices SET microdollars = 5 WHERE meter_id = 'list-m'")
+        .execute(&org.database.pool)
+        .await
+        .unwrap();
+
+    let by_key = allowed(tenant.spend(&key, &query).await);
+    let as_person = allowed(tenant.spend(&admin(), &query).await);
+    assert_eq!(by_key.rows[0].microdollars, 500);
+    assert_eq!(as_person, by_key);
+}

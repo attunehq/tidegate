@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT set_config('statement_timeout', $2, true) AS \"timeout!\",\n                      (SELECT kept_since FROM retention WHERE tenant_id = $1) AS kept_since,\n                      coalesce((\n                        SELECT json_agg(json_build_object(\n                          'meter_id', p.meter_id, 'starts_at', p.starts_at,\n                          'microdollars', p.microdollars, 'units', p.units,\n                          'tier_meters', p.tier_meters, 'tier_from', p.tier_from,\n                          'tier_microdollars', p.tier_microdollars, 'tier_units', p.tier_units\n                        ) ORDER BY p.meter_id, p.starts_at)\n                        FROM tenant_prices p\n                        WHERE p.tenant_id = $1\n                      ), '[]') AS \"prices!: Json<Vec<PriceRow>>\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "timeout!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "kept_since",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "prices!: Json<Vec<PriceRow>>",
+        "type_info": "Json",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "940fd38bba13301775869d77eaef424ef0b0d5f3b3f7897dee3e5497a284214d"
+}

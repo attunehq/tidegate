@@ -1801,8 +1801,7 @@ impl Tenant<'_> {
     pub async fn spend(&self, caller: &Caller, query: &SpendQuery) -> Called<SpendReport> {
         let timeout = self.tenants.spend_timeout;
         self.read(caller, async |ledger, grant: &Grant<Read>| {
-            ledger.spend_timeout(timeout).await?;
-            ledger.spend(grant, query).await
+            ledger.spend(grant, query, timeout).await
         })
         .await
     }

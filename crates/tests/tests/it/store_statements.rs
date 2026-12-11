@@ -487,3 +487,29 @@ async fn setting_the_alert_address() {
     // The address and its confirmation's mail are a statement each.
     assert_eq!(count, 5);
 }
+
+#[tokio::test]
+async fn a_spend_report() {
+    let shop = bench().await;
+    for id in ["r1", "r2"] {
+        shop.reserve(&shop.manager, &bench_reservation(id))
+            .await
+            .unwrap();
+    }
+    let query = decode(json!({
+        "boundaries": [october(), october() + 24 * HOUR],
+        "groupBy": [{ "_tag": "App" }, { "_tag": "Meter" }],
+    }));
+
+    let (by_key, of_key) = statements(shop.org.tenant().spend(&shop.manager, &query)).await;
+    let (as_person, of_person) = statements(shop.org.tenant().spend(&admin(), &query)).await;
+
+    // Finding the caller; the prices, where the kept spend starts, and the report's timeout; the
+    // spend; the label keys; and the commit. A key's report reads its prices from the database as
+    // a person's does, never from the replica's cache.
+    let by_key = allowed(by_key);
+    assert_eq!(by_key.rows.len(), 1);
+    assert_eq!(by_key.label_keys.len(), 1);
+    assert_eq!(allowed(as_person), by_key);
+    assert_eq!((of_key, of_person), (5, 5));
+}
