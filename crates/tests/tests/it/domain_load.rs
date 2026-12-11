@@ -34,6 +34,8 @@ fn every_route_that_uses_the_database_waits_and_nothing_else_does() {
         (Method::PUT, "/tenants/org_a/alert-address"),
         (Method::GET, "/auth/callback"),
         (Method::GET, "/auth/github/callback"),
+        (Method::GET, "/auth/slack/callback"),
+        (Method::POST, "/github/webhook"),
         (Method::POST, "/mcp"),
     ] {
         assert_eq!(lane(&method, path, None), general, "{method} {path}");

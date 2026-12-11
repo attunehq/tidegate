@@ -24,6 +24,7 @@ pub use tidegate_store::admission::{BoxError, BoxFuture};
 use tidegate_store::migrations::Migrations;
 
 use crate::AppState;
+pub use crate::load::RouteLane;
 use crate::retention::{OwnSetting, RetentionPolicy};
 
 /// What a deployment adds to the server. Every method adds nothing unless the deployment says
@@ -135,10 +136,15 @@ impl fmt::Debug for Task {
 /// A route's handlers take the server's state, [`AppState`]. A deployment whose handlers take
 /// state of its own gives its router that state first (`Router::with_state`, which turns it
 /// into a router over any state) and adds it with [`Routes::merge_router`].
+///
+/// Added routes pass the load gate untouched unless they register a lane ([`Routes::lane`]), so a
+/// route that uses the database should: it then waits for its caller's and the replica's slots as
+/// the server's own routes do.
 #[derive(Debug, Default)]
 pub struct Routes {
     router: Router<AppState>,
     paths: Vec<ServerPath>,
+    lanes: Vec<RouteLane>,
 }
 
 impl Routes {
@@ -156,6 +162,7 @@ impl Routes {
         Self {
             router: self.router.route(path, route),
             paths: with(self.paths, ServerPath::of_route(path)),
+            lanes: self.lanes,
         }
     }
 
@@ -166,13 +173,18 @@ impl Routes {
         Self {
             router: self.router.merge(router),
             paths: self.paths.into_iter().chain(paths).collect(),
+            lanes: self.lanes,
         }
     }
 
-    /// These routes and `other`'s together, with both's claims.
+    /// These routes and `other`'s together, with both's claims and load-gate lanes.
     #[must_use]
     pub fn merge(self, other: Self) -> Self {
-        self.merge_router(other.router, other.paths)
+        Self {
+            router: self.router.merge(other.router),
+            paths: self.paths.into_iter().chain(other.paths).collect(),
+            lanes: self.lanes.into_iter().chain(other.lanes).collect(),
+        }
     }
 
     /// These routes, also claiming `path` though no route answers it.
@@ -184,9 +196,21 @@ impl Routes {
         }
     }
 
+    /// These routes, also holding requests matching `rule` in the load gate.
+    #[must_use]
+    pub fn lane(mut self, rule: RouteLane) -> Self {
+        self.lanes.push(rule);
+        self
+    }
+
     /// What these routes claim.
     pub fn paths(&self) -> &[ServerPath] {
         &self.paths
+    }
+
+    /// What load-gate lanes these routes register.
+    pub fn lanes(&self) -> &[RouteLane] {
+        &self.lanes
     }
 
     /// Whether these routes claim `path`, a WHATWG-normalized, still percent-encoded pathname:
@@ -195,9 +219,9 @@ impl Routes {
         is_server_path(&self.paths, path)
     }
 
-    /// The router and what it claims.
-    pub(crate) fn into_parts(self) -> (Router<AppState>, Vec<ServerPath>) {
-        (self.router, self.paths)
+    /// The router, what it claims, and the load-gate lanes it registers.
+    pub(crate) fn into_parts(self) -> (Router<AppState>, Vec<ServerPath>, Vec<RouteLane>) {
+        (self.router, self.paths, self.lanes)
     }
 }
 

@@ -27,8 +27,8 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, FromRequest, Request, State};
-use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, Method};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use tidegate_domain::access::Refusal;
@@ -39,6 +39,7 @@ use tidegate_domain::load::{
     CallerKey, Lane, SPEND_FACTOR, SPEND_PER_CALLER, SPEND_PER_REPLICA, client_address, hopeless,
     lane, retry_after,
 };
+use tidegate_domain::paths::ServerPath;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
@@ -56,10 +57,49 @@ const FORWARDED_FOR: &str = "x-forwarded-for";
 /// The code a 503 the gate answers carries.
 const BUSY: &str = "busy";
 
+/// A load-gate lane for routes a deployment adds: every request matching `path` (and `method`,
+/// when set) waits in `lane`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteLane {
+    /// The HTTP method that waits, or `None` for any method on `path`.
+    pub method: Option<Method>,
+    /// The path or prefix that waits.
+    pub path: ServerPath,
+    /// The lane it waits in.
+    pub lane: Lane,
+}
+
+impl RouteLane {
+    /// Every request to `path`, of any method, waits in `lane`.
+    pub fn any(path: ServerPath, lane: Lane) -> Self {
+        Self {
+            method: None,
+            path,
+            lane,
+        }
+    }
+
+    /// Every `method` request to `path` waits in `lane`.
+    pub fn method(method: Method, path: ServerPath, lane: Lane) -> Self {
+        Self {
+            method: Some(method),
+            path,
+            lane,
+        }
+    }
+
+    /// Whether a request with `method` and `path` matches this rule.
+    pub fn matches(&self, method: &Method, path: &str) -> bool {
+        self.method.as_ref().is_none_or(|m| m == method) && self.path.claims(path)
+    }
+}
+
 /// The replica's load gate. Cheap to clone: every clone is the same gate.
 #[derive(Clone, Debug)]
 pub struct Gate {
     inner: Arc<Inner>,
+    /// Additional lane rules registered by a deployment's added routes.
+    lanes: Arc<[RouteLane]>,
 }
 
 #[derive(Debug)]
@@ -121,7 +161,29 @@ impl Gate {
                     Some(Line::new(SPEND_PER_REPLICA)),
                 ),
             }),
+            lanes: Arc::from([]),
         }
+    }
+
+    /// The same gate (sharing its replica and caller slots), also holding requests matching
+    /// `lanes`.
+    #[must_use]
+    pub fn with_lanes(&self, lanes: impl IntoIterator<Item = RouteLane>) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            lanes: self.lanes.iter().cloned().chain(lanes).collect(),
+        }
+    }
+
+    /// The lane a request waits in: the server's own ([`lane`]), or the first matching rule
+    /// registered on this gate.
+    pub fn lane_for(&self, method: &Method, path: &str, mcp_name: Option<&str>) -> Option<Lane> {
+        lane(method, path, mcp_name).or_else(|| {
+            self.lanes
+                .iter()
+                .find(|rule| rule.matches(method, path))
+                .map(|rule| rule.lane)
+        })
     }
 
     /// How many callers the gate keeps a line for: those with a call in flight or waiting, in
@@ -401,7 +463,7 @@ impl Estimate {
 pub async fn gate(State(gate): State<Gate>, request: Request, next: Next) -> Response {
     let arrived = now();
     let headers = request.headers();
-    let Some(lane) = lane(
+    let Some(lane) = gate.lane_for(
         request.method(),
         request.uri().path(),
         text(headers, MCP_NAME),

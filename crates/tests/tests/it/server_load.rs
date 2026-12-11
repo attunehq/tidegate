@@ -4,21 +4,28 @@
 //! comes back however its call ends. Which routes wait, and who a caller is, are `domain_load`'s;
 //! that a lost connection is a 503 is `server_http`'s and `server_api`'s.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::routing::{get, post};
 use tidegate_domain::config::LoadConfig;
-use tidegate_server::load::{self, Gate};
+use tidegate_domain::load::{Lane, lane};
+use tidegate_domain::paths::ServerPath;
+use tidegate_server::deployment::Routes;
+use tidegate_server::load::{self, Gate, RouteLane};
+use tidegate_server::{router_with, routes};
+use tidegate_store::pool::{self, DatabaseConfig};
+use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::server_support::{Answer, send};
+use crate::server_support::{Answer, send, state_with};
 
 /// What the routes behind the gate saw: each call's name, as it took its slots, and the permits
 /// the held calls wait for.
@@ -385,4 +392,218 @@ async fn mcp_spend_reports_wait_in_the_spend_lane_whether_plain_or_base64() {
         assert_eq!(answer.await.unwrap().status, StatusCode::NO_CONTENT);
     }
     assert_eq!(calls.entered().len(), 7);
+}
+
+/// Every address the server's own routes claim either waits in the gate or is one of these, which
+/// answer without the database (or, as `/ready`, must answer while the replica is busy), or are
+/// namespaces with no route of their own. A new route fails here until it is given a lane in
+/// `tidegate_domain::load::lane` or added to this list.
+const UNGATED: &[&str] = &[
+    "/health",
+    "/ready",
+    "/features",
+    "/openapi.json",
+    "/guide",
+    "/guide/",
+    "/community",
+    "/auth/providers",
+    "/auth/sign-in",
+    "/auth/github/sign-in",
+    "/.well-known/oauth-authorization-server",
+    "/.well-known/oauth-protected-resource/mcp",
+    "/auth/",
+    "/.well-known/",
+    "/github/",
+];
+
+#[test]
+fn every_server_route_waits_in_the_gate_or_is_known_not_to_use_the_database() {
+    for claim in routes().paths() {
+        let (path, example) = match claim {
+            ServerPath::Exact(path) => (path.as_str(), path.clone()),
+            ServerPath::Prefix(prefix) => (prefix.as_str(), format!("{prefix}x/y")),
+        };
+        let waits = [Method::GET, Method::POST]
+            .iter()
+            .any(|method| lane(method, &example, None).is_some());
+        assert!(
+            waits != UNGATED.contains(&path),
+            "{claim:?}: {}",
+            if waits {
+                "waits in the gate, so it can't be listed as ungated"
+            } else {
+                "neither waits in the gate nor is listed as ungated"
+            }
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn deployment_registered_lanes_share_the_gate_and_leave_other_routes_ungated() {
+    let base = Gate::new(
+        1,
+        &LoadConfig {
+            per_caller: 1,
+            budget: Duration::from_secs(5),
+            proxy_hops: 0,
+        },
+    );
+    let gate = base.with_lanes([
+        RouteLane::method(
+            Method::POST,
+            ServerPath::Exact("/custom/write".to_owned()),
+            Lane::General,
+        ),
+        RouteLane::any(
+            ServerPath::Prefix("/custom/admin/".to_owned()),
+            Lane::General,
+        ),
+    ]);
+    let calls = Calls::new();
+    let app = Router::new()
+        .route("/tenants/org_a/meters", get(held))
+        .route("/custom/write", post(held).get(held))
+        .route("/custom/admin/status", get(held))
+        .route("/custom/public", get(held))
+        .with_state(calls.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            gate.clone(),
+            load::gate,
+        ));
+
+    // Saturate the replica's single slot through a community route.
+    let blocker = call(&app, "GET", "/tenants/org_a/meters", 'a', "blocker");
+    settle().await;
+    assert_eq!(calls.entered(), ["blocker"]);
+
+    // Registered method-specific and prefix routes share the same replica slot and refuse with 503.
+    let refused_write = call(&app, "POST", "/custom/write", 'b', "write")
+        .await
+        .unwrap();
+    refused_write.envelope(503, "Unavailable");
+    assert_eq!(refused_write.json()["code"], "busy");
+
+    let refused_admin = call(&app, "GET", "/custom/admin/status", 'c', "admin")
+        .await
+        .unwrap();
+    refused_admin.envelope(503, "Unavailable");
+    assert_eq!(refused_admin.json()["code"], "busy");
+
+    // Non-matching method on a method-specific rule and unregistered routes pass untouched.
+    let ungated_get = call(&app, "GET", "/custom/write", 'd', "get-write");
+    let ungated_public = call(&app, "GET", "/custom/public", 'e', "public");
+    settle().await;
+    assert_eq!(calls.entered(), ["blocker", "get-write", "public"]);
+
+    calls.release(3);
+    assert_eq!(blocker.await.unwrap().status, StatusCode::NO_CONTENT);
+    assert_eq!(ungated_get.await.unwrap().status, StatusCode::NO_CONTENT);
+    assert_eq!(ungated_public.await.unwrap().status, StatusCode::NO_CONTENT);
+    assert_eq!(base.callers(), 0);
+    assert_eq!(gate.callers(), 0);
+}
+
+#[tokio::test]
+async fn router_with_gates_slack_callback_and_merged_deployment_lanes_without_opening_db_connections()
+ {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let db_addr = listener.local_addr().unwrap();
+    let db_connects = Arc::new(AtomicUsize::new(0));
+    let db_connects_task = Arc::clone(&db_connects);
+    let accept_task = tokio::spawn(async move {
+        while let Ok((_stream, _)) = listener.accept().await {
+            db_connects_task.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let pool = pool::connect(&DatabaseConfig {
+        url: format!("postgres://tidegate:tidegate@{db_addr}/tidegate"),
+        pool_size: 1,
+        timeout: Duration::from_secs(1),
+    })
+    .unwrap();
+    let (state, _) = state_with(pool, Duration::from_secs(1), None);
+    let state = state.with_load(&LoadConfig {
+        per_caller: 1,
+        budget: Duration::from_millis(50),
+        proxy_hops: 0,
+    });
+
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let slow_entered = Arc::clone(&entered);
+    let slow_release = Arc::clone(&release);
+    let slow_routes = Routes::new()
+        .route(
+            "/deployment/slow",
+            get(move || {
+                let slow_entered = Arc::clone(&slow_entered);
+                let slow_release = Arc::clone(&slow_release);
+                async move {
+                    slow_entered.add_permits(1);
+                    slow_release.acquire().await.unwrap().forget();
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        )
+        .lane(RouteLane::any(
+            ServerPath::Exact("/deployment/slow".to_owned()),
+            Lane::General,
+        ));
+    let merged_routes = Routes::new()
+        .route("/deployment/merged", post(|| async { StatusCode::OK }))
+        .lane(RouteLane::method(
+            Method::POST,
+            ServerPath::Exact("/deployment/merged".to_owned()),
+            Lane::General,
+        ));
+    let app = router_with(state, slow_routes.merge(merged_routes));
+
+    let blocker_app = app.clone();
+    let blocker = tokio::spawn(async move {
+        send(
+            &blocker_app,
+            "GET",
+            "/deployment/slow",
+            &[("authorization", &key('a'))],
+            Body::empty(),
+        )
+        .await
+    });
+    entered.acquire().await.unwrap().forget();
+
+    let before = db_connects.load(Ordering::SeqCst);
+    let slack = send(
+        &app,
+        "GET",
+        "/auth/slack/callback?state=canary&code=canary",
+        &[("cookie", "tidegate-slack=canary")],
+        Body::empty(),
+    )
+    .await;
+    slack.envelope(503, "Unavailable");
+    assert_eq!(slack.json()["code"], "busy");
+    assert_eq!(db_connects.load(Ordering::SeqCst) - before, 0);
+
+    let merged = send(
+        &app,
+        "POST",
+        "/deployment/merged",
+        &[("authorization", &key('b'))],
+        Body::empty(),
+    )
+    .await;
+    merged.envelope(503, "Unavailable");
+    assert_eq!(merged.json()["code"], "busy");
+    assert_eq!(db_connects.load(Ordering::SeqCst) - before, 0);
+
+    // Ungated community routes still answer immediately.
+    let health = send(&app, "GET", "/health", &[], Body::empty()).await;
+    assert_eq!(health.status, StatusCode::NO_CONTENT);
+    let openapi = send(&app, "GET", "/openapi.json", &[], Body::empty()).await;
+    assert_eq!(openapi.status, StatusCode::OK);
+
+    release.add_permits(1);
+    assert_eq!(blocker.await.unwrap().status, StatusCode::NO_CONTENT);
+    accept_task.abort();
 }
