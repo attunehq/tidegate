@@ -136,6 +136,10 @@ impl fmt::Debug for Task {
 /// A route's handlers take the server's state, [`AppState`]. A deployment whose handlers take
 /// state of its own gives its router that state first (`Router::with_state`, which turns it
 /// into a router over any state) and adds it with [`Routes::merge_router`].
+///
+/// Added routes pass the load gate untouched unless they register a lane ([`Routes::lane`]), so a
+/// route that uses the database should: it then waits for its caller's and the replica's slots as
+/// the server's own routes do.
 #[derive(Debug, Default)]
 pub struct Routes {
     router: Router<AppState>,

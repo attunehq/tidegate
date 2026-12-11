@@ -898,7 +898,9 @@ directly, preventing one bursty caller or slow spend report from exhausting a re
   JSON-RPC body).
 - **Ungated routes:** `/health`, `/ready` (must answer even under saturation so load balancers keep
   the replica in rotation), `/openapi.json`, static web assets, legacy guide redirects, OAuth
-  metadata/preflights, sign-in initiation, and deployment-specific routes.
+  metadata/preflights, and sign-in initiation. `server_load` checks the server's route table, so a
+  new route fails the tests until it gets a lane or joins that list. A deployment's added routes
+  pass ungated unless they register a lane (`Routes::lane`), which shares the replica's slots.
 
 Load queues live solely in each replica's memory, and idle callers are evicted automatically. The
 admission policy runs after acquiring a slot, keeping hosted plan limits separate from per-replica
@@ -1671,7 +1673,7 @@ built over the shared API contract in `src/`.
   (`crates/domain/src/`) mirrored in `src/model.ts`. Every endpoint returns only its declared error
   tags via exhaustive matching on `ApiError<E>` (`crates/server/src/http/error.rs`), and
   `server_openapi` keeps `openapi.json` exact. `src/` contains zero server code. Every DB-backed
-  route passes through the load gate (`domain_load` verifies every route's lane). Server routes and
+  route passes through the load gate (`server_load` checks the route table). Server routes and
   SPA pages never collide (`ServerPath::of_route`).
 - **Linting gates:** Rust denies warnings, `unsafe`, `unwrap`, `expect`, panics, `todo!`, wildcard
   enum matches, ignored results, `#[allow]` (requiring `#[expect(..., reason = "...")]`),
