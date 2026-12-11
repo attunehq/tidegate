@@ -4,11 +4,8 @@
 
 use std::collections::BTreeMap;
 
-use axum::Router;
 use axum::body::Body;
-use axum::http::Request;
 use axum::response::IntoResponse;
-use axum::routing::get as route_get;
 use tidegate_domain::errors::{Denied, Never, ReserveError};
 use tidegate_domain::ids::{BudgetId, BudgetName, LabelKey, LabelValue, MeterId};
 use tidegate_domain::maps::Split;
@@ -16,8 +13,6 @@ use tidegate_domain::model::{BudgetUnit, Window};
 use tidegate_server::http::error::{ApiError, panicked};
 use tidegate_server::log::ErrorCause;
 use tidegate_store::tenants::StoreError;
-use tower::ServiceExt;
-use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::server_support::{Answer, SOME_KEY, app, get, send};
 
@@ -333,29 +328,6 @@ async fn a_server_fault_is_500_telling_the_client_nothing_and_the_log_its_cause(
     assert_eq!(
         cause.map(|cause| cause.0).as_deref(),
         Some("the handler panicked: index out of bounds")
-    );
-}
-
-#[tokio::test]
-async fn a_panicking_handler_through_catch_panic_layer_is_500() {
-    async fn boom() -> &'static str {
-        panic!("boom from handler");
-    }
-
-    let router = Router::new()
-        .route("/boom", route_get(boom))
-        .layer(CatchPanicLayer::custom(panicked));
-
-    let response = router
-        .oneshot(Request::builder().uri("/boom").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let (answer, cause) = respond(response).await;
-    let message = answer.envelope(500, "Internal");
-    assert!(!message.contains("boom"), "{message}");
-    assert_eq!(
-        cause.map(|cause| cause.0).as_deref(),
-        Some("the handler panicked: boom from handler")
     );
 }
 

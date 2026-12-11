@@ -41,7 +41,7 @@ tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "s
 tower = { version = "0.5.3", features = ["util"] }
 # In tests only: counting the statements a call sends, from the event sqlx emits for each.
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-tower-http = { version = "0.7.1", default-features = false, features = ["catch-panic"] }
+tower-http = { version = "0.6.11", default-features = false, features = ["catch-panic"] }
 trybuild = "1.0.127"
 url = "2.5.9"
 # utoipa, not schemars: one derive serves both the OpenAPI document and the MCP tools' input
