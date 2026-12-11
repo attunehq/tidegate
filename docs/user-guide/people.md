@@ -35,7 +35,9 @@ and role.
   signed in with a name displays as "Not signed in yet".
 - **Inviting teammates:** admins click **Invite person** and enter an email address or GitHub
   username ([Inviting people](organizations.md#inviting-people)). Pending invitations sit under
-  **Invited** until accepted.
+  **Invited** until accepted. Tidegate emails an invitation to an address unless the admin unchecks
+  **Send email invitation**; beyond that one email, it emails an invitee nothing until they join,
+  [budget alerts](alerts.md) included.
 
 Use the menu at the end of a person's row to change their role or remove them:
 

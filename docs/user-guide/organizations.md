@@ -10,8 +10,9 @@ Anyone with a Gmail address, a Google Workspace account, or a GitHub account can
 [tidegate.attune.inc/sign-up](https://tidegate.attune.inc/sign-up). Signing up creates your
 Tidegate account without an organization. From there, you can
 [create an organization](#creating-an-organization) or
-[accept an invitation](#accepting-an-invitation) to an existing one. Tidegate does not email
-invitations, so an admin who invites you will need to let you know.
+[accept an invitation](#accepting-an-invitation) to an existing one. An admin who invites you by
+email address usually has Tidegate email you from noreply@tidegate.attune.inc. Tidegate has no email
+for a GitHub account, so an admin who invites your GitHub username lets you know themselves.
 
 ## Signing in with Google
 
@@ -129,9 +130,18 @@ page. See [Plans and billing](plans.md) for what each plan includes, and
 
 Admins can invite teammates from **Settings > People**. Click **Invite person**, enter their
 **Email or GitHub username**, pick a **Role** (**Member** or **Admin**; see
-[People and roles](people.md)), and click **Invite**. Tidegate doesn't send invitation emails, so
-let the person know to sign in at `tidegate.attune.inc` with Google (for an email invitation) or
-GitHub (for a username invitation) to accept.
+[People and roles](people.md)), and click **Invite**.
+
+For an email address, **Send email invitation** starts checked. Tidegate then emails the person from
+noreply@tidegate.attune.inc with who invited them, to which organization, and with which role, and
+tells them to accept by signing in at `tidegate.attune.inc` with the Google account for that
+address. The email has no sign-in link or code, because accepting is signing in, so someone it's
+forwarded to can't accept in their place. Uncheck it to let them know yourself. For a GitHub
+username there's no email to send, so let them know to sign in with GitHub.
+
+Tidegate sends at most three invitation emails a day to one address, across all organizations, and
+at most 50 a day for each admin, across every organization they're an admin of. Past either limit,
+the invitation is still created, and the dialog asks you to let them know directly.
 
 When you invite a GitHub username, Tidegate looks up that account on GitHub and binds the
 invitation to it. If you see "GitHub has no person's account named …", the username either doesn't
@@ -168,7 +178,8 @@ by their username instead (as shown on the People page).
   and can't be accepted, and the next invitation anyone sends in the organization deletes them.
   Re-invite the person yourself to send a fresh invitation.
 - Re-inviting an already invited address or username updates the role, sets you as the inviter,
-  and resets the timestamp. Inviting someone who is already in the organization fails with:
+  and resets the timestamp. For an address, it sends the invitation email again unless you uncheck
+  **Send email invitation**. Inviting someone who is already in the organization fails with:
   "They're already a member of this organization."
 - An organization can have up to 200 pending invitations at a time. Revoke unused ones or wait for
   people to respond before inviting more.
@@ -194,6 +205,9 @@ before showing or acting on it.
 
 ### Don't see your invitation?
 
+- No email? Check your spam folder for one from noreply@tidegate.attune.inc. You don't need the
+  email, though: sign in, and the invitation is there. The admin may also have chosen to tell you
+  themselves.
 - Make sure you signed in with the same provider used for the invitation: Google for an email
   address, GitHub for a GitHub username. Signing in with GitHub only shows invitations sent to
   your GitHub username.
