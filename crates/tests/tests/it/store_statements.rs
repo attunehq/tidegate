@@ -503,11 +503,11 @@ async fn a_spend_report_warm_cached_and_as_a_person() {
     let first = allowed(shop.org.tenant().spend(&shop.manager, &query).await);
     assert_eq!(first.rows.len(), 1);
 
-    // Warm key-authenticated spend: single-pass verified query + COMMIT (2 logged statements).
+    // Warm key-authenticated spend: key-verified metadata + single-pass query + COMMIT (3 logged statements).
     let (warm_report, warm_count) =
         statements(shop.org.tenant().spend(&shop.manager, &query)).await;
     assert_eq!(allowed(warm_report), first);
-    assert_eq!(warm_count, 2);
+    assert_eq!(warm_count, 3);
 
     // Person-authenticated spend: membership lookup + metadata + single-pass query + COMMIT (4 logged statements).
     let (person_report, person_count) =

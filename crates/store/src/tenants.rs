@@ -97,7 +97,7 @@ use crate::cache::TenantCache;
 use crate::clock::Clock;
 use crate::extension::{Extension, ForPerson};
 use crate::ledger::{
-    FastBudgets, FastReserve, FastSpend, Invitation, Ledger, LedgerError, Passes, spend_begin_sql,
+    FastBudgets, FastReserve, Invitation, Ledger, LedgerError, Passes, spend_begin_sql,
 };
 
 /// How long the runner waits to close a failed call's connection before it gives the call's
@@ -1304,8 +1304,27 @@ impl Tenant<'_> {
         grant: &Grant<C>,
         call: impl AsyncFnOnce(&mut Ledger<'_>, &Grant<C>) -> Result<T, LedgerError>,
     ) -> Result<T, StoreError> {
+        self.read_authorized_with(
+            connection,
+            now,
+            grant,
+            "BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ",
+            call,
+        )
+        .await
+    }
+
+    /// Runs a read-only transaction started with `begin` on an already-authorized connection.
+    async fn read_authorized_with<C: Capability, T>(
+        &self,
+        connection: &mut PgConnection,
+        now: Timestamp,
+        grant: &Grant<C>,
+        begin: impl sqlx::SqlSafeStr,
+        call: impl AsyncFnOnce(&mut Ledger<'_>, &Grant<C>) -> Result<T, LedgerError>,
+    ) -> Result<T, StoreError> {
         let mut transaction = connection
-            .begin_with("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")
+            .begin_with(begin)
             .await
             .context(TransactionSnafu {
                 doing: "beginning a read",
@@ -1798,109 +1817,28 @@ impl Tenant<'_> {
         .await
     }
 
-    /// Runs an uncached spend report on an already-authorized connection inside a `READ ONLY`
-    /// `REPEATABLE READ` transaction with `spend_timeout` set in the `BEGIN` round trip.
-    async fn spend_authorized(
-        &self,
-        connection: &mut PgConnection,
-        now: Timestamp,
-        grant: &Grant<Read>,
-        query: &SpendQuery,
-    ) -> Result<SpendReport, StoreError> {
-        let mut transaction = connection
-            .begin_with(spend_begin_sql(self.tenants.spend_timeout))
-            .await
-            .context(TransactionSnafu {
-                doing: "beginning a read",
-            })?;
-        let answer = self
-            .ledger(&mut transaction, now)
-            .spend(grant, query)
-            .await
-            .context(LedgerSnafu)?;
-        transaction.commit().await.context(TransactionSnafu {
-            doing: "ending a read",
-        })?;
-        Ok(answer)
-    }
-
     /// The spend report. Needs read. Its statements may take [`SPEND_FACTOR`] times the
     /// database timeout, since a busy organization's month takes seconds to add up.
     pub async fn spend(&self, caller: &Caller, query: &SpendQuery) -> Called<SpendReport> {
+        let begin = spend_begin_sql(self.tenants.spend_timeout);
         self.with_connection(async |connection, now, permit| {
             match self.cached_key_grant::<Read>(caller, now, permit) {
                 CachedGrant::Granted(hash, grant) => {
-                    let snapshot = if let Some(snapshot) =
-                        self.tenants.cache.get_tenant(&self.tenant)
-                    {
-                        Some(snapshot)
+                    let report = self
+                        .read_authorized_with(
+                            connection,
+                            now,
+                            &grant,
+                            begin,
+                            async |ledger, grant| ledger.spend_for_key(grant, hash, query).await,
+                        )
+                        .await?;
+                    return if let Some(report) = report {
+                        Ok(Ok(report))
                     } else {
-                        let mut ledger = self.ledger(&mut *connection, now);
-                        let loaded = ledger.load_tenant_snapshot().await.context(LedgerSnafu)?;
-                        if let Some(snapshot) = &loaded {
-                            self.tenants
-                                .cache
-                                .put_tenant(&self.tenant, Arc::clone(snapshot));
-                        }
-                        loaded
+                        self.tenants.cache.evict_key(&self.tenant, hash);
+                        Ok(Err(Refused::Unauthenticated))
                     };
-                    if let Some(snapshot) = snapshot {
-                        let mut transaction = connection
-                            .begin_with(spend_begin_sql(self.tenants.spend_timeout))
-                            .await
-                            .context(TransactionSnafu {
-                                doing: "beginning a read",
-                            })?;
-                        let fast = self
-                            .ledger(&mut transaction, now)
-                            .spend_cached(&grant, hash, query, &snapshot)
-                            .await
-                            .context(LedgerSnafu)?;
-                        match fast {
-                            FastSpend::Hit(report) => {
-                                transaction.commit().await.context(TransactionSnafu {
-                                    doing: "ending a read",
-                                })?;
-                                return Ok(Ok(report));
-                            }
-                            FastSpend::Unauthenticated => {
-                                transaction.commit().await.context(TransactionSnafu {
-                                    doing: "ending a read",
-                                })?;
-                                self.tenants.cache.evict_key(&self.tenant, hash);
-                                return Ok(Err(Refused::Unauthenticated));
-                            }
-                            FastSpend::Stale => {
-                                // Key was verified in Postgres; snapshot was stale. Reuse the
-                                // already-open REPEATABLE READ transaction (with spend_timeout
-                                // already set) for a consistent fresh read.
-                                self.tenants.cache.invalidate_tenant(&self.tenant);
-                                let report = self
-                                    .ledger(&mut transaction, now)
-                                    .spend(&grant, query)
-                                    .await
-                                    .context(LedgerSnafu)?;
-                                transaction.commit().await.context(TransactionSnafu {
-                                    doing: "ending a read",
-                                })?;
-                                return Ok(Ok(report));
-                            }
-                        }
-                    }
-                    // Snapshot wasn't found (tenant missing); verify caller before falling back.
-                    let mut ledger = self.ledger(&mut *connection, now);
-                    if matches!(
-                        self.find_caller(&mut ledger, caller)
-                            .await
-                            .context(LedgerSnafu)?,
-                        Found::Key(None)
-                    ) {
-                        return Ok(Err(Refused::Unauthenticated));
-                    }
-                    return self
-                        .spend_authorized(connection, now, &grant, query)
-                        .await
-                        .map(Ok);
                 }
                 CachedGrant::Refused(refused) => return Ok(Err(refused)),
                 CachedGrant::Miss => {}
@@ -1923,7 +1861,9 @@ impl Tenant<'_> {
                 .await?;
             match entered {
                 Ok(grant) => self
-                    .spend_authorized(connection, now, &grant, query)
+                    .read_authorized_with(connection, now, &grant, begin, async |ledger, grant| {
+                        ledger.spend(grant, query).await
+                    })
                     .await
                     .map(Ok),
                 Err(refused) => Ok(Err(refused)),

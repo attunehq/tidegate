@@ -283,3 +283,47 @@ exec at 1 ms RTT), though throughput still reached 7,251/s (30,047/s at 0 ms RTT
 single-organization throughput remains bounded at ~250 settled reservations/sec by durable WAL
 flushes while holding org-wide budget spend rows, and 30-day spend reports remain the dominant CPU
 consumer in mixed workloads (~500–700 ms per report on 1.5M rows).
+
+### Spend report SQL and key-verified metadata
+
+Measured December 11, 2026 comparing `main` (`e561529`) against the combined spend report query and
+key-verified metadata path on the 200-organization, 1.5M-reservation (2.26M-line) `tidegate-bench`
+seed (Zipf 1.0, top org ~256k reservations, 15-second runs after a 5-second warm-up against local
+Postgres).
+
+Each warm key-authenticated `POST /spend` now runs in 4 Postgres round trips (down from 8 on
+`main`): `BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ; SET LOCAL statement_timeout = ...`, a
+compile-checked metadata statement verifying `api_keys` while reading live `tenant_prices` and
+`retention.kept_since`, a single parallel-safe `UNION ALL` statement combining spend aggregation
+(joining `unnest(part_nums)` against `width_bucket` so Postgres chooses an in-memory
+`Partial HashAggregate` instead of spilling an external merge sort) with `DISTINCT
+jsonb_object_keys(r.labels)` (keeping label-key output bounded by distinct key names rather than
+distinct label values), and `COMMIT`. Tiered meters continue to evaluate steps through `price_step`.
+
+Three workload shapes were measured side by side against `main`:
+
+1. **Standard seed:** untiered prices, 50 `customer` values and 2 `job` values per org.
+2. **Tiered prices:** 2-step tiers added to all 4 LLM token meters (`opus-*` and `sonnet-*`, half of
+   the catalog) so `price_step` runs on roughly half of all reservation lines.
+3. **High-cardinality labels:** every reservation given a unique `request_id` label (1.5M distinct
+   `labels` objects, ~256k on the busiest org), `VACUUM ANALYZE`d before measurement.
+
+| Workload (`spend-month`, 15s, Zipf 1.0) | Metric                     | Before (`main`)               | After                            | Change                 |
+| --------------------------------------- | -------------------------- | ----------------------------- | -------------------------------- | ---------------------- |
+| Standard, 1 caller                      | Throughput (completed)     | 0.80/s (12)                   | **1.00/s (15)**                  | **+25%**               |
+| Standard, 1 caller                      | Avg Postgres exec / report | 1,226.7 ms (1,028 + 199)      | **819.8 ms**                     | **-33%**               |
+| Standard, 4 callers                     | Throughput (completed)     | 1.87/s (28)                   | **2.60/s (39)**                  | **+39%**               |
+| Standard, 4 callers                     | p50 latency                | 1,066.0 ms                    | **853.5 ms**                     | **-20%**               |
+| Standard, 4 callers                     | Avg Postgres exec / report | 1,002.6 ms (876 + 127)        | **726.3 ms**                     | **-28%**               |
+| Tiered prices (4/8 meters), 1 caller    | Avg Postgres exec / report | 7,133.9 ms (7,068 + 66)       | **5,480.1 ms**                   | **-23%**               |
+| Tiered prices (4/8 meters), 4 callers   | Avg Postgres exec / report | 7,492.1 ms (7,411 + 81)       | **4,022.2 ms**                   | **-46%**               |
+| High-cardinality labels, 1 caller       | p50 / p99 latency          | 309.0 / 3,868.7 ms            | **210.7 / 3,102.7 ms**           | **-32% / -20%**        |
+| High-cardinality labels, 4 callers      | Throughput (completed)     | 1.40/s (21)                   | **2.73/s (41)**                  | **1.95×**              |
+| High-cardinality labels, 4 callers      | p50 / p95 / p99 latency    | 908.8 / 5,832.7 / 13,279.2 ms | **752.1 / 3,194.9 / 6,750.2 ms** | **-17% / -45% / -49%** |
+| High-cardinality labels, 4 callers      | Avg Postgres exec / report | 1,298.5 ms (1,120 + 178)      | **665.7 ms**                     | **-49%**               |
+
+On the busiest org (~256k reservations, ~385k lines), `EXPLAIN (ANALYZE, BUFFERS)` confirms the
+combined `UNION ALL` statement runs both branches in parallel (`Parallel Bitmap Heap Scan` +
+`Parallel Hash Join` with zero temp disk spill + 193 KiB `Partial HashAggregate` for spend, and
+parallel `HashAggregate` for `label_keys`) in **466 ms** vs. **931 ms** (`781 + 150 ms`) on `main`,
+with no regression on tiered meters or high-cardinality labels.

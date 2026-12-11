@@ -94,7 +94,7 @@ pub(crate) use self::reserve::FastReserve;
 use self::rows::{PriceRow, invalid, json, key_role, person_role};
 pub(crate) use self::rows::{Stated, TierColumns};
 pub use self::slack::{StartedInstall, take_slack_install};
-pub(crate) use self::spend::{FastSpend, spend_begin_sql};
+pub(crate) use self::spend::spend_begin_sql;
 
 /// Why a ledger call failed. Each is a 500 for the call, and its transaction rolls back.
 #[derive(Debug, Snafu)]

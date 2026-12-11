@@ -403,7 +403,8 @@ async fn cross_replica_spend_detects_price_change_and_key_revocation() {
         "groupBy": [{ "_tag": "Meter" }],
     }));
 
-    // Warm replica A's cache, then assert a warm cached `spend` takes at most 2 statements.
+    // Warm replica A's cache, then assert a warm cached `spend` takes 3 statements
+    // (key-verified metadata, single-pass spend, COMMIT).
     let first = allowed(tenant_a.spend(&key, &query).await);
     assert_eq!(first.rows.len(), 1);
     assert_eq!(first.rows[0].microdollars, 200);
@@ -411,9 +412,9 @@ async fn cross_replica_spend_detects_price_change_and_key_revocation() {
     let (warm_report, warm_stmts) = statements(tenant_a.spend(&key, &query)).await;
     let warm_report = allowed(warm_report);
     assert_eq!(warm_report.rows[0].microdollars, 200);
-    assert!(
-        warm_stmts <= 2,
-        "warm cached spend should execute at most 2 statements, got {warm_stmts}"
+    assert_eq!(
+        warm_stmts, 3,
+        "warm key spend should execute 3 statements, got {warm_stmts}"
     );
 
     // Replica B adds a newer price starting at +8h (before the +9h reservation), advancing `tenants.last_change`.
@@ -425,8 +426,7 @@ async fn cross_replica_spend_detects_price_change_and_key_revocation() {
     }));
     allowed(tenant_b.set_price(&admin(), &updated_price).await).unwrap();
 
-    // Replica A has a stale cached schedule (rate=2) yet MUST detect `last_change` mismatch,
-    // fall back cleanly, and report the new cost (500 microdollars).
+    // Replica A MUST see the new cost (500 microdollars).
     let repriced = allowed(tenant_a.spend(&key, &query).await);
     assert_eq!(repriced.rows.len(), 1);
     assert_eq!(repriced.rows[0].microdollars, 500);
@@ -444,4 +444,68 @@ async fn cross_replica_spend_detects_price_change_and_key_revocation() {
         refusal(tenant_a.spend(&key, &query).await),
         Err(Refused::Unauthenticated)
     );
+}
+
+#[tokio::test]
+async fn cross_replica_spend_detects_list_price_correction() {
+    let start = october() + 9 * HOUR;
+    let org = Org::new(start).await;
+    let tenant = org.tenant();
+
+    let key = create_key(&tenant, "svc", KeyRole::Manager, None, None).await;
+    let mut meters = default_meters().unwrap();
+    let mut prices = default_prices().unwrap();
+    let listed_meter: MeterDefinition =
+        decode(json!({ "id": "list-m", "vendor": "acme", "vendorMeter": "list-m" }));
+    let initial_price: Price = decode(json!({
+        "meter": "list-m",
+        "startsAt": 0,
+        "microdollars": 2,
+        "units": 1,
+    }));
+    meters.push(listed_meter.clone());
+    prices.push(initial_price);
+    write_defaults(
+        &org.database.pool,
+        &meters,
+        &prices,
+        Timestamp::try_from(start).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // No dollar budgets exist on this tenant: `due_marks` will not change when `default_prices`
+    // is updated.
+    allowed(tenant.define_meter(&key, &listed_meter).await).unwrap();
+    allowed(
+        tenant
+            .reserve(&key, &reserve_req("r1", "list-m", 100))
+            .await,
+    )
+    .unwrap();
+
+    let query = decode(json!({
+        "boundaries": [october(), october() + DAY],
+        "groupBy": [{ "_tag": "Meter" }],
+    }));
+
+    // Warm key cache: reports 200 microdollars.
+    let before = allowed(tenant.spend(&key, &query).await);
+    assert_eq!(before.rows.len(), 1);
+    assert_eq!(before.rows[0].microdollars, 200);
+
+    // Simulate another replica's `tidegate migrate` correcting `default_prices` in place
+    // without touching `tenants.last_change`, `budgets.due_marks`, or `DEFAULTS_GENERATION`.
+    sqlx::query("UPDATE default_prices SET microdollars = 5 WHERE meter_id = 'list-m'")
+        .execute(&org.database.pool)
+        .await
+        .unwrap();
+
+    // Both the warm key call and a person call MUST immediately report 500 microdollars.
+    let after_key = allowed(tenant.spend(&key, &query).await);
+    let after_person = allowed(tenant.spend(&admin(), &query).await);
+    assert_eq!(after_key.rows.len(), 1);
+    assert_eq!(after_key.rows[0].microdollars, 500);
+    assert_eq!(after_person.rows.len(), 1);
+    assert_eq!(after_person.rows[0].microdollars, 500);
 }

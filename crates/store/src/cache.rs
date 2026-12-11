@@ -77,8 +77,6 @@ pub(crate) struct CachedTenant {
     pub(crate) meters: BTreeSet<MeterId>,
     /// Effective price schedules for every meter in the tenant.
     pub(crate) schedules: Schedules,
-    /// Domain [`tidegate_domain::rules::prices::Schedules`] built once for spend reporting.
-    pub(crate) spend_schedules: tidegate_domain::rules::prices::Schedules,
     /// Every budget of the tenant (archived included), sorted by `id` bytewise.
     pub(crate) budgets: Vec<CachedBudget>,
     /// For each meter, indices into `budgets` of non-archived budgets counting that meter, in
@@ -111,18 +109,11 @@ impl CachedTenant {
                 }
             }
         }
-        let spend_schedules = tidegate_domain::rules::prices::Schedules::new(
-            schedules
-                .values()
-                .flat_map(|schedule| schedule.as_slice().iter().cloned())
-                .collect(),
-        );
         Self {
             last_change,
             defaults_gen,
             meters,
             schedules,
-            spend_schedules,
             budgets,
             active_by_meter,
             budget_index,

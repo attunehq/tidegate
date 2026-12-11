@@ -618,10 +618,14 @@ Additional storage safeguards and hot-path optimizations:
     revocation. Cold reservations fold key lookup, existing-ID check, and snapshot load into one
     statement (`cold_reserve_load`), granting in two statements total.
   - Warm settlements and key-authenticated reads (`apps`, `environments`, `meters`, `prices`,
-    `retention`, `budgets`, `budget`) verify the key (and for budget states, `tenants.last_change`,
-    unanchored budgets' `first_charged_at`, and dollar budgets' `due_marks`) in one statement,
-    avoiding `BEGIN`/`COMMIT` and redundant definition/price reads. Settlements materialize
-    per-meter prices once per distinct micro-dollar meter (`meter_prices AS MATERIALIZED`).
+    `retention`, `budgets`, `budget`, `spend`) verify the key (and for budget states,
+    `tenants.last_change`, unanchored budgets' `first_charged_at`, and dollar budgets' `due_marks`)
+    in Postgres, avoiding standalone `use_key` round trips and (for single-statement reads)
+    `BEGIN`/`COMMIT`. Key-authenticated `spend` verifies the key while reading live `tenant_prices`
+    and `retention.kept_since` in its first statement inside the `REPEATABLE READ` transaction (so
+    list-price updates are always visible), then aggregates spend and distinct `label_keys` in one
+    pass, evaluating tiered meters through `price_step`. Settlements materialize per-meter prices
+    once per distinct micro-dollar meter (`meter_prices AS MATERIALIZED`).
   - `api_keys.last_used_at` refreshes once per minute by falling through to a separate `use_key`
     statement rather than combining `FOR KEY SHARE` and `UPDATE` on the same row (which would
     deadlock concurrent requests on the same key at the minute boundary). Local writes invalidate
@@ -1660,8 +1664,9 @@ built over the shared API contract in `src/`.
   rows. Charge amounts equal actual (if settled) or estimated quantities for unit budgets, or
   reservation-time price rounded up to micro-dollars (`charged` in
   `crates/domain/src/rules/prices.rs`) at the tier step reached. Tier step calculation stays
-  identical across `Price::step_for`, settlement SQL, and `price_step` SQL (verified by
-  `store_tiers` and `store_operating` against `docs/operating.md` queries). Dollar budgets require
+  identical across `Price::step_for`, settlement SQL, and `price_step` SQL (which spend reports and
+  reconciliation read through, verified by `store_tiers` and `store_operating` against
+  `docs/operating.md` queries). Dollar budgets require
   current prices on all meters, skip pre-first-price lines, and protect earliest tenant prices via
   `budget_meters.price_from` FK (and `migrate` protects list prices). Postgres performs spend math
   in 64-bit integers (failing on `2^63` overflow); API responses cap totals at `2^53 - 1` for
