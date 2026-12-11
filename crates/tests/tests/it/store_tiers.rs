@@ -368,7 +368,7 @@ async fn a_price_keeps_its_tiers_and_refuses_tiers_on_a_meter_it_doesnt_have() {
 }
 
 #[tokio::test]
-async fn single_pass_spend_matches_reference_totals_across_tiers_cuts_vendors_and_labels() {
+async fn a_spend_report_matches_the_domains_totals_across_tiers_cuts_vendors_and_labels() {
     use tidegate_domain::ids::{LabelKey, MeterId};
     use tidegate_domain::model::{Boundaries, Price, SpendQuery};
     use tidegate_domain::num::Quantity;

@@ -646,13 +646,13 @@ Additional storage safeguards and hot-path optimizations:
   keys.
 - No read scales with total tenant history: environment listing uses an index skip-scan over
   reservations, and spend reports scan only the requested time range.
-- A spend report reads its range's reservation lines once (`crates/store/src/ledger/spend.rs`):
-  one statement adds them up two ways with `GROUPING SETS`, by part, group, meter, and tier step
-  for the spend, and by distinct `labels` object for the label keys, which it reduces to distinct
-  keys before they leave the database. Joining each reservation's `width_bucket` part to the list
-  of part numbers tells the planner how few parts there are, so it hashes the groups in memory
-  rather than sorting every line. With the caller found and the commit, a report takes 4
-  statements.
+- A spend report (`crates/store/src/ledger/spend.rs`) groups its range's lines by each
+  reservation's part number joined to the list of part numbers, not by `width_bucket` alone:
+  knowing there are only as many groups as parts, the planner hashes them in memory instead of
+  sorting every line on disk. Its label keys stay a scan of their own, because grouping by
+  distinct `labels` objects in the same pass made one group per reservation for a label unique to
+  each (docs/benchmarks.md). With the caller found, the prices read, and the commit, a report
+  takes 5 statements.
 - Calls targeting nonexistent tenants or using unauthorized credentials perform no writes.
 
 **The retention purge** (`crates/store/src/ledger/purge.rs`, orchestrated by

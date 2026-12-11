@@ -33,9 +33,9 @@ impl Ledger<'_> {
     /// Each reservation counts at its settled quantity, or its estimate until it settles, in the
     /// period it was made in, priced at its meter's price then. The range is cut at every
     /// boundary and wherever any meter's price starts inside it, and each part's spend is priced
-    /// once. The prices are read from the database for each report, never from a replica's
-    /// cache, so a list price `tidegate migrate` changed counts at once. Every part, and the
-    /// label keys, are added up in one pass over the range's reservations.
+    /// once; every part is added up in one query. The prices are read from the database for each
+    /// report, never from a replica's cache, so a list price `tidegate migrate` changed counts at
+    /// once.
     pub async fn spend(
         &mut self,
         _grant: &Grant<Read>,
@@ -60,36 +60,38 @@ impl Ledger<'_> {
                 .max(kept_since.map_or(0, Timestamp::get)),
             query.boundaries.last().get(),
         );
-        let facets = query.group_by.as_slice();
-        let by_vendor = facets
+        let by_vendor = query
+            .group_by
+            .as_slice()
             .iter()
             .any(|facet| matches!(facet, SpendGroupBy::Vendor {}));
 
-        // Each of the range's lines the filter counts, read by time, with its reservation's part
-        // and labels, the facets it is grouped by, and the step of its price's tiers it reached.
-        // The parts are back to back, in order, and cover the range, so each line's reservation
-        // is in the part whose start `width_bucket` finds by a binary search of the parts'
-        // starts, counting from 1. Joining that to the parts' numbers tells the planner how few
-        // parts there are, so it adds them up in memory rather than sorting every line.
-        let mut sql = QueryBuilder::<Postgres>::new("WITH lines AS (SELECT p.part");
-        for (index, facet) in facets.iter().enumerate() {
+        // Only the range's reservations, read by time. The parts are back to back, in order, and
+        // cover the range, so each of them is in the part whose start `width_bucket` finds by a
+        // binary search of the parts' starts, counting from 1. Grouping by that number joined to
+        // the list of the parts' numbers, rather than by `width_bucket` itself, tells the planner
+        // how few parts there are: it then adds the lines up in a hash table in memory, where
+        // otherwise it expects a group for nearly every line and sorts them all, on disk for a
+        // busy month (docs/benchmarks.md).
+        let mut sql = QueryBuilder::<Postgres>::new("SELECT p.part, jsonb_build_array(");
+        let mut groups = sql.separated(", ");
+        for facet in query.group_by.as_slice() {
             match facet {
-                SpendGroupBy::App {} => sql.push(", r.app_id"),
-                SpendGroupBy::Environment {} => sql.push(", r.environment"),
-                SpendGroupBy::Vendor {} => sql.push(", m.vendor"),
-                SpendGroupBy::Meter {} => sql.push(", l.meter_id"),
-                SpendGroupBy::Label { key } => sql
-                    .push(", (r.labels ->> ")
-                    .push_bind(key.as_str())
-                    .push(")"),
+                SpendGroupBy::App {} => groups.push("r.app_id"),
+                SpendGroupBy::Environment {} => groups.push("r.environment"),
+                SpendGroupBy::Vendor {} => groups.push("m.vendor"),
+                SpendGroupBy::Meter {} => groups.push("l.meter_id"),
+                SpendGroupBy::Label { key } => groups
+                    .push("(r.labels ->> ")
+                    .push_bind_unseparated(key.as_str())
+                    .push_unseparated(")"),
             };
-            sql.push(format_args!(" AS g{index}"));
         }
-        sql.push(", l.meter_id, ");
-        // The step is read from the line's reservation's lines, only on a meter that has a price
-        // with tiers; every other line is at step 0. Every part has one price per meter, so the
-        // step is that price's. `price_step` is the one place SQL reads a step, as settlement
-        // and the operating guide's queries do (DESIGN.md, "Invariants").
+        sql.push(") AS grp, l.meter_id, ");
+        // The step of its price's tiers each line reached, read from its reservation's lines,
+        // only on a meter that has a price with tiers; every other line is at step 0. Every
+        // part has one price per meter, so the step is that price's. Reading it through
+        // `price_step` keeps one SQL definition of a step (DESIGN.md, "Invariants").
         let tiered = schedules
             .prices()
             .filter(|price| price.tiers.is_some())
@@ -107,8 +109,10 @@ impl Ledger<'_> {
                      ELSE 0 END",
                 );
         }
+        // A left join, so a reservation outside every part would fail to read as a row with no
+        // part rather than go uncounted.
         sql.push(
-            " AS step, coalesce(l.actual, l.estimate) AS quantity, r.labels
+            " AS step, sum(coalesce(l.actual, l.estimate))::text AS quantity
              FROM reservations r LEFT JOIN unnest(",
         )
         .push_bind(numbers)
@@ -124,36 +128,7 @@ impl Ledger<'_> {
         push_range(&mut sql, self.tenant.as_str(), from, to);
         push_reservation_filter(&mut sql, &query.filter);
         push_line_filter(&mut sql, &query.filter);
-        // The lines added up two ways at once: by part, group, meter, and step for the spend;
-        // and by labels, whose keys are the report's label keys. Those are of the reservations
-        // with a line the filter counts, which, as every reservation names a meter at least, is
-        // every reservation in the range when the filter names no vendor or meter. Only the
-        // distinct keys leave the database, however many distinct labels there are.
-        sql.push(
-            "), sums AS (
-               SELECT GROUPING(meter_id) = 1 AS of_labels, part, jsonb_build_array(",
-        );
-        let mut groups = sql.separated(", ");
-        for index in 0..facets.len() {
-            groups.push(format_args!("g{index}"));
-        }
-        sql.push(
-            ") AS grp, meter_id, step, sum(quantity)::text AS quantity, labels
-               FROM lines GROUP BY GROUPING SETS ((part, ",
-        );
-        for index in 0..facets.len() {
-            sql.push(format_args!("g{index}, "));
-        }
-        sql.push(
-            "meter_id, step), (labels))
-             )
-             SELECT part, grp, meter_id, step, quantity, NULL::text AS key
-             FROM sums WHERE NOT of_labels
-             UNION ALL
-             SELECT DISTINCT NULL::bigint, NULL::jsonb, NULL::text, NULL::integer, NULL::text, j.key
-             FROM sums CROSS JOIN LATERAL jsonb_object_keys(sums.labels) AS j (key)
-             WHERE of_labels",
-        );
+        sql.push(" GROUP BY p.part, grp, l.meter_id, step");
         let rows = sql
             .build()
             .fetch_all(&mut *self.conn)
@@ -163,18 +138,11 @@ impl Ledger<'_> {
             })?;
 
         let mut totals = SpendTotals::new(&schedules);
-        // Sorted as the API answers them, bytewise.
-        let mut label_keys = BTreeSet::new();
         for row in rows {
             let read = |error| LedgerError::Query {
                 doing: "reading a spend row",
                 source: error,
             };
-            let key: Option<String> = row.try_get("key").map_err(read)?;
-            if let Some(key) = key {
-                label_keys.insert(key);
-                continue;
-            }
             let part: i64 = row.try_get("part").map_err(read)?;
             let group: serde_json::Value = row.try_get("grp").map_err(read)?;
             let meter: String = row.try_get("meter_id").map_err(read)?;
@@ -196,7 +164,38 @@ impl Ledger<'_> {
                 total("a spend row's quantity", &quantity)?,
             );
         }
-        let label_keys = label_keys
+
+        // The label keys of the range's reservations the filter counts, in a scan of their own:
+        // adding them up in the spend's pass would group by every distinct labels object, which
+        // for a label unique to each reservation is a group per reservation (docs/benchmarks.md).
+        // A filter on lines keeps those with a line it counts; without one, every reservation in
+        // the range counts, and its lines go unread. That takes each reservation to have a line,
+        // as every request names a meter at least: one without would add its label keys here,
+        // where joining its lines would leave it out.
+        let mut sql = QueryBuilder::<Postgres>::new(
+            r#"SELECT DISTINCT j.key COLLATE "C" AS key
+               FROM reservations r CROSS JOIN LATERAL jsonb_object_keys(r.labels) AS j (key)"#,
+        );
+        push_range(&mut sql, self.tenant.as_str(), from, to);
+        push_reservation_filter(&mut sql, &query.filter);
+        if query.filter.vendors.is_some() || query.filter.meters.is_some() {
+            sql.push(" AND EXISTS (SELECT 1 FROM reservation_lines l");
+            if query.filter.vendors.is_some() {
+                sql.push(METERS);
+            }
+            sql.push(" WHERE l.tenant_id = r.tenant_id AND l.reservation_id = r.id");
+            push_line_filter(&mut sql, &query.filter);
+            sql.push(")");
+        }
+        sql.push(" ORDER BY 1");
+        let keys: Vec<String> = sql
+            .build_query_scalar()
+            .fetch_all(&mut *self.conn)
+            .await
+            .context(QuerySnafu {
+                doing: "listing spend's label keys",
+            })?;
+        let label_keys = keys
             .iter()
             .map(|key| LabelKey::parse(key).map_err(invalid("a reservation's label key")))
             .collect::<Result<Vec<_>, _>>()?;
