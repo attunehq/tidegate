@@ -622,6 +622,12 @@ Additional storage safeguards and hot-path optimizations:
     unanchored budgets' `first_charged_at`, and dollar budgets' `due_marks`) in one statement,
     avoiding `BEGIN`/`COMMIT` and redundant definition/price reads. Settlements materialize
     per-meter prices once per distinct micro-dollar meter (`meter_prices AS MATERIALIZED`).
+  - Spend reports don't use the cache. A spend report prices every meter it covers, and a list-price
+    change by another replica's `tidegate migrate` changes neither `tenants.last_change` nor this
+    process's defaults generation; `due_marks` catches it only on meters a dollar budget counts.
+    So each report reads its prices and `kept_since` in its own snapshot, in the same statement
+    that sets its `statement_timeout`. That costs one round trip against a scan of hundreds of
+    milliseconds.
   - `api_keys.last_used_at` refreshes once per minute by falling through to a separate `use_key`
     statement rather than combining `FOR KEY SHARE` and `UPDATE` on the same row (which would
     deadlock concurrent requests on the same key at the minute boundary). Local writes invalidate
@@ -640,6 +646,13 @@ Additional storage safeguards and hot-path optimizations:
   keys.
 - No read scales with total tenant history: environment listing uses an index skip-scan over
   reservations, and spend reports scan only the requested time range.
+- A spend report reads its range's reservation lines once (`crates/store/src/ledger/spend.rs`):
+  one statement adds them up two ways with `GROUPING SETS`, by part, group, meter, and tier step
+  for the spend, and by distinct `labels` object for the label keys, which it reduces to distinct
+  keys before they leave the database. Joining each reservation's `width_bucket` part to the list
+  of part numbers tells the planner how few parts there are, so it hashes the groups in memory
+  rather than sorting every line. With the caller found and the commit, a report takes 4
+  statements.
 - Calls targeting nonexistent tenants or using unauthorized credentials perform no writes.
 
 **The retention purge** (`crates/store/src/ledger/purge.rs`, orchestrated by
@@ -1663,7 +1676,8 @@ built over the shared API contract in `src/`.
   reservation-time price rounded up to micro-dollars (`charged` in
   `crates/domain/src/rules/prices.rs`) at the tier step reached. Tier step calculation stays
   identical across `Price::step_for`, settlement SQL, and `price_step` SQL (verified by
-  `store_tiers` and `store_operating` against `docs/operating.md` queries). Dollar budgets require
+  `store_tiers` and `store_operating` against `docs/operating.md` queries). Spend reports and the
+  operating guide's queries read steps through `price_step`, never a fourth implementation. Dollar budgets require
   current prices on all meters, skip pre-first-price lines, and protect earliest tenant prices via
   `budget_meters.price_from` FK (and `migrate` protects list prices). Postgres performs spend math
   in 64-bit integers (failing on `2^63` overflow); API responses cap totals at `2^53 - 1` for

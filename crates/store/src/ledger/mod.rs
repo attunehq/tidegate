@@ -793,15 +793,6 @@ impl<'c> Ledger<'c> {
             .collect()
     }
 
-    /// Every price in effect of every meter, by meter, then start.
-    async fn all_prices(&mut self) -> Result<Vec<Price>, LedgerError> {
-        self.price_rows()
-            .await?
-            .into_iter()
-            .map(PriceRow::decode)
-            .collect()
-    }
-
     /// Every price in effect of every meter, by meter, then start, as stored.
     async fn price_rows(&mut self) -> Result<Vec<PriceRow>, LedgerError> {
         sqlx::query_as!(
