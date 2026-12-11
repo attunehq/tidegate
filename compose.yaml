@@ -30,7 +30,7 @@ services:
 
   # Catches the server's mail, to read in its page, rather than sending it.
   mailpit:
-    image: axllent/mailpit:v1.27.0@sha256:fb84cfb1c3a33007cfdee8ba5a77b8c6c894de5b1a368372ddc5c965cf5c0b6d
+    image: axllent/mailpit:v1.34.1@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d
     ports:
       - "${MAILPIT_PORT:-8025}:8025"
 
