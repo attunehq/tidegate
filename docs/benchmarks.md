@@ -70,7 +70,8 @@ slowest SQL statements with planning, execution, and buffer stats.
 ## Results
 
 The latest numbers are in [Single-round-trip verified cache and HTTP hot path](#single-round-trip-verified-cache-and-http-hot-path)
-(December 9, 2026). The sections before it preserve the original December 3 baseline and the
+(December 9, 2026), with spend reports updated in [Spend reports hashed in memory](#spend-reports-hashed-in-memory)
+(December 10, 2026). The sections before them preserve the original December 3 baseline and the
 December 4 single-statement commit milestone on the same 200-organization, 1.5M-reservation harness.
 
 ### Baseline (December 3, 2026)
@@ -283,3 +284,49 @@ exec at 1 ms RTT), though throughput still reached 7,251/s (30,047/s at 0 ms RTT
 single-organization throughput remains bounded at ~250 settled reservations/sec by durable WAL
 flushes while holding org-wide budget spend rows, and 30-day spend reports remain the dominant CPU
 consumer in mixed workloads (~500–700 ms per report on 1.5M rows).
+
+### Spend reports hashed in memory
+
+Measured December 10, 2026, comparing `main` (`bf7b4cb`) against the change that groups a spend
+report's lines by part number joined to the list of part numbers (DESIGN.md, "Additional storage
+safeguards and hot-path optimizations"). It used the same `tools/bench.sh` seed (200
+organizations, 1,500,000 reservations, 2 replicas, 1 ms RTT), with the busiest organization
+holding ~275,000 reservation lines in the last 30 days. The host was shared with other work, so
+end-to-end runs swung ±20% between repetitions. To get clean numbers, the report's statements for
+the busiest organization were also timed directly in `psql`, 10 interleaved repetitions each.
+
+On `main`, the planner estimates a group for nearly every line when grouping by
+`width_bucket(reserved_at, starts)`, so it sorts all 275,000 lines (an external merge on disk at
+the benchmark's 4 MB `work_mem`). Joining each reservation's part to `unnest` of the part numbers
+tells it there are only 30 parts, so it hashes the groups in memory instead:
+
+| Busiest organization, 30 days by day, by app and meter | `main`   | Hashed            |
+| ------------------------------------------------------ | -------- | ----------------- |
+| Spend statement, parallel (median latency)             | 307 ms   | **213 ms** (−31%) |
+| Spend statement, serial (median, a proxy for CPU)      | 432 ms   | **314 ms** (−27%) |
+| Label keys statement (unchanged)                       | 80–90 ms | 80–90 ms          |
+| Statements per report                                  | 7        | **5**             |
+
+The report also reads its prices, `kept_since`, and statement timeout in one statement, saving
+two round trips. End to end (`spend-month`, two interleaved repetitions each), Postgres time per
+report averaged about 8% lower (232–290 ms, averaging 251, against 212–301 ms, averaging 272, at 1
+and 4 callers). That is within the host's noise, since most reports drawn are for small
+organizations, where the sort was cheap.
+
+**A single pass is slower.** Pull request #20 first added up the label keys in the same pass as
+the spend, with `GROUPING SETS` over the lines and their `labels` objects. That forgoes parallel
+workers and groups by every distinct `labels` object. With a label unique to each reservation
+(`request`), the busiest organization's report took 1,021 ms (1,409 ms serial) against `main`'s
+564 ms (741 ms), and 609 ms against 564 ms even with ordinary labels. With the label keys kept as
+their own scan, the hashed report takes 443 ms (580 ms serial) with the unique label, and
+`spend-month` stayed within noise of `main` or better in all four high-cardinality runs.
+
+**Tiered prices dominate the report.** With a tiered price (stepping at 2,500 units) starting 15
+days ago on every meter of every organization, each line on a tiered meter calls `price_step`,
+about 12 µs a call. The busiest organization's spend statement took 3,963 ms on `main` and
+3,987 ms hashed (both sort, since the planner can't estimate the step's groups), and `spend-month`
+fell to 0.8–1.7 reports/s. Pull request #20's set-based tier steps took 250 ms of Postgres time per
+report in the same run, but added a fourth implementation of the step rule, so it was left out.
+Tiered list prices on a few model meters start January 1, 2027; reports for organizations that use
+those meters heavily will pay this cost until `price_step` runs once per reservation and tiered
+part rather than once per line.
