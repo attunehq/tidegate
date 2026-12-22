@@ -13,7 +13,7 @@ use snafu::{ResultExt, Snafu};
 use sqlx::PgPool;
 use sqlx::types::Json;
 use tidegate_domain::github_app::{Completion, JobFacts, Outcome, RunFacts, Skip, minutes};
-use tidegate_domain::ids::{KeyHash, MeterId, TenantId};
+use tidegate_domain::ids::{AppId, EnvironmentId, KeyHash, MeterId, TenantId};
 use tidegate_domain::model::{GitHubSettings, ReserveRequest};
 use tidegate_domain::num::{GitHubId, Timestamp};
 
@@ -71,7 +71,8 @@ pub enum Recorded {
 }
 
 /// Records a job's delivery: its row made, or its completion merged in (once: a completion
-/// already there stays), and then due. A completion of a job that ran also pushes its minutes
+/// already there stays), and then due, with every try ahead of it, whatever a step before it
+/// spent. A completion of a job that ran also pushes its minutes
 /// onto its durations, in the same statement, whoever reserved it.
 pub async fn record_job(
     pool: &PgPool,
@@ -96,6 +97,7 @@ pub async fn record_job(
                ran = EXCLUDED.ran,
                version = github_jobs.version + 1,
                due_at = EXCLUDED.due_at,
+               tries = 0,
                seen_at = EXCLUDED.seen_at
              WHERE github_jobs.completed_at IS NULL AND EXCLUDED.completed_at IS NOT NULL
              RETURNING tenant_id, installation_id
@@ -226,9 +228,11 @@ pub struct Claimed {
     pub plan: Option<ReserveRequest>,
     /// What came of it.
     pub outcome: Option<Outcome>,
-    /// Whether its run's cancellation is over.
-    pub cancelled: bool,
-    /// Whether it is settled.
+    /// When GitHub took its run's cancellation, once it has.
+    pub cancelled_at: Option<Timestamp>,
+    /// Whether GitHub has taken its run's cancellation by force.
+    pub force_cancelled: bool,
+    /// Whether its minutes are counted.
     pub settled: bool,
     /// How many times its steps have failed since one last succeeded.
     pub tries: i32,
@@ -253,7 +257,8 @@ pub async fn claim(
            FROM next WHERE j.tenant_id = next.tenant_id AND j.id = next.id
            RETURNING j.tenant_id, j.installation_id, j.id, j.run_id, j.repository, j.public_repo,
                      j.workflow_name, j.name, j.branch, j.labels, j.started_at, j.completed_at,
-                     j.ran, j.version, j.plan, j.outcome, j.cancelled, j.settled, j.tries"#,
+                     j.ran, j.version, j.plan, j.outcome, j.cancelled_at, j.force_cancelled,
+                     j.settled, j.tries"#,
         now.get(),
         lease,
         LEASE_MS,
@@ -303,7 +308,12 @@ pub async fn claim(
                 })
             })
             .transpose()?,
-        cancelled: row.cancelled,
+        cancelled_at: row
+            .cancelled_at
+            .map(Timestamp::try_from)
+            .transpose()
+            .map_err(invalid("a cancellation's time"))?,
+        force_cancelled: row.force_cancelled,
         settled: row.settled,
         tries: row.tries,
         lease: lease.to_owned(),
@@ -318,6 +328,10 @@ pub struct Context {
     pub settings: GitHubSettings,
     /// The key its connection spends through, by its hash.
     pub key: KeyHash,
+    /// That key's app, if it has one, which its reservations are.
+    pub app: Option<AppId>,
+    /// That key's environment, which its reservations are in.
+    pub environment: EnvironmentId,
     /// Its run's facts, once a delivery or GitHub's API brought them.
     pub run: Option<RunFacts>,
     /// Its last runs' minutes, newest first.
@@ -328,7 +342,7 @@ pub struct Context {
 /// claimed, which deletes the job too).
 pub async fn context(pool: &PgPool, job: &Claimed) -> Result<Option<Context>, GitHubStoreError> {
     let row = sqlx::query!(
-        r#"SELECT i.settings, k.hash,
+        r#"SELECT i.settings, k.hash, k.app_id, k.environment,
                   r.workflow AS "workflow?", r.event AS "event?", r.actor AS "actor?",
                   d.minutes AS "minutes?"
            FROM github_installations i
@@ -366,6 +380,14 @@ pub async fn context(pool: &PgPool, job: &Claimed) -> Result<Option<Context>, Gi
         settings: serde_json::from_value(row.settings)
             .map_err(invalid("a GitHub connection's settings"))?,
         key: KeyHash::parse(&row.hash).map_err(invalid("a key's hash"))?,
+        app: row
+            .app_id
+            .as_deref()
+            .map(AppId::parse)
+            .transpose()
+            .map_err(invalid("a key's app"))?,
+        environment: EnvironmentId::parse(&row.environment)
+            .map_err(invalid("a key's environment"))?,
         run,
         recent: row.minutes.unwrap_or_default(),
     }))
@@ -378,18 +400,21 @@ pub struct Progress {
     pub plan: Option<(ReserveRequest, MeterId)>,
     /// What came of the reservation, and why it was skipped, if it was.
     pub outcome: Option<(Outcome, Option<Skip>)>,
-    /// Whether the run's cancellation is over.
-    pub cancelled: bool,
-    /// Whether it is settled.
+    /// When GitHub took the run's cancellation, if this step cancelled it.
+    pub cancelled_at: Option<Timestamp>,
+    /// Whether GitHub took the run's cancellation by force.
+    pub force_cancelled: bool,
+    /// Whether its minutes are counted.
     pub settled: bool,
-    /// Why a step ended without doing what it was for, such as GitHub refusing a cancellation.
+    /// Why a step ended without doing what it was for, such as its meter being gone.
     pub note: Option<String>,
-    /// Whether another step follows.
-    pub more: bool,
+    /// When the next step is due, if one is.
+    pub due: Option<Timestamp>,
 }
 
-/// Writes what a step came to, if the job's lease is still the claim's: due at once if another
-/// step follows or a delivery changed the job meanwhile, else not due. Whether it was written.
+/// Writes what a step came to, if the job's lease is still the claim's: due when its next step
+/// is, or at once if a delivery changed the job meanwhile, or never if neither. Whether it was
+/// written.
 pub async fn finish(
     pool: &PgPool,
     job: &Claimed,
@@ -413,14 +438,16 @@ pub async fn finish(
            meter_id = COALESCE($5, meter_id),
            outcome = COALESCE($6, outcome),
            reason = COALESCE($7, reason),
-           cancelled = cancelled OR $8,
-           settled = settled OR $9,
-           last_error = $10,
+           cancelled = cancelled OR $8::bigint IS NOT NULL,
+           cancelled_at = COALESCE($8, cancelled_at),
+           force_cancelled = force_cancelled OR $9,
+           settled = settled OR $10,
+           last_error = $11,
            tries = 0,
            lease = NULL,
            leased_until = NULL,
-           due_at = CASE WHEN version <> $3 OR $11 THEN $12::bigint ELSE NULL END
-         WHERE tenant_id = $1 AND id = $2 AND lease = $13
+           due_at = CASE WHEN version <> $3 THEN $12::bigint ELSE $13 END
+         WHERE tenant_id = $1 AND id = $2 AND lease = $14
          RETURNING id",
         job.tenant.as_str(),
         job.job.as_i64(),
@@ -429,11 +456,12 @@ pub async fn finish(
         meter,
         outcome,
         reason,
-        progress.cancelled,
+        progress.cancelled_at.map(Timestamp::get),
+        progress.force_cancelled,
         progress.settled,
         progress.note,
-        progress.more,
         now.get(),
+        progress.due.map(Timestamp::get),
         job.lease,
     )
     .fetch_optional(pool)

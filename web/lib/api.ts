@@ -108,7 +108,7 @@ export function describe(error: CallError): string {
     case "NotGitHubOwner":
       return `Your linked GitHub account isn't an owner of ${error.account}. Ask an owner of ${error.account} to connect it.`;
     case "InstallationNotFound":
-      return "Couldn't find that GitHub App installation. Install the app on GitHub and try again.";
+      return "Your linked GitHub account doesn't own that GitHub App installation. Check that the app is installed on GitHub, and that the account linked under Settings → Your account is an owner there.";
     case "InstallationConnected":
       return "That GitHub installation is already connected to another organization. Disconnect it there first.";
     case "GitHubConnectionNotFound":

@@ -119,6 +119,8 @@ column github_jobs.leased_until bigint
 column github_jobs.tries integer NOT NULL DEFAULT 0
 column github_jobs.last_error text
 column github_jobs.seen_at bigint NOT NULL
+column github_jobs.cancelled_at bigint
+column github_jobs.force_cancelled boolean NOT NULL DEFAULT false
 column github_runs.tenant_id text COLLATE "C" NOT NULL
 column github_runs.installation_id bigint NOT NULL
 column github_runs.id bigint NOT NULL

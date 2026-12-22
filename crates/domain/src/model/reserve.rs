@@ -3,9 +3,9 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::ids::ReservationId;
+use crate::ids::{AppId, EnvironmentId, MeterId, ReservationId};
 use crate::maps::{Labels, Quantities};
-use crate::num::Timestamp;
+use crate::num::{Quantity, Timestamp};
 
 /// A request to reserve quantities of one or more meters against every budget that counts them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -47,6 +47,34 @@ pub struct Settlement {
     pub id: ReservationId,
     /// When it was settled.
     pub settled_at: Timestamp,
+}
+
+/// A reservation as the ledger holds it, for Tidegate's own code: no endpoint answers one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredReservation {
+    /// The app of the key that made it, if it has one.
+    pub app: Option<AppId>,
+    /// The environment of the key that made it.
+    pub environment: EnvironmentId,
+    /// Its labels.
+    pub labels: Labels,
+    /// When it was made.
+    pub reserved_at: Timestamp,
+    /// When it was settled, if it has been.
+    pub settled_at: Option<Timestamp>,
+    /// Its lines, by meter.
+    pub lines: Vec<StoredLine>,
+}
+
+/// One meter's line of a stored reservation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredLine {
+    /// The meter.
+    pub meter: MeterId,
+    /// What it reserved.
+    pub estimate: Quantity,
+    /// What it settled at, once settled.
+    pub actual: Option<Quantity>,
 }
 
 crate::object_only!(ReserveRequest);

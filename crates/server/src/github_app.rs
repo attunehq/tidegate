@@ -1,6 +1,6 @@
 //! The GitHub App's I/O half (DESIGN.md, "GitHub Actions"): its calls to GitHub's API as the App
-//! and as an installation, the webhook GitHub delivers to, the worker that reserves, cancels,
-//! and settles each job, and the cleaner. What each call and step decides is the domain's
+//! and as an installation, the webhook GitHub delivers to, the worker that reserves each job,
+//! cancels the runs of those denied, and counts what each ran, and the cleaner. What each call and step decides is the domain's
 //! (`tidegate_domain::github_app`), and the rows the store's (`tidegate_store::github_app`).
 //!
 //! The webhook only records: it checks the delivery's signature, merges what it says into the
@@ -23,18 +23,22 @@ use tidegate_domain::errors::{
     ReserveError, SettleError,
 };
 use tidegate_domain::github_app::{
-    API_VERSION, Cancelled, Delivery, GitHubApp, JobForPlan, JobState, Outcome, RunFacts, Skip,
-    Step, app_token, estimate, minutes, next_step, owns, read_cancel_status, read_delivery,
-    read_installation, read_installation_token, read_login, read_owner, read_run, reservation,
-    retry_after_ms, runner_meter, signature_matches,
+    API_VERSION, Delivery, GitHubApp, JobForPlan, JobState, Next, Outcome, RunFacts, Skip,
+    Standing, Step, app_token, at_minutes, cancellation_taken, counted_minutes, estimate, minutes,
+    next_step, own_reservation_id, read_delivery, read_installation, read_installation_token,
+    read_login, read_membership, read_run, reservation, retry_after_ms, runner_meter,
+    signature_matches,
 };
-use tidegate_domain::maps::Quantities;
-use tidegate_domain::model::{GitHubAccount, GitHubAccountKind, SettleRequest};
-use tidegate_domain::num::{GitHubId, Quantity, Timestamp};
+use tidegate_domain::ids::ReservationId;
+use tidegate_domain::model::{
+    GitHubAccount, GitHubAccountKind, Reservation, ReserveRequest, SettleRequest, Settlement,
+};
+use tidegate_domain::num::{GitHubId, Timestamp};
 use tidegate_store::github_app::{
     self as rows, Claimed, Context, GitHubStoreError, Progress, Recorded,
 };
-use tidegate_store::tenants::StoreError;
+use tidegate_store::ledger::RecordError;
+use tidegate_store::tenants::{Called, StoreError};
 use url::Url;
 
 use crate::AppState;
@@ -187,18 +191,22 @@ async fn installation_token(
     answer(name, answered, read_installation_token)
 }
 
-/// Whether the GitHub account `person` owns `account`, the installation's (DESIGN.md,
-/// "Connecting an installation"): the account itself, for a person's own; for an organization,
-/// an active owner, as the installation asks GitHub (organization Members read).
-pub async fn owns_installation(
+/// Where the GitHub account `person` stands in `account`, the installation's (DESIGN.md,
+/// "GitHub Actions"): the account itself, for a person's own; for an organization, its
+/// membership, as the installation asks GitHub (organization Members read).
+pub async fn standing(
     state: &AppState,
     app: &GitHubApp,
     installation: GitHubId,
     account: &GitHubAccount,
     person: GitHubId,
-) -> Result<bool, GitHubCallError> {
+) -> Result<Standing, GitHubCallError> {
     if account.kind == GitHubAccountKind::User {
-        return Ok(owns(account, person, false));
+        return Ok(if account.id == person {
+            Standing::Owner
+        } else {
+            Standing::Stranger
+        });
     }
     let token = installation_token(state, app, installation).await?;
     let name = "read a person's login";
@@ -224,14 +232,15 @@ pub async fn owns_installation(
     .await?;
     // Not a member, or not one the installation may see.
     if answered.0 == 404 {
-        return Ok(false);
+        return Ok(Standing::Stranger);
     }
-    let owner = answer(name, answered, read_owner)?;
-    Ok(owns(account, person, owner))
+    answer(name, answered, read_membership)
 }
 
 /// Checks that `person`'s GitHub account owns `installation`'s, and answers the account, for
-/// connecting it.
+/// connecting it. The installation's id is the caller's to choose, so a stranger to its account
+/// gets the answer an id of no installation gets, and learns neither that it exists nor whose it
+/// is; a member who isn't an owner knows of the organization, and is told to ask one.
 pub async fn check_owner(
     state: &AppState,
     app: &GitHubApp,
@@ -251,32 +260,33 @@ pub async fn check_owner(
         );
         ConnectGitHubError::GitHubUnavailable(GitHubUnavailable {})
     };
+    let not_found =
+        || ConnectGitHubError::InstallationNotFound(InstallationNotFound { installation });
     let account = installation_account(state, app, installation)
         .await
         .map_err(unavailable)?
-        .ok_or(ConnectGitHubError::InstallationNotFound(
-            InstallationNotFound { installation },
-        ))?;
-    let owner = owns_installation(state, app, installation, &account, person)
+        .ok_or_else(not_found)?;
+    match standing(state, app, installation, &account, person)
         .await
-        .map_err(unavailable)?;
-    if !owner {
-        return Err(ConnectGitHubError::NotGitHubOwner(NotGitHubOwner {
+        .map_err(unavailable)?
+    {
+        Standing::Owner => Ok(account),
+        Standing::Member => Err(ConnectGitHubError::NotGitHubOwner(NotGitHubOwner {
             account: account.login,
-        }));
+        })),
+        Standing::Stranger => Err(not_found()),
     }
-    Ok(account)
 }
 
 /// A workflow run's facts, as an installation reads them from GitHub, for a job whose run's
-/// delivery hasn't come.
+/// delivery hasn't come, or `None` if GitHub has no such run (deleted, say).
 async fn fetch_run(
     state: &AppState,
     app: &GitHubApp,
     token: &str,
     repository: &str,
     run: GitHubId,
-) -> Result<RunFacts, GitHubCallError> {
+) -> Result<Option<RunFacts>, GitHubCallError> {
     let name = "read a workflow run";
     let answered = call(
         state,
@@ -287,7 +297,10 @@ async fn fetch_run(
         name,
     )
     .await?;
-    answer(name, answered, read_run)
+    if answered.0 == 404 {
+        return Ok(None);
+    }
+    answer(name, answered, read_run).map(Some)
 }
 
 /// `POST /github/webhook`: GitHub's delivery of an event of the App's. 401 unless its signature
@@ -334,7 +347,9 @@ pub async fn webhook(
     Ok(StatusCode::ACCEPTED)
 }
 
-/// Why a job's step failed: it is tried again, and given up after its tenth try.
+/// Why a job's step failed: it is tried again, until it has had [`MAX_TRIES`].
+///
+/// [`MAX_TRIES`]: tidegate_domain::github_app::MAX_TRIES
 #[derive(Debug, Snafu)]
 pub enum StepError {
     /// A call to GitHub failed.
@@ -362,6 +377,17 @@ pub enum StepError {
         /// The failure.
         source: GitHubStoreError,
     },
+    /// GitHub has no workflow run a job that is still going says it is in, which passes: it
+    /// answers for a run a moment after it delivers the run's first job.
+    #[snafu(display("GitHub has no workflow run {run}, which the job is in"))]
+    RunMissing {
+        /// The run.
+        run: GitHubId,
+    },
+    /// The job's reservation was settled by another caller as this step settled it, so what it
+    /// counts isn't what the step read.
+    #[snafu(display("the job's reservation was settled while its minutes were being counted"))]
+    SettledMeanwhile,
     /// The job's facts don't make a reservation, such as a label value a reservation can't
     /// hold, or a planned job without its plan.
     #[snafu(display("the job's reservation couldn't be made from its facts"))]
@@ -448,15 +474,29 @@ async fn step(state: &AppState, app: &GitHubApp, job: &Claimed) -> Result<Progre
         planned: job.plan.is_some(),
         outcome: job.outcome,
         completed: job.completion.is_some(),
-        cancelled: job.cancelled,
+        cancelled_at: job.cancelled_at,
+        force_cancelled: job.force_cancelled,
         settled: job.settled,
     };
-    let mut progress = match next_step(before) {
-        Step::Plan => plan(state, app, job, context).await?,
-        Step::Reserve => reserve(state, job, &context).await?,
-        Step::Cancel => cancel(state, app, job).await?,
-        Step::Settle => settle(state, job, &context).await?,
-        Step::Done => return Ok(Progress::default()),
+    let mut progress = match next_step(before, state.clock.now()) {
+        Next::Now(Step::Plan) => plan(state, app, job, context).await?,
+        Next::Now(Step::Reserve) => reserve(state, job, &context).await?,
+        Next::Now(Step::Cancel) => {
+            cancel(state, app, job, "cancel").await?;
+            Progress {
+                cancelled_at: Some(state.clock.now()),
+                ..Progress::default()
+            }
+        }
+        Next::Now(Step::ForceCancel) => {
+            cancel(state, app, job, "force-cancel").await?;
+            Progress {
+                force_cancelled: true,
+                ..Progress::default()
+            }
+        }
+        Next::Now(Step::Count) => count(state, job, &context).await?,
+        Next::At(_) | Next::Nothing => Progress::default(),
     };
     let after = JobState {
         planned: before.planned || progress.plan.is_some(),
@@ -465,10 +505,16 @@ async fn step(state: &AppState, app: &GitHubApp, job: &Claimed) -> Result<Progre
             .map(|(outcome, _)| outcome)
             .or(before.outcome),
         completed: before.completed,
-        cancelled: before.cancelled || progress.cancelled,
+        cancelled_at: progress.cancelled_at.or(before.cancelled_at),
+        force_cancelled: before.force_cancelled || progress.force_cancelled,
         settled: before.settled || progress.settled,
     };
-    progress.more = next_step(after) != Step::Done;
+    let now = state.clock.now();
+    progress.due = match next_step(after, now) {
+        Next::Now(_) => Some(now),
+        Next::At(then) => Some(then),
+        Next::Nothing => None,
+    };
     Ok(progress)
 }
 
@@ -500,9 +546,21 @@ async fn plan(
         run
     } else {
         let token = installation_token(state, app, job.installation).await?;
-        let run = fetch_run(state, app, &token, &job.repository, job.run).await?;
-        rows::record_run(&state.pool, job.installation, &run, state.clock.now()).await?;
-        run
+        if let Some(run) = fetch_run(state, app, &token, &job.repository, job.run).await? {
+            rows::record_run(&state.pool, job.installation, &run, state.clock.now()).await?;
+            run
+        } else if job.completion.is_some() {
+            // The run was deleted once it was over. Its job's minutes still count, without the
+            // labels only its run could tell.
+            RunFacts {
+                run: job.run,
+                workflow: String::new(),
+                event: String::new(),
+                actor: String::new(),
+            }
+        } else {
+            return RunMissingSnafu { run: job.run }.fail();
+        }
     };
     let quantity = job.completion.map_or_else(
         || estimate(&context.recent, context.settings.estimate_minutes),
@@ -526,24 +584,119 @@ async fn plan(
     })
 }
 
-/// Reserves what a job planned, as its connection's key.
+/// A ledger call's answer, or why the step fails: the ledger did, or it refused the key.
+fn ledger<T>(called: Called<T>) -> Result<T, StepError> {
+    called
+        .context(LedgerSnafu)?
+        .map_err(|refused| StepError::KeyRefused { refused })
+}
+
+/// Reserves `request` as the job's connection's key.
+async fn reserve_as_connection(
+    state: &AppState,
+    job: &Claimed,
+    context: &Context,
+    request: &ReserveRequest,
+) -> Result<Result<Reservation, ReserveError>, StepError> {
+    ledger(
+        state
+            .tenants
+            .get(job.tenant.clone())
+            .reserve(&Caller::Key(context.key.clone()), request)
+            .await,
+    )
+}
+
+/// Settles `id` at `minutes` on the plan's meter, as the job's connection's key.
+async fn settle_as_connection(
+    state: &AppState,
+    job: &Claimed,
+    context: &Context,
+    plan: &ReserveRequest,
+    id: ReservationId,
+    minutes: u64,
+) -> Result<Result<Settlement, SettleError>, StepError> {
+    let request = SettleRequest {
+        id,
+        quantities: at_minutes(plan, minutes).context(UnplannableSnafu)?,
+    };
+    ledger(
+        state
+            .tenants
+            .get(job.tenant.clone())
+            .settle(&Caller::Key(context.key.clone()), &request)
+            .await,
+    )
+}
+
+/// The reservation the ledger holds under the job's shared id that covers it, if one does: how
+/// many of the job's minutes it counts, and whether it is settled.
+async fn covering(
+    state: &AppState,
+    job: &Claimed,
+    context: &Context,
+    plan: &ReserveRequest,
+) -> Result<Option<(u64, bool)>, StepError> {
+    let held = ledger(
+        state
+            .tenants
+            .get(job.tenant.clone())
+            .stored_reservation(&context.key, &plan.id)
+            .await,
+    )?;
+    Ok(held.and_then(|held| {
+        counted_minutes(plan, context.app.as_ref(), &context.environment, &held)
+            .map(|minutes| (minutes, held.settled_at.is_some()))
+    }))
+}
+
+/// The request for `minutes` of the job under the App's own id ([`own_reservation_id`]).
+fn own_request(
+    job: &Claimed,
+    context: &Context,
+    plan: &ReserveRequest,
+    minutes: u64,
+) -> Result<ReserveRequest, StepError> {
+    Ok(ReserveRequest {
+        id: own_reservation_id(job.job, &context.key).context(UnplannableSnafu)?,
+        quantities: at_minutes(plan, minutes).context(UnplannableSnafu)?,
+        labels: plan.labels.clone(),
+    })
+}
+
+/// Reserves what a job planned, as its connection's key. If another caller reserved the job
+/// first, as the action does, that reservation covers it as far as it goes, and the App reserves
+/// the rest under its own id, so the job's budgets decide on all of the job's minutes.
 async fn reserve(
     state: &AppState,
     job: &Claimed,
     context: &Context,
 ) -> Result<Progress, StepError> {
     let plan = job.plan.as_ref().context(UnplannableSnafu)?;
-    let called = state
-        .tenants
-        .get(job.tenant.clone())
-        .reserve(&Caller::Key(context.key.clone()), plan)
-        .await
-        .context(LedgerSnafu)?;
-    let decided = called.map_err(|refused| StepError::KeyRefused { refused })?;
+    let mut decided = reserve_as_connection(state, job, context, plan).await?;
+    let mut taken = Outcome::Granted;
+    if let Err(ReserveError::ReservationConflict(_)) = decided {
+        let planned: u64 = plan
+            .quantities
+            .iter()
+            .map(|(_, minutes)| minutes.get())
+            .sum();
+        let counted = covering(state, job, context, plan)
+            .await?
+            .map_or(0, |(minutes, _)| minutes);
+        let rest = planned.saturating_sub(counted);
+        if rest == 0 {
+            taken = Outcome::Covered;
+        } else {
+            let rest = own_request(job, context, plan, rest)?;
+            decided = reserve_as_connection(state, job, context, &rest).await?;
+        }
+    }
     let outcome = match decided {
-        Ok(_) => (Outcome::Granted, None),
+        // A conflict here is the reservation that covers the job, or one under the App's own id,
+        // which only an earlier try of this step can have made, its outcome lost.
+        Ok(_) | Err(ReserveError::ReservationConflict(_)) => (taken, None),
         Err(ReserveError::Denied(_)) => (Outcome::Denied, None),
-        Err(ReserveError::ReservationConflict(_)) => (Outcome::Covered, None),
         Err(ReserveError::UnknownMeter(_)) => (Outcome::Skipped, Some(Skip::MeterMissing)),
         Err(ReserveError::UnpricedMeter(_)) => (Outcome::Skipped, Some(Skip::Unpriceable)),
     };
@@ -553,74 +706,102 @@ async fn reserve(
     })
 }
 
-/// Cancels the workflow run of a job a budget denied. GitHub refusing it for good (the App's
-/// permission taken away, say) ends the step too, with why.
-async fn cancel(state: &AppState, app: &GitHubApp, job: &Claimed) -> Result<Progress, StepError> {
+/// Asks GitHub to cancel the workflow run of a job a budget denied, `how`: `cancel`, or
+/// `force-cancel`, which leaves nothing in it running.
+async fn cancel(
+    state: &AppState,
+    app: &GitHubApp,
+    job: &Claimed,
+    how: &'static str,
+) -> Result<(), StepError> {
     let name = "cancel a workflow run";
     let token = installation_token(state, app, job.installation).await?;
     let (status, _) = call(
         state,
         app,
         Method::POST,
-        &format!("repos/{}/actions/runs/{}/cancel", job.repository, job.run),
+        &format!("repos/{}/actions/runs/{}/{how}", job.repository, job.run),
         &token,
         name,
     )
     .await?;
-    match read_cancel_status(status) {
-        Cancelled::Done => Ok(Progress {
-            cancelled: true,
-            ..Progress::default()
-        }),
-        Cancelled::Retry => Err(GitHubCallError::Status { call: name, status }.into()),
-        Cancelled::Refused => Ok(Progress {
-            cancelled: true,
-            note: Some(format!("GitHub refused to cancel the run: {status}")),
-            ..Progress::default()
-        }),
+    if cancellation_taken(status) {
+        Ok(())
+    } else {
+        Err(GitHubCallError::Status { call: name, status }.into())
     }
 }
 
-/// Settles a granted job, once completed, with the minutes it ran. A reservation the ledger no
-/// longer holds, or settled already, ends the step too, with why.
-async fn settle(state: &AppState, job: &Claimed, context: &Context) -> Result<Progress, StepError> {
+/// Counts the minutes a completed job ran, once, whatever came of its reservation: the App is
+/// what says how long a job took, and any spender key may have reserved it, or settled it, at
+/// something else.
+///
+/// A reservation under the shared id that covers the job is settled at its minutes, unless it is
+/// settled already. Any minutes that leaves out go under the App's own id: settled there, if the
+/// App reserved some, or else recorded, past any limit, since they are spent. Each part finds
+/// what an earlier try of it did, so a step taken twice counts once.
+async fn count(state: &AppState, job: &Claimed, context: &Context) -> Result<Progress, StepError> {
     let plan = job.plan.as_ref().context(UnplannableSnafu)?;
     let completion = job.completion.context(UnplannableSnafu)?;
-    let meter = plan
-        .quantities
-        .iter()
-        .next()
-        .map(|(meter, _)| meter.clone())
-        .context(UnplannableSnafu)?;
-    let quantity = Quantity::new(minutes(completion))
-        .ok()
-        .context(UnplannableSnafu)?;
-    let quantities = Quantities::new([(meter, quantity)].into())
-        .ok()
-        .context(UnplannableSnafu)?;
-    let request = SettleRequest {
-        id: plan.id.clone(),
-        quantities,
+    let ran = minutes(completion);
+    let covered = covering(state, job, context, plan).await?;
+    let counted = match covered {
+        None => 0,
+        Some((minutes, true)) => minutes,
+        Some((_, false)) => {
+            settle_as_connection(state, job, context, plan, plan.id.clone(), ran)
+                .await?
+                .ok()
+                .context(SettledMeanwhileSnafu)?;
+            ran
+        }
     };
-    let called = state
-        .tenants
-        .get(job.tenant.clone())
-        .settle(&Caller::Key(context.key.clone()), &request)
-        .await
-        .context(LedgerSnafu)?;
-    let decided = called.map_err(|refused| StepError::KeyRefused { refused })?;
-    let note = match decided {
-        Ok(_) | Err(SettleError::AlreadySettled(_)) => None,
-        Err(SettleError::ReservationNotFound(_)) => {
-            Some("the ledger no longer holds the job's reservation".to_owned())
-        }
-        Err(SettleError::MetersMismatch(_)) => {
-            Some("the job's reservation was made on other meters".to_owned())
-        }
+    let rest = own_request(job, context, plan, ran.saturating_sub(counted))?;
+    let settled = settle_as_connection(
+        state,
+        job,
+        context,
+        plan,
+        rest.id.clone(),
+        ran.saturating_sub(counted),
+    )
+    .await?;
+    let recorded = match settled {
+        Err(SettleError::ReservationNotFound(_)) if ran > counted => ledger(
+            state
+                .tenants
+                .get(job.tenant.clone())
+                .record_spent(&context.key, &rest)
+                .await,
+        )?,
+        // The App reserved some of the job, or an earlier try counted this, or nothing is left.
+        Ok(_)
+        | Err(
+            SettleError::ReservationNotFound(_)
+            | SettleError::AlreadySettled(_)
+            | SettleError::MetersMismatch(_),
+        ) => Ok(()),
+    };
+    let uncounted = match recorded {
+        // Only the App can name this id, so a conflict is its own record from an earlier try.
+        Ok(()) | Err(RecordError::ReservationConflict(_)) => None,
+        Err(RecordError::UnknownMeter(_)) => Some(Skip::MeterMissing),
+        Err(RecordError::UnpricedMeter(_)) => Some(Skip::Unpriceable),
+    };
+    // What came of a job that completed before it was reserved, which nothing had decided.
+    let outcome = match (job.outcome, uncounted) {
+        (Some(_), _) => None,
+        (None, Some(why)) => Some((Outcome::Skipped, Some(why))),
+        (None, None) if ran == 0 => Some((Outcome::Skipped, Some(Skip::NeverRan))),
+        (None, None) if covered.is_some() => Some((Outcome::Covered, None)),
+        (None, None) => Some((Outcome::Granted, None)),
     };
     Ok(Progress {
+        outcome,
         settled: true,
-        note,
+        note: uncounted
+            .filter(|_| job.outcome.is_some())
+            .map(|why| format!("the job's minutes couldn't be counted: {}", why.as_str())),
         ..Progress::default()
     })
 }

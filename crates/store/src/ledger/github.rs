@@ -13,6 +13,7 @@ use tidegate_domain::errors::{
     ConnectGitHubError, DisconnectGitHubError, GitHubConnectionNotFound, InstallationConnected,
     SetGitHubSettingsError, UnknownMeter,
 };
+use tidegate_domain::github_app::FAILING_TRIES;
 use tidegate_domain::ids::{EnvironmentId, KeyHash, KeyId, KeyName};
 use tidegate_domain::model::{
     Change, ConnectGitHub, GitHubAccount, GitHubAccountKind, GitHubConnection, GitHubInstallation,
@@ -58,12 +59,14 @@ impl Ledger<'_> {
                       count(*) FILTER (WHERE outcome = 'denied') AS "denied!",
                       count(*) FILTER (WHERE outcome = 'covered') AS "covered!",
                       count(*) FILTER (WHERE outcome = 'skipped') AS "skipped!",
-                      count(*) FILTER (WHERE due_at IS NULL AND last_error IS NOT NULL) AS "failed!"
+                      count(*) FILTER (WHERE last_error IS NOT NULL
+                                         AND (due_at IS NULL OR tries >= $3)) AS "failed!"
                FROM github_jobs
                WHERE tenant_id = $1 AND seen_at >= $2
                GROUP BY installation_id"#,
             self.tenant.as_str(),
             since,
+            FAILING_TRIES,
         )
         .fetch_all(&mut *self.conn)
         .await

@@ -45,7 +45,7 @@
 //!
 //! | Method | Capability | | Method | Capability |
 //! |---|---|---|---|---|
-//! | apps, environments, meters, prices, budgets, budget, spend, retention | read | | reserve, settle | spend |
+//! | apps, environments, meters, prices, budgets, budget, spend, retention | read | | reserve, settle, record_spent, stored_reservation | spend |
 //! | define_app, remove_app, define_meter, remove_meter, set_price, remove_price, define_budget, set_budget_limit, set_budget_status, rename_budget, set_budget_alerts | define | | keys, members, history | audit |
 //! | create_key, revoke_key | keys | | add_member, set_member_role, remove_member | members |
 //! | remove_member of oneself | leave | | access | none: any caller the tenant identifies and admits |
@@ -76,7 +76,7 @@ use tidegate_domain::errors::{
 };
 use tidegate_domain::ids::{
     ActorLabel, AppId, BudgetId, BudgetName, Email, EnvironmentId, KeyHash, KeyId, MeterId,
-    PersonId, SlackChannelId, SlackWorkspaceId, TenantId,
+    PersonId, ReservationId, SlackChannelId, SlackWorkspaceId, TenantId,
 };
 use tidegate_domain::load::SPEND_FACTOR;
 use tidegate_domain::model::{
@@ -84,7 +84,7 @@ use tidegate_domain::model::{
     BudgetState, BudgetStatus, ChannelPosts, ConnectGitHub, EffectivePrice, GitHubAccount,
     GitHubConnection, GitHubSettings, HistoryPage, KeyRequest, Member, MeterDefinition, NewBudget,
     NewMember, Newcomer, PersonRole, Price, Reservation, ReserveRequest, Retention, SettleRequest,
-    Settlement, SlackChannel, SlackInstallStart, SpendQuery, SpendReport,
+    Settlement, SlackChannel, SlackInstallStart, SpendQuery, SpendReport, StoredReservation,
 };
 use tidegate_domain::num::{GitHubId, Quantity, SafeInt, Timestamp};
 use tidegate_domain::policy::{Joining, SignInPolicy};
@@ -96,7 +96,9 @@ use crate::admission::{Admission, AdmitAll, BoxError, Call, Needs, Permit, Stand
 use crate::cache::TenantCache;
 use crate::clock::Clock;
 use crate::extension::{Extension, ForPerson};
-use crate::ledger::{FastBudgets, FastReserve, Invitation, Ledger, LedgerError, Passes};
+use crate::ledger::{
+    FastBudgets, FastReserve, Invitation, Ledger, LedgerError, Passes, RecordError,
+};
 
 /// How long the runner waits to close a failed call's connection before it gives the call's
 /// permit back anyway, as sqlx bounds closing a connection dropped to be closed.
@@ -1793,6 +1795,42 @@ impl Tenant<'_> {
                 Err(refused) => Ok(Err(refused)),
             }
         })
+        .await
+    }
+
+    /// Records quantities already spent, whatever room their budgets have ([`Ledger::record_spent`]).
+    /// Needs spend, and is for Tidegate's own code: no endpoint or tool calls it.
+    pub async fn record_spent(
+        &self,
+        key: &KeyHash,
+        request: &ReserveRequest,
+    ) -> Called<Result<(), RecordError>> {
+        let recorded = self
+            .run_refusable(
+                &Caller::Key(key.clone()),
+                async |ledger, grant: &Grant<Spend>| ledger.record_spent(grant, key, request).await,
+            )
+            .await?;
+        match &recorded {
+            // It may have anchored a budget, which the tenant's snapshot doesn't know.
+            Ok(Ok(())) => self.tenants.cache.invalidate_tenant(&self.tenant),
+            Err(Refused::Unauthenticated) => self.tenants.cache.evict_key(&self.tenant, key),
+            Ok(Err(_)) | Err(_) => {}
+        }
+        Ok(recorded)
+    }
+
+    /// The reservation with this id, if there is one, as the ledger holds it. Needs spend, and is
+    /// for Tidegate's own code: no endpoint or tool calls it.
+    pub async fn stored_reservation(
+        &self,
+        key: &KeyHash,
+        id: &ReservationId,
+    ) -> Called<Option<StoredReservation>> {
+        self.run(
+            &Caller::Key(key.clone()),
+            async |ledger, grant: &Grant<Spend>| ledger.stored_reservation(grant, id).await,
+        )
         .await
     }
 

@@ -6,7 +6,9 @@
 //!
 //! The reservation's id, labels, meters, and minutes are shared with the action
 //! (`attunehq/tidegate-action`), which reserves the same jobs from inside them, so a job either
-//! reserves is counted once.
+//! reserves is counted once. What a reservation under that id counts toward its job
+//! ([`counted_minutes`]) is judged by what it says, since any spender key may make or settle it;
+//! what it leaves out goes under an id only the App can name ([`own_reservation_id`]).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -18,11 +20,15 @@ use aws_lc_rs::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde::Deserialize;
+use serde::de::{Deserializer, Visitor};
 use url::Url;
 
-use crate::ids::{LabelKey, LabelValue, MeterId, ReservationId};
+use crate::credentials::sha256_hex;
+use crate::ids::{AppId, EnvironmentId, KeyHash, LabelKey, LabelValue, MeterId, ReservationId};
 use crate::maps::{Labels, Quantities};
-use crate::model::{GitHubAccount, GitHubAccountKind, GitHubSettings, ReserveRequest};
+use crate::model::{
+    GitHubAccount, GitHubAccountKind, GitHubSettings, ReserveRequest, StoredReservation,
+};
 use crate::num::{EstimateMinutes, GitHubId, Quantity, Timestamp};
 
 /// The label of a self-hosted runner, which GitHub puts on every one.
@@ -31,8 +37,25 @@ pub const SELF_HOSTED: &str = "self-hosted";
 /// How many of a job's runs its estimate reads: its last ten.
 pub const RECENT_RUNS: usize = 10;
 
-/// The most tries a job's step gets before it is given up.
-pub const MAX_TRIES: i32 = 10;
+/// The most tries a job's step gets before it is given up: about six hours of them
+/// ([`retry_after_ms`]), the longest a job runs on GitHub's runners, so a denied job doesn't
+/// outlast the tries to cancel it while GitHub's API is down.
+pub const MAX_TRIES: i32 = 80;
+
+/// How many tries a job's step has had when the page counts the job as failing, though it is still
+/// being tried: about twenty minutes of them.
+pub const FAILING_TRIES: i32 = 10;
+
+/// How long a cancelled run has to finish before it is cancelled by force: five minutes, in
+/// milliseconds, which is what GitHub itself gives the steps that clean up after a cancellation.
+/// GitHub's ordinary cancellation leaves a job marked `if: always()` running for as long as it
+/// likes.
+pub const CLEANUP_MS: i64 = 5 * 60 * 1000;
+
+/// The most characters of a job's or workflow's name that are kept, as many as a label's value
+/// holds. The two and the repository key the job's durations, and an index entry holds at most
+/// 2,704 bytes.
+const NAME_LENGTH: usize = 256;
 
 /// The version of GitHub's REST API the App's calls are written against.
 pub const API_VERSION: &str = "2022-11-28";
@@ -274,6 +297,38 @@ impl fmt::Display for UnreadableDelivery {
     }
 }
 
+/// Text from GitHub, as Postgres and Rust can hold it. A job's name is whatever its workflow
+/// says, and JSON can spell two things neither takes: a null character, which Postgres refuses,
+/// and half of a surrogate pair, which isn't Unicode. Each is read as U+FFFD, so no name keeps a
+/// job from being recorded.
+struct Text(String);
+
+impl<'de> Deserialize<'de> for Text {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TextVisitor;
+        impl Visitor<'_> for TextVisitor {
+            type Value = Text;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Text, E> {
+                Ok(Text(
+                    String::from_utf8_lossy(bytes).replace('\0', "\u{fffd}"),
+                ))
+            }
+        }
+        // As bytes, since `serde_json` refuses half a surrogate pair in a string but not there.
+        deserializer.deserialize_bytes(TextVisitor)
+    }
+}
+
+/// The first [`NAME_LENGTH`] characters of a name.
+fn name(text: &Text) -> String {
+    text.0.chars().take(NAME_LENGTH).collect()
+}
+
 #[derive(Deserialize)]
 struct WireInstallation {
     id: i64,
@@ -291,13 +346,13 @@ struct WireJob {
     run_id: i64,
     #[serde(default = "first_attempt")]
     run_attempt: i64,
-    name: String,
+    name: Text,
     #[serde(default)]
-    workflow_name: Option<String>,
+    workflow_name: Option<Text>,
     #[serde(default)]
-    head_branch: Option<String>,
+    head_branch: Option<Text>,
     #[serde(default)]
-    labels: Vec<String>,
+    labels: Vec<Text>,
     #[serde(default)]
     runner_id: Option<i64>,
     #[serde(default)]
@@ -327,8 +382,8 @@ struct WireActor {
 #[derive(Deserialize)]
 struct WireRun {
     id: i64,
-    path: String,
-    event: String,
+    path: Text,
+    event: Text,
     #[serde(default)]
     actor: Option<WireActor>,
 }
@@ -435,28 +490,35 @@ fn read_job(
         attempt: job.run_attempt,
         repository: repository.full_name,
         public: !repository.private,
-        workflow_name: job.workflow_name.unwrap_or_default(),
-        name: job.name,
-        branch: job.head_branch.filter(|branch| !branch.is_empty()),
-        labels: job.labels,
+        workflow_name: job.workflow_name.as_ref().map_or_default(name),
+        name: name(&job.name),
+        branch: job
+            .head_branch
+            .map(|branch| branch.0)
+            .filter(|branch| !branch.is_empty()),
+        labels: job.labels.into_iter().map(|label| label.0).collect(),
         completion,
     })
 }
 
 fn read_wire_run(run: WireRun) -> Result<RunFacts, UnreadableDelivery> {
-    // A path may carry the ref it was read at (`ci.yml@refs/heads/main`), which the action's
-    // `GITHUB_WORKFLOW_REF` drops too.
-    let workflow = run
-        .path
-        .split_once('@')
-        .map_or(run.path.as_str(), |(path, _)| path)
-        .to_owned();
     Ok(RunFacts {
         run: github_id(run.id)?,
-        workflow,
-        event: run.event,
+        workflow: workflow_file(&run.path.0).to_owned(),
+        event: run.event.0,
         actor: run.actor.map_or_else(String::new, |actor| actor.login),
     })
+}
+
+/// A workflow's path without the ref it may carry (`ci.yml@refs/heads/main`), as the action reads
+/// it: a file's name may hold `@` too, so the path ends at its `.yml` or `.yaml`.
+fn workflow_file(path: &str) -> &str {
+    [".yml@", ".yaml@"]
+        .iter()
+        .filter_map(|end| path.find(end).map(|at| at + end.len() - 1))
+        .min()
+        .and_then(|end| path.get(..end))
+        .unwrap_or(path)
 }
 
 /// An ISO 8601 time GitHub wrote, such as `2026-12-04T10:00:00Z`, in epoch milliseconds.
@@ -516,15 +578,30 @@ pub fn read_login(body: &[u8]) -> Result<String, UnreadableDelivery> {
     read_json::<User>(body).map(|wire| wire.login)
 }
 
-/// Whether an organization membership (`GET /orgs/{org}/memberships/{login}`) is an active
-/// owner's.
-pub fn read_owner(body: &[u8]) -> Result<bool, UnreadableDelivery> {
+/// Where a person stands in the GitHub account an installation is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// They own it: an active owner of the organization, or the account itself.
+    Owner,
+    /// An active member of the organization who isn't an owner.
+    Member,
+    /// Neither, as far as GitHub says: someone who may not know the installation exists.
+    Stranger,
+}
+
+/// Where an organization membership (`GET /orgs/{org}/memberships/{login}`) puts a person. One
+/// invited who hasn't accepted isn't a member yet.
+pub fn read_membership(body: &[u8]) -> Result<Standing, UnreadableDelivery> {
     #[derive(Deserialize)]
     struct Membership {
         state: String,
         role: String,
     }
-    read_json::<Membership>(body).map(|wire| wire.state == "active" && wire.role == "admin")
+    read_json::<Membership>(body).map(|wire| match (wire.state.as_str(), wire.role.as_str()) {
+        ("active", "admin") => Standing::Owner,
+        ("active", _) => Standing::Member,
+        _ => Standing::Stranger,
+    })
 }
 
 /// A standard GitHub-hosted runner's SKU, by the label GitHub gives it.
@@ -558,11 +635,14 @@ impl Sku {
     }
 }
 
-/// The SKU of one of GitHub's own runner labels, exactly: `ubuntu-latest` and `ubuntu-24.04`
-/// (`-arm` too), `ubuntu-slim`, `windows-latest` and `windows-2025`, `windows-11-arm`,
-/// `macos-latest` and `macos-15` (`-intel`, `-large`, and `-xlarge` too). Any other label, a
-/// larger runner's chosen name such as `ubuntu-8core` included, has none.
+/// The SKU of one of GitHub's own runner labels, in whatever case the workflow wrote it, since
+/// GitHub's labels ignore case: `ubuntu-latest` and `ubuntu-24.04` (`-arm` too), `ubuntu-slim`,
+/// `windows-latest` and `windows-2025` (`-arm` too, and either with a Visual Studio's year, as in
+/// `windows-2025-vs2026`), `macos-latest` and `macos-15` (`-intel`, `-large`, and `-xlarge` too),
+/// and `xcode-27` (`-xlarge` too), which is macOS. Any other label, a larger runner's chosen name
+/// such as `ubuntu-8core` included, has none.
 pub fn standard_sku(label: &str) -> Option<Sku> {
+    let label = label.to_ascii_lowercase();
     // A version: `latest`, or digits with at most one dot inside.
     let version = |text: &str, dotted: bool| {
         text == "latest"
@@ -583,13 +663,21 @@ pub fn standard_sku(label: &str) -> Option<Sku> {
             Some(_) | None => None,
         };
     }
-    if label == "windows-11-arm" {
-        return Some(Sku::standard("actions_windows_arm"));
-    }
     if let Some(rest) = label.strip_prefix("windows-") {
-        return version(rest, false).then_some(Sku::standard("actions_windows"));
+        let (rest, sku) = match rest.strip_suffix("-arm") {
+            Some(rest) => (rest, "actions_windows_arm"),
+            None => (rest, "actions_windows"),
+        };
+        let v = match rest.split_once("-vs") {
+            Some((v, year)) if is_digits(year) => v,
+            Some(_) | None => rest,
+        };
+        return version(v, false).then_some(Sku::standard(sku));
     }
-    if let Some(rest) = label.strip_prefix("macos-") {
+    if let Some(rest) = label
+        .strip_prefix("macos-")
+        .or_else(|| label.strip_prefix("xcode-"))
+    {
         let (v, size) = match rest.rsplit_once('-') {
             Some((v, size)) => (v, Some(size)),
             None => (rest, None),
@@ -644,9 +732,10 @@ impl Skip {
     }
 }
 
-/// The meter a job's minutes count on, or why it has none (DESIGN.md, "Which meter"): the first
-/// of its labels the connection names a meter for; else none for a self-hosted runner; else its
-/// standard label's SKU's, unless it is free in a public repository; else none.
+/// The meter a job's minutes count on, or why it has none (DESIGN.md, "GitHub Actions"): the
+/// first of its labels the connection names a meter for; else none for a self-hosted runner; else
+/// its standard label's SKU's, unless it is free in a public repository; else none. Labels ignore
+/// case, as GitHub's do.
 pub fn runner_meter(
     labels: &[String],
     public: bool,
@@ -658,7 +747,10 @@ pub fn runner_meter(
     {
         return Ok(meter.clone());
     }
-    if labels.iter().any(|label| label == SELF_HOSTED) {
+    if labels
+        .iter()
+        .any(|label| label.eq_ignore_ascii_case(SELF_HOSTED))
+    {
         return Err(Skip::SelfHosted);
     }
     let Some(sku) = labels.iter().find_map(|label| standard_sku(label)) else {
@@ -757,14 +849,70 @@ pub fn reservation(
     })
 }
 
+/// The id of the reservation the App makes for what the shared one ([`reservation_id`]) leaves
+/// out of a job: `github-actions:{job}:` and a SHA-256 of the job and its connection's key's hash.
+/// Every try of a step finds the same id, and no one else can work it out, since the hash is never
+/// shown, so no other key can take it first or settle it.
+pub fn own_reservation_id(job: GitHubId, key: &KeyHash) -> Option<ReservationId> {
+    let secret = sha256_hex(&format!("{job}:{}", key.as_str()));
+    ReservationId::parse(&format!("github-actions:{job}:{secret}")).ok()
+}
+
+/// A plan's one meter, at `minutes`.
+pub fn at_minutes(plan: &ReserveRequest, minutes: u64) -> Option<Quantities> {
+    let (meter, _) = plan.quantities.iter().next()?;
+    Quantities::new(BTreeMap::from([(
+        meter.clone(),
+        Quantity::new(minutes).ok()?,
+    )]))
+    .ok()
+}
+
+/// The labels a reservation must share with a job's plan to be the job's. Not `github.branch`:
+/// the action knows a pull request's review by its merge ref, and GitHub's webhook by its branch.
+const IDENTIFYING: [&str; 5] = [
+    "github.repository",
+    "github.workflow",
+    "github.job",
+    "github.actor",
+    "github.event",
+];
+
+/// How many of a job's minutes `held`, the reservation under the job's shared id, counts: its
+/// estimate, or what it settled at. `None` if it doesn't cover the job, so counts none of them:
+/// it covers the job only if the budgets that would count `plan`, in the connection's app and
+/// environment, count it, which takes the plan's meter alone, that app and environment, and the
+/// labels that say which job it is.
+pub fn counted_minutes(
+    plan: &ReserveRequest,
+    app: Option<&AppId>,
+    environment: &EnvironmentId,
+    held: &StoredReservation,
+) -> Option<u64> {
+    let [line] = held.lines.as_slice() else {
+        return None;
+    };
+    let labelled = IDENTIFYING.iter().all(|key| {
+        plan.labels
+            .get(key)
+            .is_none_or(|value| held.labels.get(key) == Some(value))
+    });
+    let covers = held.app.as_ref() == app
+        && held.environment == *environment
+        && plan.quantities.get(line.meter.as_str()).is_some()
+        && labelled;
+    covers.then(|| line.actual.unwrap_or(line.estimate).get())
+}
+
 /// What came of a job's reservation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Reserved.
+    /// Reserved, or its minutes counted without a reservation first, for one that completed
+    /// before it was reserved.
     Granted,
     /// A budget refused it.
     Denied,
-    /// Another caller, such as the action, had reserved it first.
+    /// Another caller, such as the action, had reserved it first, for as many minutes.
     Covered,
     /// Nothing to meter.
     Skipped,
@@ -806,13 +954,15 @@ pub struct JobState {
     pub outcome: Option<Outcome>,
     /// Whether it has completed.
     pub completed: bool,
-    /// Whether its run's cancellation is over, done or given up.
-    pub cancelled: bool,
-    /// Whether it is settled.
+    /// When GitHub took its run's cancellation, once it has.
+    pub cancelled_at: Option<Timestamp>,
+    /// Whether GitHub has taken its run's cancellation by force.
+    pub force_cancelled: bool,
+    /// Whether its minutes are counted.
     pub settled: bool,
 }
 
-/// The worker's next step for a job.
+/// One step of the worker's on a job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     /// Choose its meter and quantity, and write its reservation down.
@@ -821,22 +971,48 @@ pub enum Step {
     Reserve,
     /// Cancel its run, which a budget denied.
     Cancel,
-    /// Settle it with its minutes.
-    Settle,
-    /// Nothing left to do.
-    Done,
+    /// Cancel its run by force, since it is still going.
+    ForceCancel,
+    /// Count the minutes it ran.
+    Count,
 }
 
-/// The one step a job's row asks for next (DESIGN.md, "The worker").
-pub fn next_step(state: JobState) -> Step {
+/// What a job's row asks for next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// A step, now.
+    Now(Step),
+    /// Another look, then, unless a delivery changes the job first.
+    At(Timestamp),
+    /// Nothing, unless a delivery changes the job.
+    Nothing,
+}
+
+/// What a job's row asks for next, at `now` (DESIGN.md, "GitHub Actions"). A completed job's
+/// minutes are counted whatever came of its reservation, and one that completed before it was
+/// reserved isn't put to a budget, which can no longer stop it.
+pub fn next_step(state: JobState, now: Timestamp) -> Next {
     match state.outcome {
-        None if state.planned => Step::Reserve,
-        None => Step::Plan,
-        Some(Outcome::Granted) if state.completed && !state.settled => Step::Settle,
-        Some(Outcome::Denied) if !state.completed && !state.cancelled => Step::Cancel,
-        Some(Outcome::Granted | Outcome::Denied | Outcome::Covered | Outcome::Skipped) => {
-            Step::Done
+        None if !state.planned => Next::Now(Step::Plan),
+        None | Some(Outcome::Granted | Outcome::Denied | Outcome::Covered) if state.completed => {
+            if state.settled {
+                Next::Nothing
+            } else {
+                Next::Now(Step::Count)
+            }
         }
+        None => Next::Now(Step::Reserve),
+        Some(Outcome::Skipped | Outcome::Granted | Outcome::Covered) => Next::Nothing,
+        Some(Outcome::Denied) => match state.cancelled_at {
+            None => Next::Now(Step::Cancel),
+            Some(_) if state.force_cancelled => Next::Nothing,
+            Some(cancelled_at) => {
+                match Timestamp::try_from(cancelled_at.get().saturating_add(CLEANUP_MS)) {
+                    Ok(over) if over > now => Next::At(over),
+                    Ok(_) | Err(_) => Next::Now(Step::ForceCancel),
+                }
+            }
+        },
     }
 }
 
@@ -850,32 +1026,9 @@ pub fn retry_after_ms(tries: i32) -> Option<i64> {
     Some((5_000_i64 << doublings).min(300_000))
 }
 
-/// What a cancellation's answer means.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cancelled {
-    /// Cancelled, or already over (`409`).
-    Done,
-    /// GitHub couldn't take it now: try again.
-    Retry,
-    /// GitHub refused it for good, such as the App's permission removed.
-    Refused,
-}
-
-/// What the status of `POST …/actions/runs/{run}/cancel` means.
-pub fn read_cancel_status(status: u16) -> Cancelled {
-    match status {
-        200..=299 | 409 => Cancelled::Done,
-        429 | 500..=599 => Cancelled::Retry,
-        _ => Cancelled::Refused,
-    }
-}
-
-/// Whether a GitHub account owns an installation's account (DESIGN.md, "Connecting an
-/// installation"): the account itself, for a person's own; an active owner, as `owner` says,
-/// for an organization.
-pub fn owns(account: &GitHubAccount, person: GitHubId, owner: bool) -> bool {
-    match account.kind {
-        GitHubAccountKind::User => account.id == person,
-        GitHubAccountKind::Organization => owner,
-    }
+/// Whether a status of `POST …/actions/runs/{run}/cancel`, or of its `force-cancel`, is GitHub
+/// taking the cancellation: accepted, or the run already over (`409`). Any other is tried again,
+/// a `403` included, since GitHub's rate limits answer it too.
+pub fn cancellation_taken(status: u16) -> bool {
+    matches!(status, 200..=299 | 409)
 }

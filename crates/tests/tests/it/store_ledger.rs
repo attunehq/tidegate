@@ -2,14 +2,14 @@
 //! make every call here and belongs to no app. Each test has its own database and sets its clock.
 
 use serde_json::{Value, json};
-use tidegate_domain::access::Caller;
+use tidegate_domain::access::{Caller, Refused};
 use tidegate_domain::errors::{
     AlreadySettled, AppHasKeys, AppHasSpend, AppNotFound, BudgetConflict, BudgetError,
     BudgetNameTaken, BudgetNotFound, DefineBudgetError, DefineMeterError, Denied, ErrorEnvelope,
     MeterConflict, MeterHasSpend, MeterNotFound, MetersMismatch, PriceConflict, PriceNotFound,
     RemoveAppError, RemoveMeterError, RemovePriceError, RenameBudgetError, ReservationConflict,
     ReservationNotFound, ReserveError, RevokeKeyError, SetBudgetLimitError, SetBudgetStatusError,
-    SetPriceError, SettleError, UnknownApp, UnknownMeter,
+    SetPriceError, SettleError, UnknownApp, UnknownMeter, UnpricedMeter,
 };
 use tidegate_domain::maps::Split;
 use tidegate_domain::model::{
@@ -17,11 +17,13 @@ use tidegate_domain::model::{
     Reservation, Settlement, SpendReport, Window,
 };
 use tidegate_domain::num::{MAX_SAFE, Timestamp};
+use tidegate_store::ledger::RecordError;
 use tidegate_store::organizations::request_count;
+use tidegate_store::tenants::Called;
 
 use crate::store_ledger_fixture::{
-    DAY, HOUR, Org, admin, allowed, assert_matches, at, create_key, decode, json_of, list_prices,
-    october,
+    DAY, HOUR, Org, admin, allowed, assert_matches, at, charges_off_their_lines, create_key,
+    decode, hash_of, json_of, list_prices, october, refusal, spend_off_its_charges,
 };
 
 /// A day-long window, in a budget definition's JSON.
@@ -105,6 +107,19 @@ impl Books {
     ) -> Result<Reservation, ReserveError> {
         let request = decode(json!({ "id": id, "quantities": quantities, "labels": labels }));
         allowed(self.org.tenant().reserve(key, &request).await)
+    }
+
+    /// Records spend already made, as the key `name`, which the test created.
+    async fn record_as(&self, name: &str, request: &Value) -> Called<Result<(), RecordError>> {
+        self.org
+            .tenant()
+            .record_spent(&hash_of(name), &decode(request.clone()))
+            .await
+    }
+
+    async fn record(&self, id: &str, quantities: Value, labels: Value) -> Result<(), RecordError> {
+        let request = json!({ "id": id, "quantities": quantities, "labels": labels });
+        allowed(self.record_as("manager", &request).await)
     }
 
     async fn settle(&self, id: &str, quantities: Value) -> Result<Settlement, SettleError> {
@@ -754,6 +769,155 @@ async fn anchors_a_budget_without_an_anchor_at_its_first_reservation() {
             .reserve("r3", json!({ "tokens": 1000 }), json!({}))
             .await,
         &granted(),
+    );
+}
+
+// record_spent
+
+#[tokio::test]
+async fn records_spend_in_every_budget_that_counts_it_whatever_room_or_status_it_has() {
+    let books = priced().await;
+    let one = |id: &str, limit: u64| json!({ "id": id, "meter": "tokens", "limit": limit });
+    let mut split = one("split", 10);
+    split["splitBy"] = json!(["customer"]);
+    let mut unanchored = one("unanchored", 10);
+    unanchored["window"] = json!({ "length": day(), "anchor": null });
+    let mut other = one("other", 10);
+    other["labels"] = json!({ "customer": "c2" });
+    let dollars = json!({ "id": "dollars", "meters": ["tokens", "calls"], "limit": 1 });
+    let budgets = [
+        one("full", 10),
+        one("frozen", 1_000),
+        one("archived", 1_000),
+    ];
+    for fields in budgets
+        .into_iter()
+        .chain([split, unanchored, other, dollars])
+    {
+        books.budget(fields).await.unwrap();
+    }
+    books
+        .set_status("frozen", BudgetStatus::Frozen)
+        .await
+        .unwrap();
+    books
+        .set_status("archived", BudgetStatus::Archived)
+        .await
+        .unwrap();
+    let now = october() + 10 * HOUR;
+    books.set_now(now);
+
+    let customer = json!({ "customer": "c1" });
+    // Twice, as a caller that lost the first answer would: once is counted.
+    for _ in 0..2 {
+        let recorded = books
+            .record("s1", json!({ "tokens": 40 }), customer.clone())
+            .await;
+        assert_eq!(recorded, Ok(()));
+    }
+
+    let whole = json!([{ "split": {}, "quantity": 40 }]);
+    for id in ["full", "frozen", "unanchored"] {
+        assert_eq!(books.spend(id).await, whole, "{id}");
+    }
+    assert_eq!(
+        books.spend("split").await,
+        json!([{ "split": { "customer": "c1" }, "quantity": 40 }])
+    );
+    // At 1.5 micro-dollars a token.
+    assert_eq!(
+        books.spend("dollars").await,
+        json!([{ "split": {}, "quantity": 60 }])
+    );
+    for id in ["archived", "other"] {
+        assert_eq!(books.spend(id).await, json!([]), "{id}");
+    }
+    assert_matches(
+        &books.state("unanchored").await,
+        &json!({ "Ok": { "anchor": now } }),
+    );
+    let pool = &books.org.database.pool;
+    assert_eq!(spend_off_its_charges(pool).await, Vec::<String>::new());
+    assert_eq!(charges_off_their_lines(pool).await, Vec::<String>::new());
+
+    // It is settled, so no settlement takes it back, and reservations see it.
+    assert_eq!(
+        books.settle("s1", json!({ "tokens": 0 })).await,
+        Err(SettleError::AlreadySettled(AlreadySettled {
+            id: decode(json!("s1")),
+        }))
+    );
+    books
+        .set_status("frozen", BudgetStatus::Active)
+        .await
+        .unwrap();
+    assert_matches(
+        &books.reserve("r1", json!({ "tokens": 1 }), customer).await,
+        &denied(json!({ "budget": "dollars", "limit": 1, "spent": 60 })),
+    );
+}
+
+#[tokio::test]
+async fn records_no_spend_under_an_id_in_use_on_an_unknown_or_unpriced_meter_or_for_a_revoked_key()
+{
+    let books = books().await;
+    books
+        .budget(json!({ "id": "tokens-daily", "meter": "tokens", "limit": 100 }))
+        .await
+        .unwrap();
+    books
+        .reserve("r1", json!({ "tokens": 5 }), json!({}))
+        .await
+        .unwrap();
+    let conflict = Err(RecordError::ReservationConflict(ReservationConflict {
+        id: decode(json!("r1")),
+    }));
+
+    // Unsettled, though its quantities are the same; then settled, at others.
+    assert_eq!(
+        books.record("r1", json!({ "tokens": 5 }), json!({})).await,
+        conflict
+    );
+    books.settle("r1", json!({ "tokens": 5 })).await.unwrap();
+    assert_eq!(
+        books.record("r1", json!({ "tokens": 6 }), json!({})).await,
+        conflict
+    );
+    assert_eq!(
+        books.record("s1", json!({ "nope": 5 }), json!({})).await,
+        Err(RecordError::UnknownMeter(UnknownMeter {
+            meter: decode(json!("nope")),
+        }))
+    );
+
+    books.price("calls", october(), 20, 1).await.unwrap();
+    books
+        .budget(json!({ "id": "dollars", "meters": ["calls"], "limit": 100 }))
+        .await
+        .unwrap();
+    books.set_now(october() - HOUR);
+    assert_eq!(
+        books.record("s1", json!({ "calls": 5 }), json!({})).await,
+        Err(RecordError::UnpricedMeter(UnpricedMeter {
+            meter: decode(json!("calls")),
+            budget: decode(json!("dollars")),
+        }))
+    );
+    books.set_now(october() + 9 * HOUR);
+
+    let request = json!({ "id": "s1", "quantities": { "tokens": 5 }, "labels": {} });
+    create_key(&books.org.tenant(), "spender", KeyRole::Spender, None, None).await;
+    allowed(books.record_as("spender", &request).await).unwrap();
+    books.revoke("spender").await.unwrap();
+    let again = json!({ "id": "s2", "quantities": { "tokens": 5 }, "labels": {} });
+    assert_eq!(
+        refusal(books.record_as("spender", &again).await),
+        Err(Refused::Unauthenticated)
+    );
+
+    assert_eq!(
+        books.spend("tokens-daily").await,
+        json!([{ "split": {}, "quantity": 10 }])
     );
 }
 

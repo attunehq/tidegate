@@ -12,16 +12,21 @@ use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
+use tidegate_domain::credentials::hash_key;
 use tidegate_domain::github_app::{
-    AppKey, Cancelled, Completion, Delivery, GITHUB_API, GitHubApp, JobForPlan, JobState,
-    KeyProblem, Outcome, RunFacts, Skip, Sku, Step, WebhookSecret, app_token, estimate, minutes,
-    next_step, owns, read_cancel_status, read_delivery, read_installation, read_owner, read_run,
-    reservation, reservation_id, retry_after_ms, runner_meter, signature, signature_matches,
-    standard_sku,
+    AppKey, Completion, Delivery, GITHUB_API, GitHubApp, JobForPlan, JobState, KeyProblem,
+    MAX_TRIES, Next, Outcome, RunFacts, Skip, Sku, Standing, Step, WebhookSecret, app_token,
+    cancellation_taken, counted_minutes, estimate, minutes, next_step, own_reservation_id,
+    read_delivery, read_installation, read_membership, read_run, reservation, reservation_id,
+    retry_after_ms, runner_meter, signature, signature_matches, standard_sku,
 };
-use tidegate_domain::ids::{MeterId, RunnerLabel};
-use tidegate_domain::model::{GitHubAccount, GitHubAccountKind, GitHubSettings, RunnerMeters};
-use tidegate_domain::num::{EstimateMinutes, GitHubId, Timestamp};
+use tidegate_domain::ids::{AppId, EnvironmentId, LabelKey, LabelValue, MeterId, RunnerLabel};
+use tidegate_domain::maps::Labels;
+use tidegate_domain::model::{
+    GitHubAccount, GitHubAccountKind, GitHubSettings, ReserveRequest, RunnerMeters, StoredLine,
+    StoredReservation,
+};
+use tidegate_domain::num::{EstimateMinutes, GitHubId, Quantity, Timestamp};
 use url::Url;
 
 /// A throwaway RSA key, made once per test run so no key is committed: the PEM (PKCS #8) and
@@ -306,7 +311,7 @@ fn reads_a_run_an_uninstallation_and_a_ping_and_ignores_the_rest() {
 }
 
 #[test]
-fn reads_an_installations_account_and_whether_a_membership_is_an_owners() {
+fn reads_an_installations_account_and_where_a_membership_puts_a_person() {
     let installation =
         json!({ "id": 7, "account": { "id": 70, "login": "acme", "type": "Organization" } });
     assert_eq!(
@@ -327,57 +332,59 @@ fn reads_an_installations_account_and_whether_a_membership_is_an_owners() {
     assert!(read_installation(enterprise.to_string().as_bytes()).is_err());
 
     let membership = |state: &str, role: &str| {
-        read_owner(
+        read_membership(
             json!({ "state": state, "role": role })
                 .to_string()
                 .as_bytes(),
         )
         .unwrap()
     };
-    assert!(membership("active", "admin"));
-    assert!(!membership("pending", "admin"));
-    assert!(!membership("active", "member"));
-}
-
-#[test]
-fn an_organization_is_owned_by_its_owners_and_a_persons_account_by_itself() {
-    let org = GitHubAccount {
-        id: id(70),
-        login: "acme".to_owned(),
-        kind: GitHubAccountKind::Organization,
-    };
-    assert!(owns(&org, id(1), true));
-    assert!(!owns(&org, id(1), false));
-    let own = GitHubAccount {
-        id: id(80),
-        login: "ada".to_owned(),
-        kind: GitHubAccountKind::User,
-    };
-    assert!(owns(&own, id(80), false));
-    assert!(!owns(&own, id(81), true));
+    assert_eq!(membership("active", "admin"), Standing::Owner);
+    assert_eq!(membership("active", "member"), Standing::Member);
+    // Invited, and not yet a member.
+    assert_eq!(membership("pending", "admin"), Standing::Stranger);
+    assert_eq!(membership("pending", "member"), Standing::Stranger);
 }
 
 #[test]
 fn maps_each_of_githubs_standard_labels_to_its_sku_and_nothing_else() {
     let sku = |label: &str| standard_sku(label).map(|sku| (sku.name, sku.free_in_public));
-    for label in ["ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04"] {
+    for label in [
+        "ubuntu-latest",
+        "ubuntu-24.04",
+        "ubuntu-22.04",
+        "Ubuntu-Latest",
+    ] {
         assert_eq!(sku(label), Some(("actions_linux", true)), "{label}");
     }
     for label in ["ubuntu-24.04-arm", "ubuntu-22.04-arm"] {
         assert_eq!(sku(label), Some(("actions_linux_arm", true)), "{label}");
     }
     assert_eq!(sku("ubuntu-slim"), Some(("actions_linux_slim", true)));
-    for label in ["windows-latest", "windows-2025", "windows-2022"] {
+    for label in [
+        "windows-latest",
+        "windows-2025",
+        "windows-2022",
+        "windows-2025-vs2026",
+    ] {
         assert_eq!(sku(label), Some(("actions_windows", true)), "{label}");
     }
-    assert_eq!(sku("windows-11-arm"), Some(("actions_windows_arm", true)));
-    for label in ["macos-latest", "macos-15", "macos-14", "macos-15-intel"] {
+    for label in ["windows-11-arm", "windows-11-vs2026-arm", "WINDOWS-11-ARM"] {
+        assert_eq!(sku(label), Some(("actions_windows_arm", true)), "{label}");
+    }
+    for label in [
+        "macos-latest",
+        "macos-15",
+        "macos-14",
+        "macos-15-intel",
+        "xcode-27",
+    ] {
         assert_eq!(sku(label), Some(("actions_macos", true)), "{label}");
     }
     for label in ["macos-15-large", "macos-latest-large"] {
         assert_eq!(sku(label), Some(("macos_l", false)), "{label}");
     }
-    for label in ["macos-15-xlarge", "macos-latest-xlarge"] {
+    for label in ["macos-15-xlarge", "macos-latest-xlarge", "xcode-27-xlarge"] {
         assert_eq!(sku(label), Some(("macos_xl", false)), "{label}");
     }
     // A larger runner's chosen name, a self-hosted runner's labels, and near misses.
@@ -386,12 +393,13 @@ fn maps_each_of_githubs_standard_labels_to_its_sku_and_nothing_else() {
         "ubuntu-latest-arm",
         "ubuntu-24.04.1",
         "windows-2025.1",
+        "windows-2025-vsbig",
+        "windows-2025-8core",
         "macos-15.1",
         "macos-15-huge",
         "self-hosted",
         "linux",
         "x64",
-        "Ubuntu-latest",
         "",
     ] {
         assert_eq!(sku(label), None, "{label}");
@@ -470,6 +478,15 @@ fn a_jobs_meter_is_the_connections_for_its_label_then_its_standard_skus() {
     assert_eq!(
         runner_meter(&labels(&["ubuntu-latest", "ubuntu-8core"]), true, &named),
         Ok(meter("github.actions-linux-8-core.minutes"))
+    );
+    // GitHub's labels ignore case, and its deliveries give a label as the workflow wrote it.
+    assert_eq!(
+        runner_meter(&labels(&["Ubuntu-8Core"]), false, &named),
+        Ok(meter("github.actions-linux-8-core.minutes"))
+    );
+    assert_eq!(
+        runner_meter(&labels(&["Self-Hosted", "ubuntu-latest"]), false, &named),
+        Err(Skip::SelfHosted)
     );
 }
 
@@ -572,60 +589,239 @@ fn a_reservation_leaves_out_a_missing_branch_and_cuts_long_values() {
     assert!(labels.get("github.actor").is_none());
 }
 
+/// The connection's app and environment in these tests.
+fn production() -> EnvironmentId {
+    EnvironmentId::production()
+}
+
+/// A plan for job 700, of 10 Linux minutes.
+fn planned() -> ReserveRequest {
+    let job = JobForPlan {
+        job: id(700),
+        repository: "acme/web",
+        name: "test",
+        branch: Some("main"),
+    };
+    reservation(&job, &run(), meter("github.actions-linux.minutes"), 10).unwrap()
+}
+
+/// `plan` as the ledger holds it, at `estimate`, settled at `actual`.
+fn held(plan: &ReserveRequest, estimate: u64, actual: Option<u64>) -> StoredReservation {
+    StoredReservation {
+        app: None,
+        environment: production(),
+        labels: plan.labels.clone(),
+        reserved_at: at("2026-12-01T10:00:00Z"),
+        settled_at: actual.map(|_| at("2026-12-01T10:05:00Z")),
+        lines: vec![StoredLine {
+            meter: meter("github.actions-linux.minutes"),
+            estimate: Quantity::new(estimate).unwrap(),
+            actual: actual.map(|minutes| Quantity::new(minutes).unwrap()),
+        }],
+    }
+}
+
+#[test]
+fn a_reservation_counts_toward_a_job_only_where_the_jobs_own_would() {
+    let plan = planned();
+    let counted = |held: &StoredReservation| counted_minutes(&plan, None, &production(), held);
+
+    // Its estimate, or what it settled at.
+    assert_eq!(counted(&held(&plan, 30, None)), Some(30));
+    assert_eq!(counted(&held(&plan, 30, Some(4))), Some(4));
+    assert_eq!(counted(&held(&plan, 30, Some(0))), Some(0));
+
+    // The action adds labels of its workflow's own, and may know the branch by another name.
+    let mut labels = plan.labels.as_map().clone();
+    labels.insert(LabelKey::parse("team").unwrap(), value("infra"));
+    labels.insert(LabelKey::parse("github.branch").unwrap(), value("12/merge"));
+    let added = StoredReservation {
+        labels: Labels::new(labels.clone()).unwrap(),
+        ..held(&plan, 30, None)
+    };
+    assert_eq!(counted(&added), Some(30));
+
+    // Another person's, another job's, or no one's: other budgets count it.
+    labels.insert(
+        LabelKey::parse("github.actor").unwrap(),
+        value("someone-else"),
+    );
+    let relabelled = StoredReservation {
+        labels: Labels::new(labels).unwrap(),
+        ..held(&plan, 30, None)
+    };
+    assert_eq!(counted(&relabelled), None);
+    let unlabelled = StoredReservation {
+        labels: Labels::new(BTreeMap::new()).unwrap(),
+        ..held(&plan, 30, None)
+    };
+    assert_eq!(counted(&unlabelled), None);
+
+    // Another app, environment, or meter, or another meter beside the job's.
+    let app = StoredReservation {
+        app: Some(AppId::parse("web").unwrap()),
+        ..held(&plan, 30, None)
+    };
+    assert_eq!(counted(&app), None);
+    let staging = StoredReservation {
+        environment: EnvironmentId::parse("staging").unwrap(),
+        ..held(&plan, 30, None)
+    };
+    assert_eq!(counted(&staging), None);
+    let mut windows = held(&plan, 30, None);
+    windows.lines[0].meter = meter("github.actions-windows.minutes");
+    assert_eq!(counted(&windows), None);
+    let mut both = held(&plan, 30, None);
+    both.lines.extend(windows.lines);
+    assert_eq!(counted(&both), None);
+}
+
+fn value(text: &str) -> LabelValue {
+    LabelValue::parse(text).unwrap()
+}
+
+#[test]
+fn the_apps_own_id_is_the_same_for_each_try_and_differs_by_job_and_key() {
+    let (key, other) = (hash_key("one"), hash_key("two"));
+    let own = own_reservation_id(id(700), &key).unwrap();
+
+    assert_eq!(own_reservation_id(id(700), &key), Some(own.clone()));
+    assert_ne!(own_reservation_id(id(701), &key), Some(own.clone()));
+    assert_ne!(own_reservation_id(id(700), &other), Some(own.clone()));
+    assert!(own.as_str().starts_with("github-actions:700:"));
+    assert!(!own.as_str().contains(key.as_str()));
+    // The longest job id GitHub could give still makes one.
+    assert!(own_reservation_id(id(9_007_199_254_740_991), &key).is_some());
+}
+
+#[test]
+fn reads_text_that_isnt_unicode_or_postgres_cant_hold_and_cuts_names() {
+    let named = |name: &str| {
+        let body = job_delivery(
+            "queued",
+            &json!({ "name": "NAME", "workflow_name": "NAME" }),
+        )
+        .to_string()
+        .replace("NAME", name);
+        match read_delivery("workflow_job", body.as_bytes()).unwrap() {
+            Delivery::Job(facts) => (facts.name, facts.workflow_name),
+            other @ (Delivery::Run { .. }
+            | Delivery::Uninstalled(_)
+            | Delivery::Ping
+            | Delivery::Other) => panic!("{other:?}"),
+        }
+    };
+    let both = |name: &str| (name.to_owned(), name.to_owned());
+
+    assert_eq!(named(r"t\u00e9st"), both("t\u{e9}st"));
+    assert_eq!(named(r"a\u0000b"), both("a\u{fffd}b"));
+    let (halved, _) = named(r"a\ud800b");
+    assert!(
+        halved.starts_with('a') && halved.ends_with('b'),
+        "{halved:?}"
+    );
+    assert!(halved.contains('\u{fffd}'), "{halved:?}");
+    assert_eq!(named(&"\u{e9}".repeat(300)), both(&"\u{e9}".repeat(256)));
+}
+
+#[test]
+fn a_workflows_path_loses_its_ref_and_keeps_an_at_of_its_own() {
+    let workflow = |path: &str| {
+        let body = json!({ "id": 7000, "path": path, "event": "push" });
+        read_run(body.to_string().as_bytes()).unwrap().workflow
+    };
+    assert_eq!(
+        workflow(".github/workflows/ci.yml"),
+        ".github/workflows/ci.yml"
+    );
+    assert_eq!(
+        workflow(".github/workflows/ci.yml@refs/tags/v1@x"),
+        ".github/workflows/ci.yml"
+    );
+    assert_eq!(
+        workflow(".github/workflows/a@b.yaml@refs/heads/main"),
+        ".github/workflows/a@b.yaml"
+    );
+    assert_eq!(
+        workflow(".github/workflows/a@b.yaml"),
+        ".github/workflows/a@b.yaml"
+    );
+}
+
 fn state(planned: bool, outcome: Option<Outcome>, completed: bool) -> JobState {
     JobState {
         planned,
         outcome,
         completed,
-        cancelled: false,
+        cancelled_at: None,
+        force_cancelled: false,
         settled: false,
     }
 }
 
 #[test]
-fn the_worker_plans_reserves_then_cancels_a_denial_or_settles_a_grant() {
-    assert_eq!(next_step(state(false, None, false)), Step::Plan);
-    assert_eq!(next_step(state(false, None, true)), Step::Plan);
-    assert_eq!(next_step(state(true, None, false)), Step::Reserve);
-    assert_eq!(next_step(state(true, None, true)), Step::Reserve);
-    // A grant waits for its job to complete, then settles once.
-    assert_eq!(
-        next_step(state(true, Some(Outcome::Granted), false)),
-        Step::Done
-    );
-    assert_eq!(
-        next_step(state(true, Some(Outcome::Granted), true)),
-        Step::Settle
-    );
-    let settled = JobState {
-        settled: true,
-        ..state(true, Some(Outcome::Granted), true)
-    };
-    assert_eq!(next_step(settled), Step::Done);
-    // A denial cancels its run once, unless the job has completed.
-    assert_eq!(
-        next_step(state(true, Some(Outcome::Denied), false)),
-        Step::Cancel
-    );
-    assert_eq!(
-        next_step(state(true, Some(Outcome::Denied), true)),
-        Step::Done
-    );
-    let cancelled = JobState {
-        cancelled: true,
-        ..state(true, Some(Outcome::Denied), false)
-    };
-    assert_eq!(next_step(cancelled), Step::Done);
-    // Covered and skipped jobs are someone else's, or nothing.
-    for outcome in [Outcome::Covered, Outcome::Skipped] {
-        assert_eq!(next_step(state(true, Some(outcome), true)), Step::Done);
-        assert_eq!(next_step(state(false, Some(outcome), false)), Step::Done);
+fn the_worker_plans_and_reserves_a_job_then_counts_it_once_done_whatever_came_of_it() {
+    let now = at("2026-12-01T10:00:00Z");
+    let next = |state| next_step(state, now);
+    assert_eq!(next(state(false, None, false)), Next::Now(Step::Plan));
+    assert_eq!(next(state(false, None, true)), Next::Now(Step::Plan));
+    assert_eq!(next(state(true, None, false)), Next::Now(Step::Reserve));
+    // Done before it was reserved: no budget can stop it, so it is only counted.
+    assert_eq!(next(state(true, None, true)), Next::Now(Step::Count));
+
+    for outcome in [Outcome::Granted, Outcome::Covered] {
+        assert_eq!(next(state(true, Some(outcome), false)), Next::Nothing);
+    }
+    for outcome in [Outcome::Granted, Outcome::Covered, Outcome::Denied] {
+        let done = state(true, Some(outcome), true);
+        assert_eq!(next(done), Next::Now(Step::Count), "{outcome:?}");
+        let counted = JobState {
+            settled: true,
+            ..done
+        };
+        assert_eq!(next(counted), Next::Nothing, "{outcome:?}");
+    }
+    for completed in [false, true] {
+        assert_eq!(
+            next(state(false, Some(Outcome::Skipped), completed)),
+            Next::Nothing
+        );
     }
 }
 
 #[test]
-fn a_failed_step_waits_longer_each_try_and_is_given_up_after_ten() {
-    let waits: Vec<Option<i64>> = (1..=10).map(retry_after_ms).collect();
+fn a_denied_jobs_run_is_cancelled_then_by_force_five_minutes_later() {
+    let now = at("2026-12-01T10:00:00Z");
+    let denied = state(true, Some(Outcome::Denied), false);
+    assert_eq!(next_step(denied, now), Next::Now(Step::Cancel));
+
+    let cancelled = JobState {
+        cancelled_at: Some(now),
+        ..denied
+    };
+    let over = at("2026-12-01T10:05:00Z");
+    assert_eq!(next_step(cancelled, now), Next::At(over));
+    assert_eq!(
+        next_step(cancelled, at("2026-12-01T10:04:59Z")),
+        Next::At(over)
+    );
+    assert_eq!(next_step(cancelled, over), Next::Now(Step::ForceCancel));
+    let forced = JobState {
+        force_cancelled: true,
+        ..cancelled
+    };
+    assert_eq!(next_step(forced, over), Next::Nothing);
+    // Once it is over, its minutes are all there is left to do.
+    let done = JobState {
+        completed: true,
+        ..cancelled
+    };
+    assert_eq!(next_step(done, over), Next::Now(Step::Count));
+}
+
+#[test]
+fn a_failed_step_waits_longer_each_try_and_is_given_up_after_six_hours() {
+    let waits: Vec<Option<i64>> = (1..=8).map(retry_after_ms).collect();
     assert_eq!(
         waits,
         [
@@ -637,20 +833,23 @@ fn a_failed_step_waits_longer_each_try_and_is_given_up_after_ten() {
             Some(160_000),
             Some(300_000),
             Some(300_000),
-            Some(300_000),
-            None,
         ]
     );
+    assert_eq!(retry_after_ms(MAX_TRIES), None);
+    // As long as a job runs on GitHub's runners.
+    let all: i64 = (1..MAX_TRIES).filter_map(retry_after_ms).sum();
+    assert!(all >= 6 * 60 * 60 * 1000, "{all}");
 }
 
 #[test]
-fn a_cancellation_is_done_when_github_took_it_or_the_run_was_over() {
-    assert_eq!(read_cancel_status(202), Cancelled::Done);
-    assert_eq!(read_cancel_status(409), Cancelled::Done);
-    assert_eq!(read_cancel_status(429), Cancelled::Retry);
-    assert_eq!(read_cancel_status(502), Cancelled::Retry);
-    assert_eq!(read_cancel_status(403), Cancelled::Refused);
-    assert_eq!(read_cancel_status(404), Cancelled::Refused);
+fn a_cancellation_is_taken_when_github_accepts_it_or_the_run_is_over() {
+    for status in [202, 409] {
+        assert!(cancellation_taken(status), "{status}");
+    }
+    // GitHub's rate limits answer 403 as well as 429.
+    for status in [403, 404, 422, 429, 502] {
+        assert!(!cancellation_taken(status), "{status}");
+    }
 }
 
 #[test]

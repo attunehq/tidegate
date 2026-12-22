@@ -16,7 +16,7 @@ use sqlx::{PgConnection, PgPool, Postgres};
 /// `/ready` reports one. A newer schema is fine: each migration leaves the schema usable by the
 /// build before it, except 5 (the move from the TypeScript server) and 6 (the tenant's lock),
 /// which their deploys step over (docs/deploy.md).
-pub const REQUIRED_VERSION: i32 = 23;
+pub const REQUIRED_VERSION: i32 = 24;
 
 // The Postgres schema, one database for every tenant. Each table carries its tenant's id, and
 // every key and reference starts with it, so no row can name another tenant's. Text columns
@@ -1008,6 +1008,16 @@ const MIGRATIONS: &[&[&str]] = &[
         r"ALTER TABLE slack_channels ADD COLUMN no_budgets boolean NOT NULL DEFAULT false",
         // Whether the channel an admin is adding is to get access changes.
         r"ALTER TABLE slack_installs ADD COLUMN access_changes boolean NOT NULL DEFAULT false",
+    ],
+    // 24: the GitHub App cancels a denied job's run by force if it is still going five minutes
+    // after its cancellation. The build before names neither column: it still reads and writes
+    // `cancelled`, which this build writes with `cancelled_at`, so it doesn't cancel such a run
+    // again, and a run it cancels isn't cancelled by force.
+    &[
+        // When GitHub took the run's cancellation, in epoch milliseconds.
+        r"ALTER TABLE github_jobs ADD COLUMN cancelled_at bigint",
+        // Whether GitHub has taken its cancellation by force.
+        r"ALTER TABLE github_jobs ADD COLUMN force_cancelled boolean NOT NULL DEFAULT false",
     ],
 ];
 
