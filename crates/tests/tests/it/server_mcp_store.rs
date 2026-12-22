@@ -25,7 +25,7 @@ use crate::store_ledger_fixture::{
     HOUR, TestClock, admin, admin_id, allowed, assert_matches, at, decode, member_id,
     new_organization, october,
 };
-use crate::support::{TestDatabase, own_price};
+use crate::support::{TestDatabase, largest_spend_filter, own_price};
 
 /// Where the test server is served, which `get_api_endpoint` and the 401's challenge name.
 const ORIGIN: &str = "http://127.0.0.1:8080";
@@ -1096,4 +1096,18 @@ async fn reports_real_spend_by_utc_day_app_and_label_at_settled_quantities() {
             "labelKeys": ["job"],
         })
     );
+}
+
+#[tokio::test]
+async fn reports_spend_for_the_largest_filter_a_query_may_carry() {
+    let server = Server::new().await;
+    let member = server.token(&member_id()).await;
+    let report = server
+        .succeeds(
+            &member,
+            "spend_report",
+            json!({ "from": 0, "to": 10, "granularity": "total", "filter": largest_spend_filter() }),
+        )
+        .await;
+    assert_eq!(report["rows"], json!([]));
 }

@@ -7,25 +7,31 @@
 //! and `server_api`'s, and that each kind of token is proven where it is checked `server_api`'s
 //! and `server_mcp_store`'s.
 
+use std::future::{Future as _, pending, poll_fn};
+use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
-use axum::extract::State;
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::routing::{get, post};
+use http_body_util::channel::{Channel, Sender};
+use http_body_util::{BodyExt as _, Full};
 use tidegate_domain::config::LoadConfig;
 use tidegate_domain::credentials::sha256_hex;
 use tidegate_domain::load::{
-    BODIES_PER_CALLER, BODIES_PER_REPLICA, BODY_DEADLINE, BODY_LIMIT, Lane, PROVEN_FOR,
-    PROVEN_TOKENS, lane,
+    BODIES_PER_REPLICA, BODY_DEADLINE, BODY_LIMIT, Lane, PROVEN_FOR, PROVEN_TOKENS, SMALL_BODY,
+    lane,
 };
 use tidegate_domain::paths::ServerPath;
 use tidegate_server::deployment::Routes;
 use tidegate_server::load::{self, Gate, RouteLane};
-use tidegate_server::{router_with, routes};
+use tidegate_server::shutdown::Stopping;
+use tidegate_server::{router_with, routes, serve};
 use tidegate_store::pool::{self, DatabaseConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -33,7 +39,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::server_support::{Answer, send, state_with};
+use crate::server_support::{Answer, send, state, state_with};
 
 /// What the routes behind the gate saw: each call's name, as it took its slots, and the permits
 /// the held calls wait for.
@@ -116,7 +122,7 @@ fn gated(pool_size: u32, per_caller: u32) -> (Router, Gate, Calls) {
         ServerPath::Exact("/upload".to_owned()),
         Lane::General,
     )
-    .body_limit(BODIES_PER_CALLER)]);
+    .body_limit(BODIES_PER_REPLICA)]);
     let calls = Calls::new();
     let app = Router::new()
         .route("/tenants/known/spend", post(proving).delete(refusing))
@@ -598,67 +604,162 @@ async fn answered(answer: JoinHandle<Answer>) -> Answer {
         .unwrap()
 }
 
-/// Sends `bytes` bytes to `/upload` from `address`, bearing `caller`'s token, in a task of its
-/// own.
-fn upload(app: &Router, address: &str, caller: char, bytes: usize) -> JoinHandle<Answer> {
+/// What each half of a replica's body memory holds.
+const HALF: usize = BODIES_PER_REPLICA / 2;
+
+/// A `POST /upload` whose body the test sends as it goes: dropping `body` finishes it.
+struct Upload {
+    body: Sender<Bytes>,
+    answer: JoinHandle<Answer>,
+}
+
+/// Starts an upload from `address`, bearing `caller`'s token, whose first `bytes` bytes have come.
+async fn upload(app: &Router, address: &str, caller: char, bytes: usize) -> Upload {
     let (app, address) = (app.clone(), address.to_owned());
-    tokio::spawn(async move {
+    let (mut body, arriving) = Channel::<Bytes>::new(1);
+    let answer = tokio::spawn(async move {
         let headers = [
             ("authorization", &*key(caller)),
             ("x-forwarded-for", &address),
-            ("x-call", "upload"),
+            ("x-call", &address),
         ];
-        send(&app, "POST", "/upload", &headers, vec![0; bytes]).await
-    })
+        send(&app, "POST", "/upload", &headers, Body::new(arriving)).await
+    });
+    body.send_data(vec![0; bytes].into()).await.unwrap();
+    settle().await;
+    Upload { body, answer }
+}
+
+impl Upload {
+    /// `bytes` more of the body come.
+    async fn send(&mut self, bytes: usize) {
+        self.body.send_data(vec![0; bytes].into()).await.unwrap();
+        settle().await;
+    }
+
+    /// The body has all come, so its call takes its slot.
+    async fn finish(self) -> JoinHandle<Answer> {
+        drop(self.body);
+        settle().await;
+        self.answer
+    }
+
+    /// Asserts that the body was cut off or refused for want of memory, and answered at once.
+    async fn turned_away(self) {
+        assert!(self.answer.is_finished(), "it is still arriving");
+        let answer = self.answer.await.unwrap();
+        answer.envelope(503, "Unavailable");
+        assert_eq!(answer.json()["code"], "busy");
+        assert_eq!(answer.header("retry-after"), "1");
+        assert_eq!(answer.header("connection"), "close");
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn bodies_are_held_within_a_callers_share_the_strangers_and_the_replicas() {
+async fn a_new_body_cuts_off_those_arriving_longest_until_there_is_room_whatever_their_size() {
     let (app, _, calls) = gated(100, 100);
-    known(&app, "abcde").await;
-    let mut held = Vec::new();
+    known(&app, "k").await;
+    // Bodies whose clients stop before the end.
+    let first = upload(&app, "192.0.2.1", 'x', SMALL_BODY + 1).await;
+    let second = upload(&app, "192.0.2.2", 'x', HALF / 2).await;
+    let third = upload(&app, "192.0.2.3", 'x', HALF / 4).await;
+    // One from a caller who has authenticated, in the other half.
+    let known = upload(&app, "192.0.2.4", 'k', HALF).await;
 
-    // One caller, at its share.
-    held.push(upload(&app, "192.0.2.1", 'x', BODIES_PER_CALLER));
-    settle().await;
-    let refused = answered(upload(&app, "192.0.2.1", 'x', 1)).await;
-    refused.envelope(429, "TooManyRequests");
-    assert_eq!(refused.header("retry-after"), "1");
+    // One that needs a little more than is left, then a lot more.
+    let mut newcomer = upload(&app, "192.0.2.5", 'x', HALF / 4).await;
+    first.turned_away().await;
+    assert!(!second.answer.is_finished());
+    newcomer.send(HALF / 4).await;
+    second.turned_away().await;
 
-    // Every caller told apart by address, at theirs: half the replica's.
-    for address in ["192.0.2.2", "192.0.2.3", "192.0.2.4"] {
-        held.push(upload(&app, address, 'x', BODIES_PER_CALLER));
-        settle().await;
+    let mut served = Vec::new();
+    for unfinished in [newcomer, third, known] {
+        assert!(!unfinished.answer.is_finished());
+        served.push(unfinished.finish().await);
     }
-    let refused = answered(upload(&app, "192.0.2.5", 'x', 1)).await;
-    refused.envelope(503, "Unavailable");
-    assert_eq!(refused.json()["code"], "busy");
-    assert_eq!(refused.header("retry-after"), "1");
-
-    // Known callers have the rest, up to the replica's own limit.
-    for caller in ['a', 'b', 'c', 'd'] {
-        held.push(upload(&app, "192.0.2.1", caller, BODIES_PER_CALLER));
-        settle().await;
-    }
-    assert_eq!(
-        calls.entered().len(),
-        BODIES_PER_REPLICA / BODIES_PER_CALLER
-    );
-    let refused = answered(upload(&app, "192.0.2.1", 'e', 1)).await;
-    refused.envelope(503, "Unavailable");
-    // A call with no body needs none.
-    let bodiless = call(&app, "GET", "/tenants/org_a/meters", 'e', "bodiless");
-    settle().await;
-
-    // Answered, each gives its own back.
-    calls.release(held.len() + 1);
-    for answer in held {
+    assert_eq!(calls.entered(), ["192.0.2.5", "192.0.2.3", "192.0.2.4"]);
+    calls.release(3);
+    for answer in served {
         assert_eq!(answer.await.unwrap().status, StatusCode::NO_CONTENT);
     }
-    assert_eq!(bodiless.await.unwrap().status, StatusCode::NO_CONTENT);
-    let after = upload(&app, "192.0.2.1", 'x', BODIES_PER_CALLER);
-    calls.release(1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_that_has_all_come_is_never_cut_off_and_a_small_one_is_always_read() {
+    let (app, _, calls) = gated(100, 100);
+    let whole = upload(&app, "192.0.2.1", 'x', HALF - SMALL_BODY * 3).await;
+    let whole = whole.finish().await;
+    let mut unfinished = upload(&app, "192.0.2.2", 'x', SMALL_BODY + 1).await;
+
+    // No one's leaving would make room for this one beside the whole one, so only it goes.
+    upload(&app, "192.0.2.3", 'x', SMALL_BODY * 3 + 1)
+        .await
+        .turned_away()
+        .await;
+    assert!(!unfinished.answer.is_finished());
+
+    // This one needs only the unfinished one's.
+    let last = upload(&app, "192.0.2.4", 'x', SMALL_BODY * 3).await;
+    unfinished.turned_away().await;
+    let last = last.finish().await;
+
+    // Nothing is left, and nothing can be cut off, but a small body, such as a reservation's, needs
+    // none.
+    unfinished = upload(&app, "192.0.2.5", 'x', SMALL_BODY + 1).await;
+    unfinished.turned_away().await;
+    let small = upload(&app, "192.0.2.6", 'x', SMALL_BODY).await;
+    let small = small.finish().await;
+    assert_eq!(calls.entered(), ["192.0.2.1", "192.0.2.4", "192.0.2.6"]);
+
+    // Answered, each gives its own back.
+    calls.release(4);
+    for answer in [whole, last, small] {
+        assert_eq!(answer.await.unwrap().status, StatusCode::NO_CONTENT);
+    }
+    let after = upload(&app, "192.0.2.7", 'x', HALF).await.finish().await;
     assert_eq!(after.await.unwrap().status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_that_has_been_arriving_longest_is_cut_off_even_by_its_own_next_bytes() {
+    let (app, _, _) = gated(100, 100);
+    let mut slow = upload(&app, "192.0.2.1", 'x', 1).await;
+    tokio::time::advance(Duration::from_millis(1)).await;
+    // It began first, though it was small, and so held nothing, until after this one came.
+    let prompt = upload(&app, "192.0.2.2", 'x', HALF).await;
+    slow.send(SMALL_BODY).await;
+    slow.turned_away().await;
+    assert!(!prompt.answer.is_finished());
+
+    // A client that goes away gives back what its body held.
+    prompt.answer.abort();
+    settle().await;
+    let next = upload(&app, "192.0.2.3", 'x', HALF).await;
+    assert!(!next.answer.is_finished());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_cut_off_as_its_end_comes_is_turned_away_since_its_room_is_taken() {
+    let (app, _, calls) = gated(100, 100);
+    let rival = app.clone();
+    let body = Full::new(Bytes::from(vec![0; SMALL_BODY + 1])).with_trailers(async move {
+        // Another body comes and takes all the room between this one's last bytes and its end.
+        let headers = [("x-forwarded-for", "192.0.2.2"), ("x-call", "192.0.2.2")];
+        let body = Body::from(vec![0; HALF]);
+        let mut rival = pin!(send(&rival, "POST", "/upload", &headers, body));
+        poll_fn(|context| {
+            assert!(rival.as_mut().poll(context).is_pending());
+            Poll::Ready(None)
+        })
+        .await
+    });
+    let answer = tokio::spawn(async move {
+        let headers = [("x-forwarded-for", "192.0.2.1"), ("x-call", "192.0.2.1")];
+        send(&app, "POST", "/upload", &headers, Body::new(body)).await
+    });
+    answered(answer).await.envelope(503, "Unavailable");
+    assert_eq!(calls.entered(), ["192.0.2.2"]);
 }
 
 /// Sends `request`, as written, to `app` over a connection of its own, and reads until the
@@ -678,7 +779,7 @@ async fn exchange(app: Router, request: &[u8]) -> String {
 /// A `POST` to a gated route with these headers, and what of its body has come.
 fn unfinished(headers: &str, body: &[u8]) -> Vec<u8> {
     let head =
-        format!("POST /tenants/org_a/spend HTTP/1.1\r\nhost: x\r\nx-call: x\r\n{headers}\r\n");
+        format!("POST /tenants/org_a/meters HTTP/1.1\r\nhost: x\r\nx-call: x\r\n{headers}\r\n");
     [head.as_bytes(), body].concat()
 }
 
@@ -716,6 +817,44 @@ async fn a_body_past_its_limit_is_413_at_once_and_the_connection_closes() {
         assert!(answer.contains(r#""_tag":"PayloadTooLarge""#), "{answer}");
     }
     assert_eq!(calls.entered(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_connection_is_read_a_little_at_a_time_however_fast_its_client_sends() {
+    const SENT: usize = 4 * 1024 * 1024;
+    let largest_part = |mut body: Body| async move {
+        let (mut largest, mut whole) = (0, 0);
+        while let Some(frame) = body.frame().await {
+            let part = frame.unwrap().into_data().unwrap().len();
+            largest = largest.max(part);
+            whole += part;
+        }
+        format!("{largest} of {whole}")
+    };
+    let app = Router::new()
+        .route("/largest-part", post(largest_part))
+        .layer(DefaultBodyLimit::disable());
+    let (state, _) = state();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stopping = Stopping {
+        drain: Duration::ZERO,
+        timeout: Duration::ZERO,
+    };
+    let served =
+        tokio::spawn(
+            async move { serve(listener, app, &state, Vec::new(), stopping, pending()).await },
+        );
+    let answer = reqwest::Client::builder()
+        .build()
+        .unwrap()
+        .post(format!("http://{address}/largest-part"))
+        .body(vec![0; SENT])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.text().await.unwrap(), format!("8192 of {SENT}"));
+    served.abort();
 }
 
 /// Every address the server's own routes claim either waits in the gate or is one of these, which

@@ -189,7 +189,7 @@ Check the exact response Tidegate returned:
 | `422 {"_tag":"UnknownMeter","meter":...}`                                         | Meter ID isn't defined in this org; define it on **Settings > Meters** or fix the caller's meter ID.     |
 | `409 {"_tag":"ReservationConflict","id":...}`                                     | Caller reused a reservation ID with different quantities or labels (caller bug).                         |
 | `400 {"_tag":"BadRequest","message":...}` or `415 UnsupportedMediaType`           | Malformed request payload or missing JSON content type; `message` pinpoints the error (caller bug).      |
-| `413 {"_tag":"PayloadTooLarge",...}`                                              | Request body over 64 KiB (2 MiB for GitHub webhooks) (caller bug).                                       |
+| `413 {"_tag":"PayloadTooLarge",...}`                                              | Request body over 128 KiB (2 MiB for spend queries and MCP, 25 MiB for GitHub webhooks) (caller bug).    |
 | `408 {"_tag":"RequestTimeout",...}`                                               | The request body took over 10 seconds to arrive: a stalled client or a very slow network. Safe to retry. |
 | Any failure on a settlement                                                       | Vendor call succeeded, but actual cost wasn't recorded; reservation remains at its estimate.             |
 
@@ -261,7 +261,8 @@ restarted.
 Each replica queues database-backed requests FIFO against `DATABASE_POOL_SIZE` (default 10) slots,
 capping any single caller (API key, user session, agent, or client IP) at `LOAD_PER_CALLER` (4)
 and spend reports at 1 per caller / 2 per replica. A token that hasn't authenticated on the replica
-in the last hour counts as its client IP, and all client IPs together get at most half of the slots.
+in the last hour, which includes every token just after a deploy, counts as its client IP for its
+first request. All client IPs together get at most half of the slots.
 If estimated queue + execution time exceeds `LOAD_BUDGET_MS` (5s default; 15s for spend reports),
 the request is rejected immediately without executing ([deploy.md](deploy.md#load)).
 
@@ -273,9 +274,12 @@ the request is rejected immediately without executing ([deploy.md](deploy.md#loa
   either from traffic growth or slow Postgres queries holding slots too long. Check
   [the database](#the-database-is-busy) and slow request logs first; if Postgres is healthy, add
   replicas (keeping total pool connections within `max_connections`). If only sign-ins, OAuth
-  requests, webhooks, and invalid tokens get `503` while services with working keys don't, the half
-  of the slots that client IPs share is full. The logged `cause` says `the replica holds as many
-  bodies as it may` when the limit reached was the memory for request bodies instead.
+  requests, webhooks, invalid tokens, and the first request from each key after a deploy or an idle
+  hour get `503` while other requests with working keys don't, the half of the slots that client IPs
+  share is full. The logged `cause` says `the replica's memory for request bodies is full` when the
+  limit reached was that memory instead. That `503` usually goes to an upload that stalled or was
+  slow, which Tidegate cut off to make room. Almost every reservation and settlement is small
+  enough (up to 8 KiB) not to need that room.
 - **`503 Unavailable` (`code: "database_unavailable"`):** a dropped DB connection or pool timeout.
   A brief burst right after a Postgres restart or failover is normal as idle connections recycle
   and clears within a second. If it persists, see [Database unreachable](#database-unreachable).
@@ -491,7 +495,8 @@ on every replica: reserving minutes, cancelling denied runs, and settling finish
    and `/github/webhook` returns `404`.
 2. **Are webhooks arriving?** Check `POST /github/webhook` in logs: `202` = job/run accepted,
    `204` = ping or ignored event, `401` = signature mismatch against `GITHUB_APP_WEBHOOK_SECRET`,
-   `400` = invalid payload. If no lines appear, inspect **Recent Deliveries** in the GitHub App's
+   `400` = invalid payload, `503` = turned away for load ([above](#calls-turned-away-for-load)). If
+   no lines appear, inspect **Recent Deliveries** in the GitHub App's
    **Advanced** settings to check reachability. GitHub doesn't auto-retry failed webhooks, so use
    **Redeliver** (idempotent on already-received events).
 3. **Is the installation connected?** Run [GitHub connections](#github-connections). Webhooks for

@@ -33,7 +33,7 @@ use crate::store_ledger_fixture::{
     DAY, HOUR, TestClock, admin_id, assert_matches, at, decode, member_id, new_organization,
     october,
 };
-use crate::support::{TestDatabase, own_price};
+use crate::support::{TestDatabase, largest_spend_filter, own_price};
 
 /// A day-long window, repeating from the epoch.
 fn daily() -> Value {
@@ -478,6 +478,18 @@ async fn runs_a_tenant_s_keys_meters_prices_budgets_and_spend() {
         ok(&api.get("/history", &api.member).await)["next"],
         json!(null)
     );
+}
+
+#[tokio::test]
+async fn reports_spend_for_the_largest_filter_a_query_may_carry() {
+    let api = Api::new().await;
+    let query = json!({
+        "boundaries": [0, HOUR],
+        "filter": largest_spend_filter(),
+        "groupBy": [],
+    });
+    let report = ok(&api.post("/spend", &api.member, query).await);
+    assert_eq!(report["rows"], json!([]));
 }
 
 #[tokio::test]

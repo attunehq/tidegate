@@ -23,6 +23,8 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 eyre = "0.6.14"
 hdrhistogram = { version = "7.6.0", default-features = false }
 http = "1.6.0"
+# In tests only: a request body that arrives as the test sends it.
+http-body-util = { version = "0.1.5", features = ["channel"] }
 # The server's log timestamps; in tests, an independent reading of ISO 8601 times, to state the
 # rules' vectors as dates.
 jiff = { version = "1.1.1", default-features = false, features = ["std"] }

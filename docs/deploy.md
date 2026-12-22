@@ -245,13 +245,16 @@ Tidegate sheds it immediately before executing anything:
 
 Each replica also limits the request bodies it reads. These limits are fixed:
 
-| Limit                                         | Value                              | Response past it                   |
-| --------------------------------------------- | ---------------------------------- | ---------------------------------- |
-| Size of one body                              | 64 KiB (2 MiB for GitHub webhooks) | `413 PayloadTooLarge`              |
-| Time for a whole body to arrive               | 10 seconds                         | `408 RequestTimeout`               |
-| Bodies held at once, per caller               | 8 MiB                              | `429 TooManyRequests`              |
-| Bodies held at once, callers identified by IP | 32 MiB                             | `503 Unavailable` (`code: "busy"`) |
-| Bodies held at once, per replica              | 64 MiB                             | `503 Unavailable` (`code: "busy"`) |
+| Limit                                         | Value                                                                 | Response past it                   |
+| --------------------------------------------- | --------------------------------------------------------------------- | ---------------------------------- |
+| Size of one body                              | 128 KiB (2 MiB for spend queries and MCP, 25 MiB for GitHub webhooks) | `413 PayloadTooLarge`              |
+| Time for a whole body to arrive               | 10 seconds                                                            | `408 RequestTimeout`               |
+| Bodies held at once, authenticated callers    | 32 MiB                                                                | `503 Unavailable` (`code: "busy"`) |
+| Bodies held at once, callers identified by IP | 32 MiB                                                                | `503 Unavailable` (`code: "busy"`) |
+
+When either 32 MiB is full, Tidegate makes room by cutting off the unfinished upload that has been
+arriving longest, so the `503` usually goes to a client that stalled. Bodies up to 8 KiB, which
+includes almost every reservation and settlement, don't count and are always read.
 
 Requests waiting on Google, GitHub, or Slack (sign-ins and connecting an integration) release their
 slot while they wait. A replica allows 64 of these at once, 32 of them from callers identified by
@@ -277,7 +280,14 @@ Based on load-testing the container image pinned to 1 CPU against co-located Pos
 
 - **Memory:** ~1.3 MiB working set (~8 MiB RSS) at idle, under 6 MiB (~12 MiB RSS) at 3,600 req/s,
   plus ~2 MiB for the preloaded web assets. Headroom accommodates large `/spend` responses held in
-  memory while serializing, and up to 64 MiB of request bodies ([Load](#load)). Recommended: **64 MiB request, 256 MiB limit**.
+  memory while serializing, and up to 64 MiB of request bodies ([Load](#load)). One GitHub webhook
+  of 25 MiB, the largest GitHub sends, takes a replica to ~31 MiB. With 1,000 of them arriving at
+  once it peaked at 140–180 MiB, and with 3,000 large requests at once at 170–430 MiB, up to half of
+  that in the kernel's socket buffers. Recommended: **64 MiB request, 512 MiB limit**. A 256 MiB
+  limit is enough for everything except those bursts: one of several runs with 3,000 requests at
+  once was OOM-killed there. If you run the binary outside the image on a glibc system, set
+  `MALLOC_MMAP_THRESHOLD_=131072` as the image does. Without it, glibc keeps much of the memory that
+  large webhooks used, and the replica can outgrow the recommended limit.
 - **CPU:** ~0.2 ms per reservation and 0.1–0.3 ms per read, so one core handles several thousand
   requests/sec across orgs. Recommended: **100m request, no limit (or ≥ 1 core)**. Avoid tight CPU
   throttling: a throttled replica holds Postgres row locks longer, stalling other reservations on

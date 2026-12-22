@@ -45,9 +45,8 @@ use tidegate_domain::config::LoadConfig;
 use tidegate_domain::credentials::{BearerToken, parse_bearer};
 use tidegate_domain::errors::{Never, TooManyRequests, Unavailable};
 use tidegate_domain::load::{
-    BODY_DEADLINE, BODY_LIMIT, CallerKey, Lane, OUTSIDE_PER_REPLICA, SPEND_FACTOR,
-    SPEND_PER_CALLER, SPEND_PER_REPLICA, body_limit, caller, hopeless, lane, retry_after,
-    strangers_share,
+    BODY_LIMIT, CallerKey, Lane, OUTSIDE_PER_REPLICA, SPEND_FACTOR, SPEND_PER_CALLER,
+    SPEND_PER_REPLICA, body_limit, caller, hopeless, lane, retry_after, strangers_share,
 };
 use tidegate_domain::paths::ServerPath;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -55,7 +54,7 @@ use tokio::time::Instant;
 
 use crate::http::error::ApiError;
 use crate::http::extract::PreParsedBearer;
-use crate::load::bodies::{Bodies, Holding};
+use crate::load::bodies::Bodies;
 use crate::load::proven::Proven;
 use crate::log::ErrorCause;
 
@@ -105,9 +104,8 @@ impl RouteLane {
         }
     }
 
-    /// The same rule, reading bodies of up to `bytes`. Every body a replica holds counts against
-    /// [`tidegate_domain::load::BODIES_PER_CALLER`] and
-    /// [`tidegate_domain::load::BODIES_PER_REPLICA`], whatever this says.
+    /// The same rule, reading bodies of up to `bytes`. None can be larger than the half of
+    /// [`tidegate_domain::load::BODIES_PER_REPLICA`] its caller shares with others.
     #[must_use]
     pub fn body_limit(self, bytes: usize) -> Self {
         Self {
@@ -144,8 +142,8 @@ struct Inner {
     outside: Shared,
     /// The tokens this replica has seen authenticate.
     proven: Proven,
-    /// The bodies the replica holds.
-    bodies: Arc<Bodies>,
+    /// The memory the replica gives request bodies.
+    bodies: Bodies,
 }
 
 /// A lane's own lines, and what its calls take.
@@ -196,7 +194,7 @@ impl Gate {
                 ),
                 outside: Shared::new(OUTSIDE_PER_REPLICA),
                 proven: Proven::default(),
-                bodies: Arc::default(),
+                bodies: Bodies::default(),
             }),
             lanes: Arc::from([]),
         }
@@ -440,7 +438,7 @@ enum Refused {
     Caller(u32),
     /// The replica's couldn't: a 503.
     Replica(u32),
-    /// The replica holds as many bytes of bodies as it may, or the strangers do: a 503.
+    /// The replica had no memory for its body, or needed it for another's: a 503.
     Memory(u32),
 }
 
@@ -457,7 +455,7 @@ impl IntoResponse for Refused {
                 seconds,
                 "the replica's slots couldn't serve it within its budget",
             ),
-            Self::Memory(seconds) => (seconds, "the replica holds as many bodies as it may"),
+            Self::Memory(seconds) => (seconds, "the replica's memory for request bodies is full"),
         };
         let mut response = ApiError::<Never>::NotAdmitted(Refusal::Unavailable(Unavailable::new(
             "Tidegate has too many calls in flight to serve this one in time.",
@@ -713,9 +711,12 @@ pub async fn gate(State(gate): State<Gate>, request: Request, next: Next) -> Res
         gate.inner.proxy_hops,
     );
     let (parts, body) = request.into_parts();
-    let mut holding = Holding::new(&gate.inner.bodies, caller.clone());
-    let body = match holding.read(body, limit, arrived + BODY_DEADLINE).await {
-        Ok(body) => body,
+    let bodies = &gate.inner.bodies;
+    let (body, _held) = match bodies
+        .read(body, caller.is_stranger(), limit, arrived)
+        .await
+    {
+        Ok(read) => read,
         Err(unread) => return unread.into_response(),
     };
     let mut request = Request::from_parts(parts, Body::from(body));

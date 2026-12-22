@@ -99,7 +99,7 @@ and log `message` for debugging. Don't parse `message`, as its wording may chang
   example, `body.labels: key "bad key": "bad key" is not a label key: ...`). Unknown fields,
   malformed label keys, and non-integer quantities are all rejected.
 - `415` (`UnsupportedMediaType`): missing or wrong `Content-Type: application/json` header.
-- `413` (`PayloadTooLarge`): the request body is over 64 KiB.
+- `413` (`PayloadTooLarge`): the request body is over 128 KiB (2 MiB for spend queries).
 - `408` (`RequestTimeout`): the request body took more than 10 seconds to arrive. Nothing took
   effect, so you can safely retry it.
 - `401`: API key is missing, revoked, or belongs to another organization.
@@ -115,8 +115,11 @@ and log `message` for debugging. Don't parse `message`, as its wording may chang
   denials also return `429`, inspect `_tag` to tell them apart. Each API key, user session, and
   agent gets a bounded concurrency allowance (and one concurrent spend report); excess requests
   queue in order until it becomes clear they can't finish in time. Wait for the `Retry-After`
-  duration and retry; if this happens frequently, reduce client concurrency.
-- `503` (`Unavailable`): Tidegate is overloaded (`code: "busy"`) or temporarily unable to reach
+  duration and retry; if this happens frequently, reduce client concurrency. Just after a Tidegate
+  deploy, or after an hour without requests, a key's first request counts toward the allowance for
+  its IP address instead, which it shares with other clients at that address.
+- `503` (`Unavailable`): Tidegate is overloaded (`code: "busy"`), which can also interrupt a large
+  request body that is slow to arrive, or it is temporarily unable to reach
   its database (`code: "database_unavailable"`). Wait the number of seconds in the `Retry-After`
   header (also included as `retryAfter` in the JSON body) and retry the exact same request. Retrying
   a reservation or settlement with the same `id` is always safe. If the call still fails once your

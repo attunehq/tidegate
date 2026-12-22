@@ -292,23 +292,22 @@ async fn a_body_breaking_a_rule_is_400_with_the_path_to_the_value() {
 }
 
 #[tokio::test]
-async fn a_body_past_the_limit_is_413() {
-    let over = " ".repeat(64 * 1024 + 1);
-    for uri in [RESERVATIONS, "/oauth/token", "/mcp"] {
-        post(uri, Some("application/json"), over.clone())
+async fn a_body_past_its_routes_limit_is_413() {
+    // At the limit, a body is read, and refused for what it says: these say nothing. This server
+    // isn't configured with an app to receive GitHub's webhooks.
+    const KIB: usize = 1024;
+    for (uri, limit, read) in [
+        (RESERVATIONS, 128 * KIB, 400),
+        ("/oauth/token", 128 * KIB, 401),
+        ("/mcp", 2 * KIB * KIB, 401),
+        ("/github/webhook", 25 * KIB * KIB, 404),
+    ] {
+        post(uri, Some("application/json"), " ".repeat(limit + 1))
             .await
             .envelope(413, "PayloadTooLarge");
+        let within = post(uri, Some("application/json"), " ".repeat(limit)).await;
+        assert_eq!(within.status.as_u16(), read, "{uri}: {}", within.body);
     }
-    // At the limit, it is read, and refused for what it says.
-    bad_reservation(&over[1..]).await;
-
-    // GitHub's webhook takes more: this server just isn't configured with an app to receive it.
-    let hook = "/github/webhook";
-    let within = post(hook, None, vec![b' '; 2 * 1024 * 1024]).await;
-    assert_eq!(within.status.as_u16(), 404);
-    post(hook, None, vec![b' '; 2 * 1024 * 1024 + 1])
-        .await
-        .envelope(413, "PayloadTooLarge");
 }
 
 /// The response for an [`ApiError`], read whole.

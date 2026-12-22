@@ -10,6 +10,7 @@
 pub mod api;
 pub mod cli;
 pub mod config;
+mod connection;
 pub mod deployment;
 pub mod github;
 pub mod github_app;
@@ -58,6 +59,7 @@ use tidegate_store::tenants::Tenants;
 use tokio::net::TcpListener;
 use tower_http::catch_panic::CatchPanicLayer;
 
+use crate::connection::Connections;
 use crate::deployment::{Routes, Task};
 use crate::load::Gate;
 use crate::log::{Log, duration_ms, fields};
@@ -412,7 +414,7 @@ pub async fn serve(
         // With each connection's address, which the load gate tells callers without a token
         // apart by.
         axum::serve(
-            listener.tap_io(|stream| match stream.set_nodelay(true) {
+            Connections(listener).tap_io(|connection| match connection.set_nodelay() {
                 Ok(()) | Err(_) => {}
             }),
             app.into_make_service_with_connect_info::<SocketAddr>(),

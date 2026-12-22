@@ -910,8 +910,8 @@ directly, preventing one bursty caller or slow spend report from exhausting a re
   of anything callers share on a replica (`strangers_share`): 5 of 10 slots, 1 of the 2 spend report
   slots, half of the outside calls, and half of the memory for request bodies. Such a call waits for
   its place in that half before it joins any line that authenticated callers wait in, so requests
-  from any number of IPs delay only each other. After a restart, each authenticated caller starts
-  out identified by IP, for its first call.
+  from any number of IPs delay only each other. A token's first call to a replica after a deploy,
+  or after an hour without one, is counted by IP too.
 - **Queueing and early rejection:** Calls finding no free slot wait FIFO (fair tokio semaphore) up
   to `LOAD_BUDGET_MS` (5 seconds total for wait + execution). Each queue tracks an EWMA of slot hold
   time (weight 1/5); if queued work ahead plus estimated execution already exceeds the remaining
@@ -923,16 +923,44 @@ directly, preventing one bursty caller or slow spend report from exhausting a re
 - **Request bodies (`load/bodies.rs`):** The gate reads each body before the call waits for a slot,
   so a slow upload never ties up concurrency. Every limit is a constant in
   `crates/domain/src/load.rs`:
-  - A body may be up to 64 KiB (2 MiB for `/github/webhook`; a deployment sets its own with
-    `RouteLane::body_limit`). A longer one returns `413` as soon as its declared or received length
-    passes the limit.
+  - Each route's limit fits the largest body that is valid there: 2 MiB for spend queries, over the
+    API or MCP (a filter with 16 labels of 100 values each is 1.7 MB), 25 MiB for
+    `/github/webhook` (the most GitHub sends, and it never resends a delivery), and 128 KiB for the
+    rest. `domain_load` builds the largest valid bodies and checks them against the limits. A
+    deployment sets its own with `RouteLane::body_limit`. A longer body returns `413` as soon as its
+    declared or received length passes the limit.
   - A body has 10 seconds to arrive in full, or the request returns `408`. AWS ALB buffers a
     request's headers but forwards its body as it arrives, so the server sets this deadline itself.
-  - A replica holds at most 64 MiB of bodies at once, including 32 MiB from all callers identified
-    by IP and 8 MiB from any one caller. Bytes count from when they arrive until the response is
-    ready. Past the caller's share, the request returns `429`; past the others, `503`.
+  - A replica holds at most 64 MiB of bodies at once: 32 MiB from authenticated callers and 32 MiB
+    from callers identified by IP. Neither half can use the other's. Bytes count from when they
+    arrive, not when they are declared, until the response is ready.
+  - When a half is full, a new body makes room by cutting off the unfinished body in that half whose
+    request arrived first, which returns `503`. A client that sends its body without pausing
+    finishes in milliseconds, so an upload that is still arriving after many others is one that has
+    stalled or is slow. A body that has arrived in full is never cut off. If those alone leave no
+    room, the new body gets the `503`.
+  - A body of up to 8 KiB, which includes any reservation or settlement with ASCII labels, doesn't
+    count toward the memory. It is read however full the memory is, and takes no lock.
 
   Each of these refusals closes the connection rather than read the rest of the body.
+
+  No caller has a limit on its own share, and the cut doesn't look for the caller that holds the
+  most. An IP doesn't identify one client reliably, so neither would share the memory any more
+  fairly, and a 25 MiB webhook would usually be the largest body arriving and so the first cut off.
+
+- **Memory for large bodies:** Three things keep what a replica uses close to the bodies it counts
+  when many large ones arrive at once. With all three, 1,000 deliveries of 25 MiB at once peak at
+  140–180 MiB. The rest of the recommended limit
+  ([docs/deploy.md](docs/deploy.md#resources)) is mostly for the kernel's socket buffers, which
+  grow with the number of connections.
+  - The server reads at most 8 KiB from a connection at a time (`connection.rs`). hyper otherwise
+    grows a connection's read buffer to about 400 KiB when its client sends quickly, and the gate
+    can't count those bytes. Without this, 200 deliveries at once ran a 256 MiB container out of
+    memory.
+  - A body's buffer grows as its bytes arrive instead of being allocated at its declared length.
+  - The image sets `MALLOC_MMAP_THRESHOLD_`, so glibc returns large buffers to the system as they
+    are freed instead of keeping some for each thread. Without this, 1,000 deliveries at once ran a
+    256 MiB container out of memory.
 
 - **Outside calls:** Requests to other services (Google, GitHub, and Slack) go through `Outside`
   (`crates/server/src/outside.rs`), which owns the HTTP client and doesn't expose it. While a gated
@@ -958,7 +986,7 @@ directly, preventing one bursty caller or slow spend report from exhausting a re
   metadata/preflights, and sign-in initiation. `server_load` checks the server's route table, so a
   new route fails the tests until it gets a lane or joins that list. A deployment's added routes
   pass ungated unless they register a lane (`Routes::lane`), which shares the replica's slots. An
-  ungated route's body is limited to 64 KiB, but has no deadline and doesn't count toward the
+  ungated route's body is limited to 128 KiB, but has no deadline and doesn't count toward the
   replica's body memory.
 
 Load queues live solely in each replica's memory, and idle callers are evicted automatically. The
@@ -1066,16 +1094,16 @@ Cross-cutting HTTP error envelopes:
   `403 Forbidden` when credentials lack permission in the tenant.
 - `403 NotAdmitted` and `503 Unavailable` (with `Retry-After` / `retryAfter` and optional `code`)
   from the deployment's admission policy.
-- `429 TooManyRequests` (per-caller load gate, including its body memory), `503 Unavailable`
+- `429 TooManyRequests` (per-caller load gate), `503 Unavailable`
   (`code: "busy"` for replica load gate and its body memory, `code: "database_unavailable"` with
   `Retry-After: 1` for lost/timed-out DB connections).
   Budget denials also use `429` with `_tag: "Denied"`.
 - `400 BadRequest` with field-level path and reason for malformed JSON, missing/mistyped fields,
   unknown fields (`deny_unknown_fields`), out-of-range values, invalid label keys (rejected, never
   silently dropped), non-integer numbers where integers are required, or bad path/query params.
-- `415 UnsupportedMediaType` for non-`application/json` bodies; `413 PayloadTooLarge` over 64 KiB
-  (2 MiB for GitHub webhooks); `408 RequestTimeout` for a body that takes more than 10 seconds to
-  arrive. See [Load](#load).
+- `415 UnsupportedMediaType` for non-`application/json` bodies; `413 PayloadTooLarge` over 128 KiB
+  (2 MiB for spend queries and MCP, 25 MiB for GitHub webhooks); `408 RequestTimeout` for a body
+  that takes more than 10 seconds to arrive. See [Load](#load).
 - `404 NotFound` (case-sensitive routing, no trailing or doubled slashes) and
   `405 MethodNotAllowed` (with `Allow`).
 - `500 Internal` with an opaque message (details logged server-side).
@@ -1622,8 +1650,8 @@ built over the shared API contract in `src/`.
   - `http/`, `api/`, `mcp/`: auth/decoding extractors, error responses, REST handlers, MCP server.
   - `oauth.rs`, `sign_in.rs`, `google.rs`, `github.rs`: OAuth 2.1 authorization server and identity
     provider handlers.
-  - `load.rs`, `load/`, `outside.rs`: load gate, the tokens it knows and the bodies it reads, and
-    calls to other services.
+  - `load.rs`, `load/`, `outside.rs`, `connection.rs`: load gate, the tokens it knows and the bodies
+    it reads, calls to other services, and how much is read from a connection at a time.
   - `mail.rs`, `slack.rs`, `github_app.rs`, `retention.rs`: background workers/webhooks.
   - `web.rs`, `system.rs`, `log.rs`, `assets/`: SPA static serving, guide/community redirects,
     `/health`, `/ready`, `/openapi.json`, JSON logger, committed OpenAPI spec.
@@ -1743,7 +1771,7 @@ built over the shared API contract in `src/`.
   and callers identified by IP together never take more than half of any shared limit. No handler
   holds a slot, connection, or transaction while it waits on another service; `Outside` is the only
   way to make such a call. Request bodies are bounded in size, time, and total memory before any
-  work is done for them.
+  work is done for them, and a full memory never refuses a small body such as a reservation's.
 - **Linting gates:** Rust denies warnings, `unsafe`, `unwrap`, `expect`, panics, `todo!`, wildcard
   enum matches, ignored results, `#[allow]` (requiring `#[expect(..., reason = "...")]`),
   `snafu::Whatever`, and ambient clock/env/HTTP/SMTP calls (`clippy.toml`). TypeScript denies

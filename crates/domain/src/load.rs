@@ -37,24 +37,32 @@ pub const PROVEN_FOR: Duration = Duration::from_hours(1);
 /// kept waiting; a sign-in takes a tenth of a second of one.
 pub const OUTSIDE_PER_REPLICA: usize = 64;
 
-/// The most bytes of a request's body the gate reads (64 KiB), unless its route takes more
-/// ([`body_limit`]). The largest bodies clients send are a few kilobytes.
-pub const BODY_LIMIT: usize = 64 * 1024;
+/// The most bytes of a request's body the gate reads (128 KiB), unless its route takes more
+/// ([`body_limit`]): enough for the largest valid body of each of the rest, in UTF-8. What bodies
+/// take together is bounded apart ([`BODIES_PER_REPLICA`]), so a limit needn't be tight.
+pub const BODY_LIMIT: usize = 128 * 1024;
 
-/// The most bytes of a GitHub webhook's body (2 MiB): a job's delivery lists its every step.
-pub const WEBHOOK_BODY_LIMIT: usize = 2 * 1024 * 1024;
+/// The most bytes of a spend query's body (2 MiB), over the API or MCP. The largest valid one, whose
+/// filter lists 100 values of 256 characters for each of 16 labels, is 1.7 MB in UTF-8.
+pub const SPEND_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// The most bytes of a GitHub webhook's body (25 MiB), which is the most GitHub sends. It never
+/// sends a delivery again, so one refused is a job whose minutes are never counted.
+pub const WEBHOOK_BODY_LIMIT: usize = 25 * 1024 * 1024;
 
 /// How long a request's whole body has to arrive, from when its headers did. A body within its
-/// limit takes one round trip or a few, on any network a service runs in.
+/// limit takes a few round trips, on any network a service runs in.
 pub const BODY_DEADLINE: Duration = Duration::from_secs(10);
 
-/// The most bytes of bodies a replica holds at once (64 MiB), read or being read, each until its
-/// request is answered: a quarter of the smallest memory limit docs/deploy.md recommends.
+/// The most bytes of bodies a replica holds at once (64 MiB), each from when it arrives until its
+/// request is answered. Callers who have authenticated share half and strangers the other half
+/// ([`strangers_share`]), which is room for one of the largest webhooks beside other bodies.
 pub const BODIES_PER_REPLICA: usize = 64 * 1024 * 1024;
 
-/// The most bytes of bodies one caller has held on a replica at once (8 MiB): four of the
-/// largest webhook, or 128 of any other body.
-pub const BODIES_PER_CALLER: usize = 8 * 1024 * 1024;
+/// The largest body (8 KiB) that isn't counted against [`BODIES_PER_REPLICA`], and so is always
+/// read, however full that is. It takes no more memory than its connection does to be read from,
+/// and fits any reservation or settlement whose labels are ASCII.
+pub const SMALL_BODY: usize = 8 * 1024;
 
 /// How much of `size`, which a replica's callers share, the callers told apart by address
 /// ([`CallerKey::is_stranger`]) take together: half, and at least 1. However many addresses
@@ -85,12 +93,8 @@ pub enum Lane {
 /// replica is busy, so the load balancer keeps it in rotation).
 pub fn lane(method: &Method, path: &str, mcp_name: Option<&str>) -> Option<Lane> {
     let post = method == Method::POST;
-    if let Some(rest) = path.strip_prefix("/tenants/") {
-        // `/tenants/{tenant}/spend`: one segment, then the report.
-        let spend = rest
-            .split_once('/')
-            .is_some_and(|(tenant, after)| !tenant.is_empty() && after == "spend");
-        return Some(if post && spend {
+    if path.starts_with("/tenants/") {
+        return Some(if post && is_spend_path(path) {
             Lane::Spend
         } else {
             Lane::General
@@ -140,13 +144,23 @@ pub fn mcp_routing_header(raw: &[u8]) -> Option<String> {
         .then(|| text.to_owned())
 }
 
-/// The most bytes of a body the gate reads for one of the server's own routes: [`BODY_LIMIT`],
-/// but [`WEBHOOK_BODY_LIMIT`] for GitHub's webhook.
+/// The most bytes of a body the gate reads for one of the server's own routes: [`BODY_LIMIT`], but
+/// [`SPEND_BODY_LIMIT`] where a spend query is sent, and [`WEBHOOK_BODY_LIMIT`] for GitHub's
+/// webhook.
 pub fn body_limit(path: &str) -> usize {
     match path {
         "/github/webhook" => WEBHOOK_BODY_LIMIT,
+        "/mcp" => SPEND_BODY_LIMIT,
+        _ if is_spend_path(path) => SPEND_BODY_LIMIT,
         _ => BODY_LIMIT,
     }
+}
+
+/// Whether `path` is an organization's spend report: `/tenants/{tenant}/spend`.
+fn is_spend_path(path: &str) -> bool {
+    path.strip_prefix("/tenants/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(tenant, after)| !tenant.is_empty() && after == "spend")
 }
 
 /// Who a request's caller is, to the gate, which gives each its own slots.
