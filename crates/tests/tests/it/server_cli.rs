@@ -636,6 +636,26 @@ async fn shows_the_organization_with_its_admins_people_and_requests_this_month()
 }
 
 #[tokio::test]
+async fn shows_what_the_database_holds_with_its_control_characters_escaped() {
+    let database = TestDatabase::new().await;
+    let config = database_config(&database);
+    let organization = the_organization();
+    make(&config, "Beluga\u{9b}2K\u{202e}", "zoe@example.test", now())
+        .await
+        .unwrap();
+
+    let shown = cli::show_organization(&config, &organization, now())
+        .await
+        .unwrap();
+
+    let table = cli::organization_table(&shown);
+    assert!(
+        table.contains("name\tBeluga\\u{9b}2K\\u{202e}\n"),
+        "{table:?}"
+    );
+}
+
+#[tokio::test]
 async fn sets_the_organizations_retention_and_counts_then_purges_what_it_no_longer_keeps() {
     let database = TestDatabase::new().await;
     let config = database_config(&database);
@@ -726,7 +746,7 @@ async fn sets_the_organizations_retention_and_counts_then_purges_what_it_no_long
 async fn erases_a_person_only_once_confirmed_and_only_outside_the_organization() {
     let database = TestDatabase::new().await;
     let config = database_config(&database);
-    make(&config, "Attune", "zoe@example.test", now())
+    make(&config, "Attune\u{9b}2K", "zoe@example.test", now())
         .await
         .unwrap();
     // Someone the organization had, and removed: a person in no organization.
@@ -746,7 +766,7 @@ async fn erases_a_person_only_once_confirmed_and_only_outside_the_organization()
         .await
         .unwrap_err();
     assert!(
-        member.to_string().contains("Attune (org_default)"),
+        member.to_string().contains("Attune\\u{9b}2K (org_default)"),
         "{member}"
     );
     assert!(

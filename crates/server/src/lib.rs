@@ -20,6 +20,7 @@ pub mod log;
 pub mod mail;
 pub mod mcp;
 pub mod oauth;
+pub mod printable;
 pub mod retention;
 pub mod shutdown;
 pub mod sign_in;
