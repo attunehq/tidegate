@@ -44,7 +44,7 @@ sizing. See [DESIGN.md](../DESIGN.md#server) for the architecture behind it.
 | `erase-person [--yes] <email>`             | Manual, for user erasure requests      | Scrubs a user who is not in the organization: replaces their name, email, and Google account with placeholders, ends sessions, unlinks sign-in providers, and redacts their name/email from the organization's history. Rejects active members (naming the organization). Irreversible; dry-runs unless `--yes` is passed. Needs only `DATABASE_URL`.                                                                                                   |
 
 `serve` refuses to start (exiting non-zero) if the database schema is older than required (this
-build requires schema version 24). Always run `migrate` before rolling the Deployment. Every
+build requires schema version 25). Always run `migrate` before rolling the Deployment. Every
 migration keeps the schema backward-compatible with the immediately preceding release so old
 replicas can keep serving during a rolling update, with two historical exceptions (migrations 5
 and 6); see [Migration notes](#migration-notes) for upgrade details across schema versions.
@@ -374,10 +374,10 @@ Rolling back across migration 6 is not supported, even briefly; fix forward or r
 (which loses all subsequent data). If an old replica did serve against schema 6, all counter
 columns must be rebuilt from source rows just as migration 6 initializes them. Starting with
 migration 6, every build sets its Postgres application name to `tidegate-<schema_version>`
-(`tidegate-6` through `tidegate-24`), allowing future breaking migrations to detect incompatible
+(`tidegate-6` through `tidegate-25`), allowing future breaking migrations to detect incompatible
 replicas. After migration 6 rolls out, deployments return to standard rolling updates.
 
-### Rolling migrations (7–24)
+### Rolling migrations (7–25)
 
 - **Migration 7:** adds three nullable columns to `sessions` (sign-in provider, verified email,
   and hosted domain), ignored by older replicas.
@@ -443,6 +443,10 @@ replicas. After migration 6 rolls out, deployments return to standard rolling up
 - **Migration 24:** adds a nullable mailbox column to the email outbox, which the daily limits on
   invitation and confirmation emails count by. Old replicas leave it null, and those emails count by
   their recipient. The build that needs schema 24 also has a stricter email rule; see below.
+- **Migration 25:** adds `github_jobs.cancelled_at`, `github_jobs.force_cancelled`, and
+  `github_jobs.default_branch`, ignored by older replicas. An old replica that picks up a denied job
+  during the rollout cancels its run without recording when, so the run may not be force-cancelled
+  later, and marks a denied job's completion as handled without counting its minutes.
 
 ### Emails on file (schema 24)
 

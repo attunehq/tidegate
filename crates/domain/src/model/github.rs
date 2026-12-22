@@ -72,9 +72,14 @@ impl RunnerMeters {
         Ok(Self(meters))
     }
 
-    /// The meter a label's jobs count on, if the connection names one.
+    /// The meter a label's jobs count on, if the connection names one, in whatever case either
+    /// wrote the label, since GitHub's labels ignore it. One written the same comes first.
     pub fn get(&self, label: &str) -> Option<&MeterId> {
-        self.0.get(label)
+        self.0.get(label).or_else(|| {
+            self.iter()
+                .find(|(named, _)| named.as_str().eq_ignore_ascii_case(label))
+                .map(|(_, meter)| meter)
+        })
     }
 
     /// Each label and its meter, by label.

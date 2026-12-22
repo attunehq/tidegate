@@ -34,7 +34,7 @@
 //! - `reconcile`: the job that makes each budget's charges agree with its reservation lines.
 //! - `purge`: deleting a tenant's spend, a batch at a time, never from a current window, and a
 //!   whole tenant's budgets, for purging the tenant.
-//! - `reserve`: reserving and settling.
+//! - `reserve`: reserving and settling, and recording what was spent without a reservation.
 //! - `spend`: the spend report.
 //! - `rows`: decoding rows through today's value rules.
 
@@ -91,6 +91,7 @@ pub use self::reconcile::{
     AUDIT_AFTER_MS, CLOCK_SKEW_MS, LEASE_MS, Outcome, Passes, SETTLE_MS, Turn, reconcile_next,
 };
 pub(crate) use self::reserve::FastReserve;
+pub use self::reserve::RecordError;
 use self::rows::{PriceRow, invalid, json, key_role, person_role};
 pub(crate) use self::rows::{Stated, TierColumns};
 pub use self::slack::{StartedInstall, take_slack_install};

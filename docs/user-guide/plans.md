@@ -35,6 +35,9 @@ denied. Settling a reservation afterward does not count as a second request.
 - **Idempotent retries on grants count once.** Resending a reservation ID that was already granted
   returns the original grant immediately without re-evaluating budgets, so retries don't inflate
   your request count.
+- **A denied GitHub Actions job counts twice if it ran.** Tidegate's GitHub App counts the denial,
+  then records the minutes the job used before it stopped as a second reservation
+  ([GitHub Actions](github-actions.md#what-a-denial-stops)).
 - **Validation and auth errors are free.** Requests rejected before budget evaluation (such as an
   undefined meter, a conflicting reservation ID, or an invalid API key) don't count.
 - **Reads and configuration changes are free.** Spend reports, web app browsing, agent reads, API

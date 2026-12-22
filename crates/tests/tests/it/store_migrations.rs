@@ -10,7 +10,7 @@ use tidegate_store::migrations::{self, Migrations, REQUIRED_VERSION, TIDEGATE};
 use crate::support::TestDatabase;
 
 const DESCRIBE: &str = include_str!("../data/schema/describe.sql");
-const CURRENT_SCHEMA: &str = include_str!("../data/schema/version-24.txt");
+const CURRENT_SCHEMA: &str = include_str!("../data/schema/version-25.txt");
 
 /// Every Tidegate migration version, in order.
 fn every_version() -> Vec<i32> {

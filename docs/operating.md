@@ -495,7 +495,7 @@ variables or redirect URLs.
 ### GitHub jobs aren't metered
 
 Tidegate's GitHub App (DESIGN.md, "GitHub Actions") ingests GitHub job webhooks and processes them
-on every replica: reserving minutes, cancelling denied runs, and settling finished jobs. If
+on every replica: reserving minutes, cancelling denied runs, and counting finished jobs. If
 **Settings > GitHub** shows failed or missing jobs:
 
 1. **Is the App enabled?** `curl -s "$PUBLIC_ORIGIN/features"` should return `"githubApp": "<slug>"`.
@@ -512,20 +512,34 @@ on every replica: reserving minutes, cancelling denied runs, and settling finish
    from GitHub; reinstalling creates a new installation ID that an admin must connect again.
 4. **What happened to the job?** Run [GitHub jobs](#github-jobs) and check `outcome` / `reason`:
 
-| Job state                                              | Cause                                                                                 | Fix                                                                                                         |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `skipped`, `unpriced`                                  | Custom larger-runner label has no mapped meter                                        | Admin maps the label on **Settings > GitHub**                                                               |
-| `skipped`, `free` or `self-hosted`                     | Public-repo standard runner or self-hosted runner (unbilled by GitHub)                | Expected unless the org opts in via connection settings                                                     |
-| `skipped`, `meter-missing` or `unpriceable`            | Target meter is missing, or unpriced while covered by a dollar budget                 | Define or price the meter on **Settings > Meters**                                                          |
-| `skipped`, `never-ran`                                 | Job cancelled or skipped before starting on a runner                                  | Expected (0 billable minutes)                                                                               |
-| `covered`                                              | Already reserved by `attunehq/tidegate-action`                                        | Expected; the workflow action handles settlement                                                            |
-| `due` set, `tries` climbing, `last_error` set          | Retrying with backoff (5s → doubling up to 5m, 10 attempts max)                       | Check `last_error` (GitHub unreachable, token rejected, or DB error); fixing it lets the next retry succeed |
-| `due` null, `last_error` set, not `settled`            | Exhausted 10 attempts                                                                 | Fix underlying cause, then [Retry a GitHub job](#retry-a-github-job)                                        |
-| `denied`, `cancelled`, `last_error` shows GitHub error | GitHub rejected the cancellation (e.g., `403` after Actions write permission removed) | Restore App permissions on GitHub; the run continued and its minutes were settled                           |
+| Job state                                                | Cause                                                                                                                                        | Fix                                                                                                                        |
+| -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `skipped`, `unpriced`                                    | Custom larger-runner label has no mapped meter                                                                                               | Admin maps the label on **Settings > GitHub**                                                                              |
+| `skipped`, `free` or `self-hosted`                       | Public-repo standard runner or self-hosted runner (unbilled by GitHub)                                                                       | Expected unless the org opts in via connection settings                                                                    |
+| `skipped`, `meter-missing` or `unpriceable`              | Target meter is missing, or unpriced while covered by a dollar budget                                                                        | Define or price the meter on **Settings > Meters**                                                                         |
+| `skipped`, `never-ran`                                   | Job cancelled or skipped before starting on a runner                                                                                         | Expected (0 billable minutes)                                                                                              |
+| `covered`                                                | `attunehq/tidegate-action` already reserved the job's planned minutes or more, on the same meter, app, environment, and labels               | Expected; `settled` is set once the job completes and all its minutes are counted                                          |
+| `denied`, `cancelled_at` set, `due` 5 minutes later      | The run was cancelled and has 5 minutes to clean up before it is force-cancelled                                                             | Expected; `due` clears if the job completes first                                                                          |
+| `denied`, `settled`                                      | The denied job completed and the minutes it ran are counted                                                                                  | Expected; they can put a budget over its limit                                                                             |
+| `due` set, `tries` climbing, `last_error` set            | Retrying with backoff (5s → doubling up to 5m, 80 attempts max, about 6 hours). **Settings > GitHub** counts the job as failed from the 10th | Check `last_error` (GitHub unreachable, token rejected, or DB error); fixing it lets the next retry succeed                |
+| `due` set, `denied`, `last_error` shows a cancel error   | GitHub rejected the cancellation (e.g., `403` after Actions write permission removed, or from a rate limit)                                  | Restore App permissions on GitHub; the run continues until a retry succeeds, and its minutes are counted once it completes |
+| `due` set, `denied`, `last_error` shows a `409`          | GitHub couldn't force-cancel the run as it stands, usually because it is already over and its completion was lost                            | Redeliver the completion from the GitHub App's **Advanced** settings; otherwise the next retry can succeed                 |
+| `due` null, `last_error` set, not `settled`              | Exhausted 80 attempts                                                                                                                        | Fix underlying cause, then [Retry a GitHub job](#retry-a-github-job). The job's completion also starts its attempts over   |
+| `settled`, `last_error` says minutes couldn't be counted | The job's meter was deleted, or left unpriced under a dollar budget, before the job completed                                                | Define or price the meter, then [Retry a GitHub job](#retry-a-github-job)                                                  |
 
 Logs mirror these states: `A GitHub job's step failed` (retrying), `A GitHub job's step failed
 for the last time` (gave up), and `GitHub couldn't be asked who owns an installation` (`502`
 during connection).
+
+If an admin can't connect an installation, the error identifies which side to check:
+
+- `404 InstallationNotFound`: the App isn't installed there (or was uninstalled), the installation
+  is suspended, or the admin's linked GitHub account isn't an active member of that GitHub
+  organization. The response is the same for each, so it never reveals that someone else's
+  installation exists. Check the installation on GitHub (unsuspend it if needed) and which GitHub
+  account the admin linked.
+- `403 NotGitHubOwner`: the admin's linked GitHub account is a member of the GitHub organization
+  but not an owner. One of its owners has to connect it.
 
 ### Spend numbers look wrong
 
@@ -974,12 +988,14 @@ ORDER BY i.connected_at;
 
 Last 50 GitHub Actions jobs received by the App, newest first (retained 7 days; DESIGN.md,
 "GitHub Actions"). Look up a job's reservation in [One reservation](#one-reservation) using ID
-`github-actions:<job>`.
+`github-actions:<job>`. Minutes the App counted beside another caller's reservation, or for a job
+that was denied or already over, are under an ID that starts with `github-actions:<job>:`.
 
 ```sql
 SELECT j.tenant_id AS organization, j.installation_id AS installation, j.id AS job,
        j.run_id AS run, j.repository, j.name, j.labels, j.meter_id, j.outcome, j.reason,
-       j.cancelled, j.settled, j.tries, to_timestamp(j.due_at / 1000) AS due, j.last_error,
+       to_timestamp(j.cancelled_at / 1000) AS cancelled_at, j.force_cancelled, j.settled,
+       j.tries, to_timestamp(j.due_at / 1000) AS due, j.last_error,
        to_timestamp(j.started_at / 1000) AS started,
        to_timestamp(j.completed_at / 1000) AS completed, to_timestamp(j.seen_at / 1000) AS seen
 FROM github_jobs j
@@ -1151,7 +1167,8 @@ idempotent and never double-count spend:
 
 ```sh
 psql "$DATABASE_URL" -c "
-UPDATE github_jobs SET due_at = (extract(epoch FROM now()) * 1000)::bigint, tries = 0
+UPDATE github_jobs SET due_at = (extract(epoch FROM now()) * 1000)::bigint, tries = 0,
+       settled = false
 WHERE tenant_id = '<organization>' AND id = <job> AND due_at IS NULL AND last_error IS NOT NULL"
 ```
 

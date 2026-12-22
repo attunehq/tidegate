@@ -65,7 +65,9 @@ pub use meter::MeterDefinition;
 pub use price::{
     EffectivePrice, MAX_TIER_METERS, MAX_TIER_STEPS, Price, Rate, Step, Steps, TierMeters, Tiers,
 };
-pub use reserve::{Reservation, ReserveRequest, SettleRequest, Settlement};
+pub use reserve::{
+    Reservation, ReserveRequest, SettleRequest, Settlement, StoredLine, StoredReservation,
+};
 pub use retention::{Keep, Purged, Retention};
 pub use slack::{
     ChannelAlerts, ChannelPosts, MAX_CHANNEL_CHOICES, NOTHING_POSTED, SlackChannel,

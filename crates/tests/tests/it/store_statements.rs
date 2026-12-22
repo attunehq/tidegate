@@ -15,7 +15,9 @@ use tidegate_domain::ids::Email;
 use tidegate_domain::model::{AlertSet, KeyRole, Reservation};
 use tidegate_domain::site::Origin;
 
-use crate::store_ledger_fixture::{HOUR, Org, admin, allowed, create_key, decode, member, october};
+use crate::store_ledger_fixture::{
+    HOUR, Org, admin, allowed, create_key, decode, hash_of, member, october,
+};
 use crate::store_support::statements;
 
 /// A day-long window anchored at October 1, in a budget definition's JSON.
@@ -156,6 +158,21 @@ async fn a_reservation_that_anchors_a_budget() {
     // The monthly budget's first reservation anchors it, which Rust checks before the commit:
     // finding the key, reading the facts, the write, inside a transaction, and the commit.
     granted.unwrap();
+    assert_eq!(count, 4);
+}
+
+#[tokio::test]
+async fn a_record_of_spend() {
+    let shop = bench().await;
+    let request = decode(bench_reservation("s1"));
+
+    let tenant = shop.org.tenant();
+    let key = hash_of("manager");
+    let (recorded, count) = statements(tenant.record_spent(&key, &request)).await;
+
+    // As a reservation that anchors a budget, whichever budgets it touches: finding the key,
+    // reading the facts, the write, inside a transaction, and the commit.
+    allowed(recorded).unwrap();
     assert_eq!(count, 4);
 }
 

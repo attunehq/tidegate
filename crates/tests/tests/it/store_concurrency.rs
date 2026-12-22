@@ -446,6 +446,35 @@ async fn records_a_reservation_retried_on_every_replica_at_once_only_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn records_spend_retried_on_every_replica_at_once_only_once() {
+    let replicas = set_up().await;
+    replicas
+        .budget("tokens", "tokens", 100, Some(today()))
+        .await
+        .unwrap();
+
+    let results = replicas
+        .on_all(40, |tenants, id, key, index| {
+            let request = decode(json!({
+                "id": format!("s{}", index % 4), "quantities": { "tokens": 60 }, "labels": {},
+            }));
+            async move {
+                let Caller::Key(key) = key else {
+                    panic!("the replicas' keys are keys");
+                };
+                allowed(tenants.get(id).record_spent(&key, &request).await)
+            }
+        })
+        .await;
+
+    assert_eq!(results, vec![Ok(()); 40]);
+    assert_eq!(
+        json_of(&replicas.spent_on("tokens").await.spend)[0]["quantity"],
+        json!(240)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn keeps_spend_equal_to_its_reservations_while_they_settle_and_others_reserve() {
     let replicas = set_up().await;
     replicas
@@ -642,7 +671,7 @@ fn counts(reservation: usize, budget: usize) -> bool {
     !(reservation * 7 + budget * 3).is_multiple_of(4)
 }
 
-/// Each reservation's first grant on an unanchored budget anchors it, taking the budgets it
+/// Each reservation's first grant on an unanchored budget, or record of spend, anchors it, taking the budgets it
 /// anchors in id order, whatever order the table and the request hold them in: reservations
 /// that each touch several unanchored budgets, in overlapping sets, never deadlock, every budget
 /// anchors once and keeps one window, and spend stays the sum of its charges throughout.
@@ -679,11 +708,22 @@ async fn anchors_many_unanchored_budgets_once_each_however_their_reservations_ov
                 "quantities": { "tokens": 1 + index % 3, "calls": 1 },
                 "labels": labels,
             }));
-            async move { allowed(tenants.get(id).reserve(&key, &request).await) }
+            async move {
+                let tenant = tenants.get(id);
+                // One in four records spend already made.
+                match key {
+                    Caller::Key(key) if index % 4 == 3 => {
+                        allowed(tenant.record_spent(&key, &request).await).is_ok()
+                    }
+                    key @ (Caller::Key(_) | Caller::Person { .. }) => {
+                        allowed(tenant.reserve(&key, &request).await).is_ok()
+                    }
+                }
+            }
         });
         let results = checked_throughout(books_agree(&replicas.database.pool), reserving).await;
 
-        assert_eq!(granted(&results), 96, "{results:?}");
+        assert_eq!(results, [true; 96]);
         let budgets: Vec<(String, Option<i64>, Vec<i64>, i64)> = sqlx::query_as(
             "SELECT b.id, b.first_charged_at, array_agg(DISTINCT s.window_start),
                     sum(s.quantity)::bigint

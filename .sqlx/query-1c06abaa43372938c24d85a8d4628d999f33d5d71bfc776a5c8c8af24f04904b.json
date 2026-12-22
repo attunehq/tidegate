@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT installation_id,\n                      count(*) FILTER (WHERE outcome = 'granted') AS \"granted!\",\n                      count(*) FILTER (WHERE outcome = 'denied') AS \"denied!\",\n                      count(*) FILTER (WHERE outcome = 'covered') AS \"covered!\",\n                      count(*) FILTER (WHERE outcome = 'skipped') AS \"skipped!\",\n                      count(*) FILTER (WHERE due_at IS NULL AND last_error IS NOT NULL) AS \"failed!\"\n               FROM github_jobs\n               WHERE tenant_id = $1 AND seen_at >= $2\n               GROUP BY installation_id",
+  "query": "SELECT installation_id,\n                      count(*) FILTER (WHERE outcome = 'granted') AS \"granted!\",\n                      count(*) FILTER (WHERE outcome = 'denied') AS \"denied!\",\n                      count(*) FILTER (WHERE outcome = 'covered') AS \"covered!\",\n                      count(*) FILTER (WHERE outcome = 'skipped') AS \"skipped!\",\n                      count(*) FILTER (WHERE last_error IS NOT NULL\n                                         AND (due_at IS NULL OR tries >= $3)) AS \"failed!\"\n               FROM github_jobs\n               WHERE tenant_id = $1 AND seen_at >= $2\n               GROUP BY installation_id",
   "describe": {
     "columns": [
       {
@@ -48,7 +48,8 @@
     "parameters": {
       "Left": [
         "Text",
-        "Int8"
+        "Int8",
+        "Int4"
       ]
     },
     "nullable": [
@@ -60,5 +61,5 @@
       null
     ]
   },
-  "hash": "cd8e659535b35e74a144c5dad0d42929412f0a7e01d381c92130e259db5144b1"
+  "hash": "1c06abaa43372938c24d85a8d4628d999f33d5d71bfc776a5c8c8af24f04904b"
 }

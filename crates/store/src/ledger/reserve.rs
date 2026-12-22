@@ -35,7 +35,8 @@ use tidegate_domain::ids::{
 };
 use tidegate_domain::maps::{Labels, Split};
 use tidegate_domain::model::{
-    BudgetMeters, BudgetStatus, Reservation, ReserveRequest, SettleRequest, Settlement, Window,
+    BudgetMeters, BudgetStatus, Reservation, ReserveRequest, SettleRequest, Settlement, StoredLine,
+    StoredReservation, Window,
 };
 use tidegate_domain::num::{Quantity, Timestamp};
 use tidegate_domain::rules::prices::charged;
@@ -101,7 +102,7 @@ pub(crate) struct ColdReserve {
     /// The caller's key and its `last_used_at` timestamp, or `None` if unknown/revoked.
     pub(crate) key: Option<(UsedKey, Option<i64>)>,
     /// Existing reservation for the request's id, if one already exists.
-    pub(crate) reservation: Option<Stored>,
+    pub(crate) reservation: Option<StoredReservation>,
     /// Decoded tenant configuration snapshot (`None` if the key wasn't found or any unrelated row
     /// failed value validation, in which case callers fall back to meter-scoped reads).
     pub(crate) snapshot: Option<Arc<CachedTenant>>,
@@ -175,27 +176,10 @@ struct ColdReserveRow {
     snapshot: Option<SnapshotRow>,
 }
 
-/// A reservation as stored, with its lines.
-pub(crate) struct Stored {
-    app: Option<AppId>,
-    environment: EnvironmentId,
-    labels: Labels,
-    reserved_at: Timestamp,
-    settled_at: Option<Timestamp>,
-    lines: Vec<Line>,
-}
-
-/// One meter's line of a stored reservation.
-struct Line {
-    meter: MeterId,
-    estimate: Quantity,
-    actual: Option<Quantity>,
-}
-
 impl StoredRow {
     /// The reservation the row holds.
-    fn decode(self) -> Result<Stored, LedgerError> {
-        Ok(Stored {
+    fn decode(self) -> Result<StoredReservation, LedgerError> {
+        Ok(StoredReservation {
             app: self
                 .app_id
                 .as_deref()
@@ -216,7 +200,7 @@ impl StoredRow {
                 .lines
                 .into_iter()
                 .map(|line| {
-                    Ok(Line {
+                    Ok(StoredLine {
                         meter: MeterId::parse(&line.meter_id)
                             .map_err(invalid("a reservation line's meter"))?,
                         estimate: Quantity::try_from(line.estimate)
@@ -305,7 +289,8 @@ enum Stop {
     Fault(LedgerError),
 }
 
-/// Whether the write placed a charge in a window that ended before the call's time. That happens
+/// Whether a write, which placed the charges of `budgets` in `windows`, placed one in a window that
+/// ended before the call's time. That happens
 /// when a budget the try planned as never charged was anchored meanwhile by a call that read the
 /// time more than a window earlier and stalled before writing: the write puts a charge it finds
 /// anchored in the first window. Another try, which finds the budget anchored as it plans, puts
@@ -313,17 +298,18 @@ enum Stop {
 fn placed_in_a_window_over(
     now: Timestamp,
     planned: &[Planned],
-    written: &Written,
+    budgets: &[String],
+    windows: &[i64],
 ) -> Result<bool, LedgerError> {
     for charge in planned
         .iter()
         .filter(|charge| charge.budget.anchor.is_none())
     {
         let id = charge.budget.definition.id.as_str();
-        let Some(index) = written.budgets.iter().position(|budget| budget == id) else {
+        let Some(index) = budgets.iter().position(|budget| budget == id) else {
             continue;
         };
-        let Some(&start) = written.windows.get(index) else {
+        let Some(&start) = windows.get(index) else {
             continue;
         };
         if start == charge.window.start {
@@ -344,6 +330,26 @@ fn placed_in_a_window_over(
 
 /// A reservation's answer: granted or refused, or the caller refused.
 type Answer = Result<Result<Reservation, ReserveError>, Refused>;
+
+/// Why spend couldn't be recorded ([`Ledger::record_spent`]). Nothing was written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordError {
+    /// The id is a reservation's already: one of another request, or not settled.
+    ReservationConflict(ReservationConflict),
+    /// The tenant has no such meter.
+    UnknownMeter(UnknownMeter),
+    /// A budget in micro-dollars counts a meter that has no price now.
+    UnpricedMeter(UnpricedMeter),
+}
+
+/// The one row [`record_statement`] returns.
+struct Recorded {
+    callers: i64,
+    /// None if the tenant has changed since the plan's read, the key is gone, or the id is taken.
+    made: i64,
+    budgets: Vec<String>,
+    windows: Vec<i64>,
+}
 
 /// The one row the reservation's write returns.
 struct Written {
@@ -528,7 +534,7 @@ impl Ledger<'_> {
 
     /// Replays a reservation already read from storage against `grant` and `request`.
     pub(crate) fn replay_stored(
-        existing: &Stored,
+        existing: &StoredReservation,
         grant: &Grant<Spend>,
         request: &ReserveRequest,
     ) -> Result<Reservation, ReserveError> {
@@ -831,16 +837,9 @@ impl Ledger<'_> {
                 last_change,
             )));
         }
-        // The first unknown meter in the request's (meter id) order.
-        if let Some((meter, _)) = request
-            .quantities
-            .iter()
-            .find(|(meter, _)| !facts.known.iter().any(|id| id == meter.as_str()))
-        {
+        if let Some(unknown) = first_unknown(request, &facts.known) {
             return Ok(Some((
-                Ok(Err(ReserveError::UnknownMeter(UnknownMeter {
-                    meter: meter.clone(),
-                }))),
+                Ok(Err(ReserveError::UnknownMeter(unknown))),
                 last_change,
             )));
         }
@@ -1128,7 +1127,7 @@ impl Ledger<'_> {
             })?;
             return Ok(None);
         }
-        if placed_in_a_window_over(self.now, planned, &written)? {
+        if placed_in_a_window_over(self.now, planned, &written.budgets, &written.windows)? {
             transaction.rollback().await.context(QuerySnafu {
                 doing: "rolling back a reservation to plan again",
             })?;
@@ -1477,9 +1476,116 @@ impl Ledger<'_> {
         }))
     }
 
+    /// Records quantities already spent, as a reservation made and settled at them in one write,
+    /// as the key `key`: every budget that counts them is charged, though it has no room or is
+    /// frozen, since refusing can't undo them. For Tidegate's own code (the GitHub App counting a
+    /// job that ran), never a caller's request: no endpoint or tool reaches it.
+    ///
+    /// Otherwise it is a reservation: in the grant's app and environment, at its meters' prices
+    /// now, in its budgets' windows now, planned from the same read, writing only if the tenant
+    /// has made no change since, and taking the same locks in the same order. The same id and
+    /// request again records nothing.
+    pub async fn record_spent(
+        &mut self,
+        grant: &Grant<Spend>,
+        key: &KeyHash,
+        request: &ReserveRequest,
+    ) -> Result<Result<Result<(), RecordError>, Refused>, LedgerError> {
+        // Plans again as a reservation does ([`Self::reserve_with_change`]), and if another call
+        // took the id since the read, which the next read finds.
+        loop {
+            if let Some(answer) = self.try_record(grant, key, request).await? {
+                return Ok(answer);
+            }
+        }
+    }
+
+    /// One try of [`Self::record_spent`], or none if it must plan again.
+    async fn try_record(
+        &mut self,
+        grant: &Grant<Spend>,
+        key: &KeyHash,
+        request: &ReserveRequest,
+    ) -> Result<Option<Result<Result<(), RecordError>, Refused>>, LedgerError> {
+        let meters = request
+            .quantities
+            .iter()
+            .map(|(meter, _)| meter.as_str())
+            .collect::<Vec<_>>();
+        let facts = self.reserve_facts(&request.id, &meters).await?;
+        if let Some(existing) = facts.reservation {
+            let existing = existing.decode()?;
+            let recorded =
+                existing.settled_at.is_some() && replay(&existing, grant, request).is_ok();
+            return Ok(Some(Ok(if recorded {
+                Ok(())
+            } else {
+                Err(RecordError::ReservationConflict(ReservationConflict {
+                    id: request.id.clone(),
+                }))
+            })));
+        }
+        if let Some(unknown) = first_unknown(request, &facts.known) {
+            return Ok(Some(Ok(Err(RecordError::UnknownMeter(unknown)))));
+        }
+        let schedules = schedules_of(facts.prices)?;
+        let planned = match self.walk(grant, request, facts.budgets, &schedules) {
+            Walk::Planned(planned) => planned,
+            Walk::Stopped {
+                stop: Stop::Unpriced(unpriced),
+                ..
+            } => return Ok(Some(Ok(Err(RecordError::UnpricedMeter(unpriced))))),
+            Walk::Stopped {
+                stop: Stop::Fault(error),
+                ..
+            } => return Err(error),
+        };
+        let args = WriteArgs::new(
+            &self.tenant,
+            self.now,
+            grant,
+            key,
+            request,
+            facts.last_change,
+            &planned,
+        )?;
+        let mut transaction = self.conn.begin().await.context(QuerySnafu {
+            doing: "beginning a record of spend",
+        })?;
+        let written = record_statement(&mut transaction, &args)
+            .await
+            .context(QuerySnafu {
+                doing: "recording spend",
+            })?;
+        let recorded = written.made > 0
+            && !placed_in_a_window_over(self.now, &planned, &written.budgets, &written.windows)?;
+        if recorded {
+            transaction.commit().await.context(QuerySnafu {
+                doing: "committing a record of spend",
+            })?;
+            return Ok(Some(Ok(Ok(()))));
+        }
+        transaction.rollback().await.context(QuerySnafu {
+            doing: "rolling back a record of spend",
+        })?;
+        Ok((written.callers == 0).then_some(Err(Refused::Unauthenticated)))
+    }
+
+    /// The tenant's reservation with this id, for a caller who may spend, or `None`.
+    pub async fn stored_reservation(
+        &mut self,
+        _grant: &Grant<Spend>,
+        id: &ReservationId,
+    ) -> Result<Option<StoredReservation>, LedgerError> {
+        self.reservation(id).await
+    }
+
     /// The tenant's reservation with this id, with its lines, if it has one: one query, a row
     /// per line.
-    async fn reservation(&mut self, id: &ReservationId) -> Result<Option<Stored>, LedgerError> {
+    async fn reservation(
+        &mut self,
+        id: &ReservationId,
+    ) -> Result<Option<StoredReservation>, LedgerError> {
         let rows = sqlx::query!(
             r#"SELECT r.app_id, r.environment, r.labels, r.reserved_at, r.settled_at,
                       l.meter_id AS "meter_id?", l.estimate AS "estimate?", l.actual
@@ -1524,12 +1630,23 @@ impl Ledger<'_> {
     }
 }
 
+/// The first of the request's meters, in id order, that isn't among `known`, the tenant's.
+fn first_unknown(request: &ReserveRequest, known: &[String]) -> Option<UnknownMeter> {
+    request
+        .quantities
+        .iter()
+        .find(|(meter, _)| !known.iter().any(|id| id == meter.as_str()))
+        .map(|(meter, _)| UnknownMeter {
+            meter: meter.clone(),
+        })
+}
+
 /// The answer to a reservation already made: the first grant again, if the request is the same
 /// in every way (its app, environment, labels, and estimates), else a conflict. A settled
 /// reservation still compares its estimates, and a retry naming an unknown meter is a conflict,
 /// not an unknown meter.
 fn replay(
-    existing: &Stored,
+    existing: &StoredReservation,
     grant: &Grant<Spend>,
     request: &ReserveRequest,
 ) -> Result<Reservation, ReserveError> {
@@ -1789,6 +1906,107 @@ async fn write_statement(
         statuses: row.statuses,
         limits: row.limits,
         spent: row.spent,
+    })
+}
+
+/// The write of spend already made, one statement: [`write_statement`] without the room it
+/// checks, with the reservation settled and its lines' actual quantities as it is made. Each CTE
+/// is the one of the same name there. It is a statement of its own so that a reservation's, the
+/// ledger's busiest, stays as it is.
+async fn record_statement(
+    conn: &mut PgConnection,
+    args: &WriteArgs<'_>,
+) -> Result<Recorded, sqlx::Error> {
+    let row = sqlx::query!(
+        r#"WITH current AS (
+             SELECT 1 FROM tenants WHERE id = $1 AND last_change = $17 FOR KEY SHARE
+           ), caller AS (
+             SELECT 1 FROM api_keys WHERE tenant_id = $1 AND hash = $2 FOR KEY SHARE
+           ), want AS (
+             SELECT budget_id, meter_id, amount::numeric AS amount
+             FROM unnest($8::text[], $9::text[], $10::text[]) AS c (budget_id, meter_id, amount)
+           ), plan AS (
+             SELECT p.budget_id, p.window_start, p.split, p.unanchored, n.amount
+             FROM unnest($11::text[], $12::bigint[], $13::text[], $14::bool[])
+                  AS p (budget_id, window_start, split, unanchored)
+             JOIN (SELECT budget_id, sum(amount) AS amount FROM want GROUP BY budget_id) n
+               USING (budget_id)
+             JOIN budgets b
+               ON b.tenant_id = $1 AND b.id = p.budget_id AND b.status <> 'archived'
+           ), made AS (
+             INSERT INTO reservations
+               (tenant_id, id, app_id, environment, labels, reserved_at, settled_at)
+             SELECT $1, $3, $4, $5, $6, $7, $7 FROM current, caller
+             ON CONFLICT (tenant_id, id) DO NOTHING
+             RETURNING id
+           ), to_anchor AS (
+             SELECT b.tenant_id, b.id, b.first_charged_at
+             FROM budgets b JOIN plan p ON b.tenant_id = $1 AND b.id = p.budget_id
+             WHERE p.unanchored AND EXISTS (SELECT 1 FROM made)
+             ORDER BY b.id COLLATE "C" FOR NO KEY UPDATE OF b
+           ), anchored AS (
+             UPDATE budgets b SET first_charged_at = $7
+             FROM to_anchor k
+             WHERE b.tenant_id = k.tenant_id AND b.id = k.id AND k.first_charged_at IS NULL
+             RETURNING b.id, b.first_charged_at
+           ), placed AS (
+             SELECT p.budget_id,
+                    coalesce(a.first_charged_at, k.first_charged_at, p.window_start)
+                      AS window_start,
+                    p.split, p.amount
+             FROM plan p
+             LEFT JOIN anchored a ON a.id = p.budget_id
+             LEFT JOIN to_anchor k ON k.id = p.budget_id
+           ), posted AS (
+             INSERT INTO spend AS s (tenant_id, budget_id, window_start, split, quantity)
+             SELECT $1, p.budget_id, p.window_start, p.split::jsonb, p.amount::bigint
+             FROM placed p, made
+             ORDER BY p.budget_id COLLATE "C", p.window_start, p.split::jsonb
+             ON CONFLICT (tenant_id, budget_id, window_start, split) DO UPDATE
+               SET quantity = s.quantity + excluded.quantity
+           ), lines AS (
+             INSERT INTO reservation_lines
+               (tenant_id, reservation_id, meter_id, estimate, actual)
+             SELECT $1, made.id, l.meter_id, l.quantity, l.quantity
+             FROM made, unnest($15::text[], $16::bigint[]) AS l (meter_id, quantity)
+           ), charged AS (
+             INSERT INTO charges
+               (tenant_id, reservation_id, meter_id, budget_id, window_start, split, amount)
+             SELECT $1, made.id, w.meter_id, w.budget_id, p.window_start, p.split::jsonb,
+                    w.amount::bigint
+             FROM made, want w JOIN placed p USING (budget_id)
+           )
+           SELECT (SELECT count(*) FROM caller) AS "callers!",
+                  (SELECT count(*) FROM made) AS "made!",
+                  ARRAY(SELECT budget_id FROM placed ORDER BY budget_id COLLATE "C")
+                    AS "budgets!",
+                  ARRAY(SELECT window_start FROM placed ORDER BY budget_id COLLATE "C")
+                    AS "windows!""#,
+        args.tenant,
+        args.key,
+        args.id,
+        args.app,
+        args.environment,
+        Json(args.labels) as _,
+        args.now,
+        &args.charge_budgets as &[&str],
+        &args.charge_meters as &[&str],
+        &args.charge_amounts as &[String],
+        &args.budgets as &[&str],
+        &args.windows,
+        &args.splits as &[String],
+        &args.unanchored,
+        &args.line_meters as &[&str],
+        &args.estimates,
+        args.last_change,
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(Recorded {
+        callers: row.callers,
+        made: row.made,
+        budgets: row.budgets,
+        windows: row.windows,
     })
 }
 

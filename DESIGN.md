@@ -559,6 +559,13 @@ for the next attempt. The one reservation path that still starts in an explicit 
 very first reservation on an unanchored budget, because Rust must verify the anchored window before
 committing (at most once per budget lifetime).
 
+`Ledger::record_spent` records spend that has already happened: it writes a reservation that is
+already settled, charging every budget that counts it even if the budget has no room or is frozen,
+because refusing can't undo the spend. It plans, locks, and re-plans exactly as a reservation does,
+but uses its own statement (always inside a transaction) so the reservation write stays as small as
+it is. Only Tidegate's own Rust code can call it (the GitHub App counting jobs that ran); no
+endpoint or MCP tool reaches it.
+
 A settlement takes two statements: authenticate the caller, then run a single auto-committed write
 statement updating the reservation, affected charges, and spend deltas. Charges whose amount didn't
 change and spend rows with a net-zero delta (for example, when actuals match estimates or two meters
@@ -703,7 +710,7 @@ Postgres schema and version table (created automatically). `migrate` applies it 
 and `serve` and `/ready` verify all sequences. Deployment tables may reference Tidegate tables via
 foreign keys, but deployment migrations must never alter Tidegate tables.
 
-There are 24 schema versions:
+There are 25 schema versions:
 
 - **Versions 1–4:** Migrated verbatim from the original TypeScript server (`schema_migrations`
   compatibility lets existing databases upgrade seamlessly): ledger and account tables (1–2),
@@ -765,6 +772,11 @@ There are 24 schema versions:
 - **Version 24:** The mailbox each email goes to (nullable `outbox.mailbox`), which the daily email
   caps count by. Rolling-compatible: pre-24 replicas leave it null, and the caps count those rows by
   recipient.
+- **Version 25:** `github_jobs.cancelled_at` (nullable) and `github_jobs.force_cancelled`
+  (`NOT NULL DEFAULT false`), which time a denied run's forced cancellation, and
+  `github_jobs.default_branch` (nullable), which tells whether another caller's reservation is the
+  job's. Rolling-compatible: pre-25 replicas ignore all three, and new ones keep writing the older
+  `cancelled` flag, which nothing else reads anymore.
 
 SQL queries are compile-time type-checked against the schema via sqlx macros using committed
 metadata in `.sqlx/` so builds don't need a live database. The sole exception is the spend report,
@@ -1501,7 +1513,8 @@ to who can use the organization commits.
 Tidegate meters GitHub Actions runner minutes and cancels workflow runs that exceed a budget using
 a GitHub App. Unlike the workflow step `attunehq/tidegate-action`, which is advisory and can be
 deleted in a pull request's workflow file, the GitHub App runs outside every repository, requires no
-workflow edits, and measures billable minutes by GitHub's clock.
+workflow edits, and measures billable minutes by GitHub's clock. Nothing a workflow or another
+spender key does is trusted to say how long a job ran or whether it stopped.
 
 - **App configuration & auth:** Configured via `GITHUB_APP_ID`, `GITHUB_APP_SLUG`,
   `GITHUB_APP_PRIVATE_KEY`, and `GITHUB_APP_WEBHOOK_SECRET` (all or none; see
@@ -1515,13 +1528,37 @@ workflow edits, and measures billable minutes by GitHub's clock.
   `github.actions-linux.minutes`), and labels `github.repository`, `github.workflow`, `github.job`,
   `github.actor`, `github.event`, and optional `github.branch` (each capped at 256 chars). Billable
   minutes are `max(1, ceil((completed - started) / 60s))`, or `0` if a job never started on a
-  runner. If both the App and the Action run on the same job, whichever reserves second receives
-  `ReservationConflict` and treats the job as already covered so it is counted once.
+  runner.
+- **Jobs reserved by someone else:** Any spender key can reserve a job's ID first or settle it at
+  any quantity, so the App reads what the ledger holds instead of assuming the job is covered. A
+  reservation counts toward the job (`counted_minutes`) only if it is in the connection's app and
+  environment, holds only the job's meter, and has the job's repository, workflow, job, actor,
+  event, and branch labels. Otherwise other budgets count it. Minutes a counting reservation leaves
+  out go under the App's own ID, `github-actions:{job_id}:{hash}`, where the hash covers the job ID
+  and the connection key's stored hash. No other key can predict that ID, so none can take it
+  first, and it stays the same across retries.
+- **Branches the action sees differently (`same_branch`):** The action labels a job with
+  `GITHUB_HEAD_REF` or else `GITHUB_REF_NAME`, and the App with the webhook's `head_branch`. They
+  differ for two kinds of event, so only for those does a reservation with another branch label
+  still count toward the job:
+  - `pull_request_review` and `pull_request_review_comment` jobs run on the pull request's merge
+    ref (`12/merge`), or on its base branch once it is merged. The webhook doesn't carry the base
+    branch, so the App accepts the repository's default branch, which it does carry. A review of a
+    pull request already merged into any other branch is counted by both, because telling its base
+    branch would take permission to read pull requests.
+  - `deployment` and `deployment_status` jobs have no ref when the deployment was created from a
+    commit SHA, so the action sends no branch.
 - **Connecting an installation (`crates/server/src/github_app.rs`):** Requires both `keys`
   capability in Tidegate and a linked GitHub account verified live via GitHub's API to be an active
   `admin` owner of the target GitHub org (or the user account itself). This prevents someone with
-  read-only repo access from hijacking a GitHub org's CI cancellation. Each installation connects to
-  at most one Tidegate organization; an organization can connect multiple installations.
+  read-only repo access from hijacking a GitHub org's CI cancellation. An active member who isn't an
+  owner gets `NotGitHubOwner` with the account's name. Anyone else gets the same
+  `InstallationNotFound` that a nonexistent installation returns, so the answer doesn't tell them
+  that the installation exists. Everyone gets it, owners included, while the installation is
+  suspended: GitHub issues no token for it, so the App can't check who owns an organization, and a
+  suspended installation on a person's own account would deliver nothing anyway. So does everyone
+  for an installation on a GitHub enterprise, which has no jobs of its own. Each installation
+  connects to at most one Tidegate organization; an organization can connect multiple installations.
 - **Dedicated API key & settings:** Connecting creates a dedicated `spender` API key (storing only
   the hash of discarded random bytes) bound to the chosen app and environment in the same
   transaction as `github_installations` (with history). The worker reserves and settles as that key
@@ -1535,9 +1572,11 @@ workflow edits, and measures billable minutes by GitHub's clock.
   2. `self-hosted` runners are skipped unless explicitly mapped above.
   3. Exact standard GitHub runner labels (`ubuntu-latest`, `ubuntu-24.04-arm`, `windows-2025`,
      `macos-15-xlarge`, etc.) map to their SKU meter (skipped in public repos unless enabled).
+     Labels compare without regard to case here and above, as GitHub compares them.
   4. All other labels (such as custom-named larger runners, whose sizes aren't in webhooks) are
      skipped as unpriced and surfaced on **Settings > GitHub** with 7-day job counts for mapping.
-     Larger runners are billed in public repos and always counted once mapped.
+     Larger runners are billed in public repos and always counted once mapped. A job that targets a
+     runner group without a label is skipped the same way but has no label to list or map.
 - **Duration estimates (`estimate` in `crates/domain/src/github_app.rs`):** Each job (identified by
   repo, workflow, and job name including matrix values) reserves the 90th percentile (nearest rank,
   second longest) of its last 10 finished runs stored in `github_durations` (updated on every
@@ -1548,23 +1587,43 @@ workflow edits, and measures billable minutes by GitHub's clock.
   (`401` on mismatch), merges facts idempotently into `github_jobs` and `github_runs` in one short
   transaction (incrementing row version on change), and returns `202` immediately without calling
   GitHub (staying well inside GitHub's 10-second webhook timeout). Unknown installations and other
-  events are ignored; `installation` `deleted` marks the connection uninstalled.
+  events are ignored; `installation` `deleted` marks the connection uninstalled. A job's name is
+  whatever its workflow says, so text that Postgres or Rust can't hold (null characters, unpaired
+  surrogates) is replaced with U+FFFD and names are cut to 256 characters rather than refusing the
+  delivery.
 - **Background worker (`crates/server/src/github_app.rs`, `next_step` in
   `crates/domain/src/github_app.rs`):** Runs every 2 seconds on every replica (plus immediate wake
   on local webhook receipt), claiming one due job via `FOR UPDATE SKIP LOCKED` (1-minute lease,
-  version-guarded writes) and advancing one state step:
+  version-guarded writes) and advancing one state step. A step can also be due at a later time:
   - **Plan:** Resolves meter, estimate (or actual minutes if already completed), and labels
     (fetching missing run metadata from GitHub if `workflow_run` hasn't arrived yet), persisting the
-    planned request before reserving so retries are idempotent. Skips unbillable/unmapped jobs.
-  - **Reserve:** Reserves using the connection's key. Denials schedule cancellation unless the job
-    already completed; conflicts mark the job covered; missing/unpriced meters skip with reason.
+    planned request before reserving so retries are idempotent. Skips unbillable/unmapped jobs. If
+    GitHub no longer has a completed job's run, plans it without the run's labels.
+  - **Reserve:** Reserves using the connection's key. On a conflict, marks the job covered if the
+    existing reservation counts at least the planned minutes; otherwise reserves the difference
+    under the App's own ID, so budgets decide on the job's whole estimate. Denials schedule
+    cancellation; missing/unpriced meters skip with reason. A job that completed before this step
+    goes straight to Count, since no budget can stop it.
   - **Cancel:** Cancels the workflow run via `POST .../actions/runs/{run}/cancel` (plain cancel so
-    `if: always()` cleanup steps still run; `409` treated as already finished). Because GitHub only
-    cancels whole runs, a job that starts before cancellation lands may still incur its first minute.
-  - **Settle:** Settles granted jobs once completed with actual billable minutes.
+    `if: always()` cleanup steps still run). GitHub returns `409` for a run it can't cancel as it
+    stands, usually one that is already over, so a `409` ends this step and leaves a job that is
+    still going to the forced cancellation. Because GitHub only cancels whole runs, a job that
+    starts before cancellation lands may still incur its first minute.
+  - **Force-cancel:** If the denied job hasn't completed 5 minutes after the Cancel step ended,
+    cancels the run via `POST .../actions/runs/{run}/force-cancel`, until GitHub accepts it once. A
+    `409` here is a failed attempt like any other, because the job hasn't completed as far as
+    Tidegate knows and no later step would stop it. A plain cancel re-evaluates `if` for running
+    jobs and leaves the ones that evaluate to true running; a forced one ignores `if`. Five minutes
+    is what GitHub itself allows cancelled work to clean up.
+  - **Count:** Counts every metered job's actual billable minutes once it completes, whether it was
+    granted, denied, or covered. Settles the reservation that counts toward the job if it is
+    unsettled, and puts any minutes it leaves out under the App's own ID, by settling that
+    reservation or by `Tenant::record_spent`, which charges budgets past their limits.
 
-  Failed steps retry with exponential backoff from 5 seconds to 5 minutes, giving up after 10
-  attempts with the error recorded on the row (`docs/operating.md`).
+  Failed steps retry with exponential backoff from 5 seconds to 5 minutes, giving up after 80
+  attempts (about 6 hours, the longest a hosted job runs) with the error recorded on the row
+  (`docs/operating.md`). A job's completion starts its attempts over. **Settings > GitHub** counts a
+  job as failed from its 10th failed attempt.
 
 - **Retention, access & disabled mode:** Completed job/run rows with no pending work are pruned
   after 7 days. Org purges delete all GitHub tables; person erasure touches none. `audit` reads
@@ -1727,6 +1786,19 @@ built over the shared API contract in `src/`.
 - **Atomic reservations:** Reservation writes commit all budget charges or none, enforced by
   `abort_unless` in auto-commit mode and explicit rollback in fallback transaction mode. No partial
   charge can commit.
+- **Limits hold for every caller:** Reservations never take a budget past its limit. Spend passes a
+  limit only through a settlement, a price change, a lowered limit, or `Ledger::record_spent`, which
+  only the GitHub App's worker calls and which no request can reach.
+- **Every completed GitHub job counted once:** A metered job whose completion Tidegate receives has
+  its billable minutes counted once in the connection's app and environment, whatever its outcome
+  and whoever reserved or settled it (more only if another key settled its reservation higher, which
+  is final like any settlement). Reservations that don't count toward the job
+  (`counted_minutes`) are separate spend. Every step is idempotent by reservation ID.
+- **The GitHub App's own reservation IDs stay inside the server:** No API response, web page, MCP
+  tool, history entry, or alert shows an ID from `own_reservation_id` to another caller's key or to
+  a member. Only an operator reading the database sees one. The worker takes a settled reservation
+  under such an ID as its own earlier work, and any spender key can settle a reservation whose ID it
+  knows, so a feature that lists reservations must leave these IDs out.
 - **No missed reservations on new budgets:** Every reservation either commits before a new budget's
   `FOR UPDATE` fence (and is backfilled by the budget's creation pass) or observes the updated
   `last_change` after the fence and re-plans with the new budget. Reservations and settlements
@@ -1832,7 +1904,9 @@ built over the shared API contract in `src/`.
   revocation via row deletion on an indexed lookup that already touches Postgres. The only JWT
   Tidegate creates is the short-lived RS256 token required by GitHub's App API.
 - **No automatic sweep for missed GitHub webhooks or workflow file reads:** Missed deliveries only
-  occur during extended downtime and can be redelivered from GitHub App settings. Estimating job
+  occur during extended downtime and can be redelivered from GitHub App settings. Until a missed
+  completion is redelivered, a granted job stays at its estimate and a denied job's minutes are
+  uncounted (its run is still force-cancelled, which needs no delivery). Estimating job
   duration from recent runs avoids requiring repository `contents` permission or parsing workflow
   YAML expressions.
 - **No OAuth scopes for MCP:** Agents inherit their user's exact role in one organization; narrower

@@ -6,7 +6,8 @@
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tidegate_domain::errors::{ConnectGitHubError, DisconnectGitHubError, SetGitHubSettingsError};
-use tidegate_domain::github_app::{Completion, JobFacts, Outcome, RunFacts, Skip};
+use tidegate_domain::github_app::{Completion, FAILING_TRIES, JobFacts, Outcome, RunFacts, Skip};
+use tidegate_domain::ids::EnvironmentId;
 use tidegate_domain::model::{
     ApiKey, GitHubAccount, GitHubAccountKind, GitHubConnection, GitHubSettings, UnpricedRunner,
 };
@@ -68,6 +69,7 @@ fn job(job: i64, name: &str, labels: &[&str]) -> JobFacts {
         workflow_name: "CI".to_owned(),
         name: name.to_owned(),
         branch: Some("main".to_owned()),
+        default_branch: Some("main".to_owned()),
         labels: labels.iter().map(|&label| label.to_owned()).collect(),
         completion: None,
     }
@@ -507,7 +509,8 @@ async fn a_lease_that_ran_out_is_another_replicas_to_take_and_the_first_write_is
 }
 
 #[tokio::test]
-async fn a_failed_step_is_due_again_when_it_says_and_a_given_up_one_counts_as_failed() {
+async fn a_failed_step_is_due_again_when_it_says_and_counts_as_failed_after_ten_tries_or_given_up()
+{
     let org = connected().await;
     let pool = &org.database.pool;
     rows::record_job(pool, &job(700, "test", &["ubuntu-latest"]), ts(0))
@@ -538,15 +541,35 @@ async fn a_failed_step_is_due_again_when_it_says_and_a_given_up_one_counts_as_fa
         .unwrap()
         .unwrap();
     assert_eq!(retried.tries, 1);
+    let failed = async || {
+        let listed = allowed(org.tenant().github_connections(&admin()).await);
+        listed[0].week.failed.get()
+    };
+    assert_eq!(failed().await, 0);
 
+    // Its tenth, and still due to be tried again.
+    sqlx::query("UPDATE github_jobs SET tries = $1 - 1")
+        .bind(FAILING_TRIES)
+        .execute(pool)
+        .await
+        .unwrap();
+    let message = "GitHub answered 502";
+    rows::fail(pool, &retried, message, Some(ts(9_000)), ts(5_001))
+        .await
+        .unwrap();
+    assert_eq!(failed().await, 1);
+
+    let last = rows::claim(pool, ts(9_000), "lease-c")
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
-        rows::fail(pool, &retried, "GitHub answered 502", None, ts(5_001))
+        rows::fail(pool, &last, message, None, ts(9_001))
             .await
             .unwrap()
     );
     assert_eq!(due_at(pool, 700).await, None);
-    let listed = allowed(org.tenant().github_connections(&admin()).await);
-    assert_eq!(listed[0].week.failed.get(), 1);
+    assert_eq!(failed().await, 1);
 }
 
 #[tokio::test]
@@ -572,6 +595,8 @@ async fn a_claims_context_is_its_connections_settings_key_run_and_recent_minutes
     let context = rows::context(pool, &claimed).await.unwrap().unwrap();
     assert_eq!(context.settings, GitHubSettings::default());
     assert_eq!(context.key, hash_of("github-key"));
+    assert_eq!(context.app, None);
+    assert_eq!(context.environment, EnvironmentId::production());
     assert_eq!(context.run, None);
     assert_eq!(context.recent, vec![6]);
 
