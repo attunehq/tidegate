@@ -36,7 +36,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # The image: the binary and the web app's build, as an unprivileged user, with no shell. Distroless
 # `cc` carries glibc and the system's certificate authorities, which the server trusts when it
 # calls Google's token endpoint.
-FROM gcr.io/distroless/cc-debian13@sha256:e8343d4a7da8bb210df0c3ea29de38bbadbba6c773bed0cd8bde506fca3a5c44
+FROM gcr.io/distroless/cc-debian13@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a
 
 # The repository the image is built from. GitHub's registry links the package to it, which is what
 # lets this repository's workflows publish it. A release's build adds its version and commit.
