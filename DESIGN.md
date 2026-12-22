@@ -316,17 +316,27 @@ authorization code flow with PKCE and exchanges the code directly with Google's 
 TLS using the client secret; per the OIDC spec for direct token endpoint responses, it validates
 issuer, audience, and expiry without re-verifying the JWT signature. Google must report a verified
 email. Sign-in also captures the hosted domain (`hd`, present for Google Workspace accounts and
-absent for consumer Gmail accounts) in `GoogleAccount` (`crates/domain/src/google.rs`); when `hd`
-matches the email's domain, Google is authoritative for that address. Tidegate matches returning
-Google users by `sub`, or on first sign-in by an email an admin previously added (linking that email
-to the Google account once). An email already linked to another Google account cannot be claimed by
-a second account. Display names refresh from the most recent sign-in provider.
+absent for consumer accounts) in `GoogleAccount` (`crates/domain/src/google.rs`).
+
+Tidegate matches returning Google users by `sub`, or on first sign-in by an email an admin
+previously added (linking that email to the Google account once). Matching by email requires an
+account that proves the person holds the address today. Google documents when it is authoritative
+for an email, and `google::is_authoritative` is that rule: the address ends in `@gmail.com`, or the
+account has an `hd`. The `hd` is the Workspace's primary domain, so it doesn't have to match the
+email's domain. A consumer Google account can also be registered with an address elsewhere, which
+Google verified once, when the account was created, and someone else may hold the address since. An
+account like that (`ProviderAccount::proves_email` is false) only signs in the person it's already
+linked to. Tidegate never matches it to a person by email and never creates a person from it under
+any policy. The refusal page explains which accounts work, and is the same whether or not Tidegate
+knows the email. An email already linked to another Google account cannot be claimed by a second
+account. Display names refresh from the most recent sign-in provider.
 
 Linked sign-in accounts live in `person_identities` (unique per `(provider, subject)` and at most
 one per `(person, provider)`). Google sign-ins also dual-write `people.google_subject` for rolling
 deploy compatibility with pre-schema-9 replicas, and backfill `person_identities` if a user is found
-only via `google_subject`. Matching by email is restricted to Google and only for people who have no
-linked identity yet, because only an authoritative provider may claim an unlinked email address.
+only via `google_subject`. Matching by email is restricted to Google accounts that prove their email
+and to people who have no linked identity yet, because only an authoritative provider may claim an
+unlinked email address.
 
 GitHub is an optional second provider (`crates/server/src/github.rs`, pure logic in
 `crates/domain/src/github.rs`), enabled by setting `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`
@@ -360,9 +370,11 @@ session cannot permanently attach an attacker's account. Starting a link stores 
 URL. The callback looks up and atomically deletes that row rather than trusting browser parameters,
 preventing replay or cross-user linking. Linking replaces any existing account for that provider,
 rejects accounts belonging to another person, and (for Google) rejects accounts whose email belongs
-to another person. Linking Google allows a user originally created via GitHub to sign in with Google
-as well. Email-based matching is safe only for Google behind an Internal OAuth consent screen or an
-explicit `hd` rule; GitHub is never matched by email.
+to another person. A signed-in person can link a Google account that doesn't prove its email, since
+Tidegate finds the account by `sub` from then on and linking never changes the person's email. The
+email a session records is therefore what the provider reported, and a policy that relies on it must
+check `google::is_authoritative` with the session's hosted domain. Linking Google allows a user
+originally created via GitHub to sign in with Google as well. GitHub is never matched by email.
 
 Sign-in admission rules are encapsulated in `SignInPolicy` (`crates/domain/src/policy.rs`), held in
 server state and evaluated synchronously without I/O. It controls:
@@ -370,7 +382,8 @@ server state and evaluated synchronously without I/O. It controls:
 - `admit`: whether a `ProviderAccount` (provider, subject, email, name, hosted domain) may sign in
   or link at all, returning a user-facing reason if rejected.
 - `Unmatched`: whether an unknown account is rejected as uninvited or creates a new person record
-  (valid for any provider, including GitHub).
+  (valid for any provider, including GitHub). Not asked for a Google account that doesn't prove its
+  email, which is always rejected.
 - Membership joining: whether `POST /members` creates an active membership immediately or rejects
   with `409 MembershipNeedsAcceptance` (`Joining::WhenAccepted`, worded via
   `SignInPolicy::add_member_refusal`) so the deployment can handle invitation acceptance through its
@@ -690,7 +703,7 @@ Postgres schema and version table (created automatically). `migrate` applies it 
 and `serve` and `/ready` verify all sequences. Deployment tables may reference Tidegate tables via
 foreign keys, but deployment migrations must never alter Tidegate tables.
 
-There are 23 schema versions:
+There are 24 schema versions:
 
 - **Versions 1–4:** Migrated verbatim from the original TypeScript server (`schema_migrations`
   compatibility lets existing databases upgrade seamlessly): ledger and account tables (1–2),
@@ -749,6 +762,9 @@ There are 23 schema versions:
   ignore the columns, post no access changes, and keep a channel's flags when they re-add or change
   it (choice rows outrank `no_budgets`). An addition set to `None` that Slack's callback brings to
   a pre-23 replica fails to decode there, and the admin adds the channel again.
+- **Version 24:** The mailbox each email goes to (nullable `outbox.mailbox`), which the daily email
+  caps count by. Rolling-compatible: pre-24 replicas leave it null, and the caps count those rows by
+  recipient.
 
 SQL queries are compile-time type-checked against the schema via sqlx macros using committed
 metadata in `.sqlx/` so builds don't need a live database. The sole exception is the spend report,
@@ -787,7 +803,7 @@ fails a later FK check or gets swept up on retry and is unreadable with all keys
 
 **Erasing a person** applies only to someone who belongs to no organization (rejecting active
 members so organizations never end up with anonymous members or admins). In a single transaction, it
-replaces their `people` row with valid, non-colliding placeholders (`crates/domain/src/ending.rs`):
+replaces their `people` row with non-colliding placeholders (`crates/domain/src/ending.rs`):
 name `"Deleted person"`, email `deleted-<sha256-of-id-hex>@deleted.invalid`, and `google_subject`
 `deleted:<id>`, ensuring no future sign-in or email link can match the row while preserving the row
 ID for historical audit references. It deletes their sessions, `person_identities`,
@@ -849,6 +865,9 @@ Key runtime behaviors:
   logs once. Headers and bearer tokens are never logged. Successful `/health` and `/ready` probes
   are suppressed (they previously accounted for 94% of log volume). Startup errors print plain-text
   `ERROR:` lines to stderr and exit `1`.
+- **Terminal output:** Names and emails come from users, so everything the CLI and the logger print
+  goes through `crates/server/src/printable.rs`, which escapes control characters and
+  text-direction marks. Command tables are built only from `table_row`, which escapes each value.
 - **TLS:** The container image bundles Amazon RDS CA certificates via `PGSSLROOTCERT`, enabling
   `sslmode=verify-full` against RDS out of the box.
 
@@ -1370,8 +1389,10 @@ to email (see [Model](#model)) and connected Slack channels (see [Slack](#slack)
   SHA-256, valid for 7 days) pointing to `{PUBLIC_ORIGIN}/confirm-alert-address?token=...`.
   Confirming via `POST /alert-address-confirmations` requires no session and isn't logged in
   history. Resending to the same pending address is rate-limited to once per minute; global daily
-  caps (5 per recipient across all orgs, 10 per org) reject excess changes with
+  caps (5 per mailbox across all orgs, 10 per org) reject excess changes with
   `429 TooManyConfirmations` without mutating state. Returns `409 MailOff` when email is disabled.
+  An address on file from before the email rule that breaks it counts as no address: the alert job
+  emails the admins instead and logs a warning, and the Alerts page shows none.
 - **Personal preference:** Controlled via the `leave` capability (excluding keys and stand-ins) in a
   single statement and excluded from organization history.
 - **Invitation emails (`crates/domain/src/rules/invitations.rs`,
@@ -1379,10 +1400,25 @@ to email (see [Model](#model)) and connected Slack channels (see [Slack](#slack)
   queues an invitation email (unless `"mail": false` is passed; custom deployments with acceptance
   flows use `Extension::mail_invitation` and optional `SignInPolicy::invitation_note`). Invitations
   carry no auth token, just `{PUBLIC_ORIGIN}/`, since joining requires signing in with an
-  authoritative account for that address. Daily caps (3 per recipient globally, 50 per inviter
+  authoritative account for that address. Someone added at a non-Gmail address is told it must
+  belong to a Google Workspace account. Daily caps (3 per mailbox globally, 50 per inviter
   across all orgs, tracked via `outbox.requested_by`) prevent spam without blocking team onboarding:
   past either cap, the member is still added with `mailed: false` so the UI prompts the admin to
   notify them directly. Erasing an inviter deletes their queued/sent invitations.
+- **Addresses and mailboxes:** An `Email` (`crates/domain/src/ids.rs`) is a plain lowercase ASCII
+  address: a dot-atom of at most 64 characters, `@`, and a dotted domain, with no display name,
+  brackets, quotes, or comments. The SMTP mailer parses the stored recipient as a bare address,
+  never as a mailbox with a name, so an email goes to exactly the address on file. One mailbox can
+  have many addresses, so the daily caps count by `Email::mailbox`, which drops a `+tag` everywhere
+  and, at Gmail, dots and the `googlemail.com` domain. `enqueue` stores it in `outbox.mailbox`, so
+  the rule exists only in Rust. The email itself still goes to the address as given. The published
+  schema's pattern leaves out the 64-character limit, which its description gives instead, because
+  many regular expression engines can't express it.
+- **Emails on file:** `Email` is the rule for an address someone gives now, including the 64
+  characters SMTP allows before the `@`. An email already on file may be older than the rule, so
+  people, sessions, and history are read with their emails as plain strings, and one old row can't
+  fail a list for everyone. Code that emails someone on file parses the address first and skips one
+  that isn't an `Email`.
 
 ## Slack
 
@@ -1652,8 +1688,9 @@ built over the shared API contract in `src/`.
   - `load.rs`, `load/`, `outside.rs`, `connection.rs`: load gate, the tokens it knows and the bodies
     it reads, calls to other services, and how much is read from a connection at a time.
   - `mail.rs`, `slack.rs`, `github_app.rs`, `retention.rs`: background workers/webhooks.
-  - `web.rs`, `system.rs`, `log.rs`, `assets/`: SPA static serving, guide/community redirects,
-    `/health`, `/ready`, `/openapi.json`, JSON logger, committed OpenAPI spec.
+  - `web.rs`, `system.rs`, `log.rs`, `printable.rs`, `assets/`: SPA static serving,
+    guide/community redirects, `/health`, `/ready`, `/openapi.json`, JSON logger, escaping for
+    terminal output, committed OpenAPI spec.
 - **`crates/tests/` (`tidegate-tests`):** Consolidated Rust test suite (`tests/it/` for `domain_*`,
   `store_*`, `server_*`; `tests/compile_fail/` for `Grant<C>` proof checks; `tests/data/` for test
   vectors and schema snapshots). Library crates set `test = false` so production and test builds
@@ -1738,8 +1775,8 @@ built over the shared API contract in `src/`.
 - **Live membership and identity uniqueness:** Roles and stand-in permissions are evaluated live on
   every call (with share locks on writes). Sessions and agent tokens carry no cached roles. Each
   `(provider, subject)` maps to at most one person and each `(person, provider)` has at most one
-  account (`person_identities`). Email matching is restricted to authoritative Google sign-ins for
-  unlinked users; GitHub is never matched by arbitrary email. Agent codes are single-use (`DELETE`
+  account (`person_identities`). Email matching is restricted to Google accounts that prove their
+  email (`ProviderAccount::proves_email`) and to unlinked users; GitHub is never matched by arbitrary email. Agent codes are single-use (`DELETE`
   on redeem), cascade on membership removal, and user disconnect queries scope by person ID.
 - **Organization and erasure integrity:** Organization creation and first-admin membership share one
   caller transaction. The community binary enforces single-org via `TenantId::default_organization`

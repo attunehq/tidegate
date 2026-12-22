@@ -22,6 +22,7 @@ pub mod mail;
 pub mod mcp;
 pub mod oauth;
 pub mod outside;
+pub mod printable;
 pub mod retention;
 pub mod shutdown;
 pub mod sign_in;

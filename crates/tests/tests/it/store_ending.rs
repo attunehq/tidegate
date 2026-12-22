@@ -65,7 +65,7 @@ fn google(subject: &str, email: &str) -> ProviderAccount {
         subject: subject.to_owned(),
         email: email.to_owned(),
         name: Some("Carol".to_owned()),
-        hosted_domain: None,
+        hosted_domain: Some("example.test".to_owned()),
     }
 }
 
@@ -860,7 +860,7 @@ async fn erasing_leaves_placeholders_that_no_sign_in_finds() {
         .await
         .unwrap();
     assert!(matches!(again, SignIn::NotInvited { .. }), "{again:?}");
-    assert_eq!(accounts.person_by_email(&email(CAROL)).await.unwrap(), None);
+    assert_eq!(accounts.person_by_email(CAROL).await.unwrap(), None);
     // The history holds the placeholder wherever it held her email, and the rest as it was.
     assert_eq!(
         recorded_emails(books.pool(), &carol).await,

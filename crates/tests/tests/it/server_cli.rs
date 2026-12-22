@@ -619,7 +619,7 @@ async fn shows_the_organization_with_its_admins_people_and_requests_this_month()
                 name: OrganizationName::parse("Beluga\tWhales").unwrap(),
                 purged_at: None,
             },
-            admins: vec![Email::parse("zoe@example.test").unwrap()],
+            admins: vec!["zoe@example.test".to_owned()],
             members: 2,
             requests_this_month: 3,
         }
@@ -632,6 +632,32 @@ async fn shows_the_organization_with_its_admins_people_and_requests_this_month()
          admins\tzoe@example.test\n\
          people\t2\n\
          requests this month (UTC)\t3\n"
+    );
+}
+
+#[tokio::test]
+async fn shows_what_the_database_holds_with_its_control_characters_escaped() {
+    let database = TestDatabase::new().await;
+    let config = database_config(&database);
+    let organization = the_organization();
+    make(&config, "Beluga\u{9b}2K\u{202e}", "zoe@example.test", now())
+        .await
+        .unwrap();
+    // An email from before the rule for one, which a new address would break.
+    sqlx::query("UPDATE people SET email = $1")
+        .bind("x\u{1b}[31m@a.b")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+
+    let shown = cli::show_organization(&config, &organization, now())
+        .await
+        .unwrap();
+
+    let table = cli::organization_table(&shown);
+    assert!(
+        table.contains("name\tBeluga\\u{9b}2K\\u{202e}\nadmins\tx\\u{1b}[31m@a.b\n"),
+        "{table:?}"
     );
 }
 
@@ -723,10 +749,41 @@ async fn sets_the_organizations_retention_and_counts_then_purges_what_it_no_long
 }
 
 #[tokio::test]
+async fn erases_a_person_whose_email_on_file_is_older_than_the_rule_and_all_it_was_sent() {
+    let database = TestDatabase::new().await;
+    let config = database_config(&database);
+    for statement in [
+        "INSERT INTO people (id, email, created_at) VALUES ('user_old', 'b\u{f6}@example.test', 0)",
+        "INSERT INTO outbox (recipient, subject, body, kind, created_at, due_at)
+         VALUES ('b\u{f6}@example.test', 's', 'b', 'invitation', 0, 0)",
+    ] {
+        sqlx::query(statement)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+    }
+    assert!(Email::parse("b\u{f6}@example.test").is_err());
+
+    let erased = cli::erase_person(&config, "B\u{d6}@example.test", true)
+        .await
+        .unwrap();
+
+    assert_eq!(erased.mail, 1);
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM people WHERE email LIKE 'b%')
+              + (SELECT count(*) FROM outbox)",
+    )
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
 async fn erases_a_person_only_once_confirmed_and_only_outside_the_organization() {
     let database = TestDatabase::new().await;
     let config = database_config(&database);
-    make(&config, "Attune", "zoe@example.test", now())
+    make(&config, "Attune\u{9b}2K", "zoe@example.test", now())
         .await
         .unwrap();
     // Someone the organization had, and removed: a person in no organization.
@@ -746,7 +803,7 @@ async fn erases_a_person_only_once_confirmed_and_only_outside_the_organization()
         .await
         .unwrap_err();
     assert!(
-        member.to_string().contains("Attune (org_default)"),
+        member.to_string().contains("Attune\\u{9b}2K (org_default)"),
         "{member}"
     );
     assert!(

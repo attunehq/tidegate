@@ -339,6 +339,14 @@ fn each_refusal_has_its_status_and_title() {
             403,
             "Not in Tidegate yet",
         ),
+        (
+            CallbackRefusal::EmailNotProven {
+                email: "ada@example.com".to_owned(),
+                github: false,
+            },
+            403,
+            "Google can&#39;t confirm your email",
+        ),
     ] {
         assert_eq!(refusal.status().as_u16(), status, "for {refusal:?}");
         let page = refusal.page();
@@ -348,6 +356,30 @@ fn each_refusal_has_its_status_and_title() {
             "for {refusal:?}: {page}"
         );
     }
+}
+
+#[test]
+fn someone_whose_email_google_cannot_confirm_is_told_which_accounts_can_sign_in() {
+    let page = |github| {
+        CallbackRefusal::EmailNotProven {
+            email: "<b>@example.com".to_owned(),
+            github,
+        }
+        .page()
+    };
+    let said = |last: &str| {
+        format!(
+            "\n      <p>Google can't confirm that <strong>&lt;b&gt;@example.com</strong> is yours, because this
+        isn't a Gmail or Google Workspace account. Sign in with a Gmail or Google Workspace account
+        that an admin has added to Tidegate, or ask an admin to add {last} in Settings → People.</p>\n"
+        )
+    };
+    assert!(page(false).contains(&said("yours")), "{}", page(false));
+    assert!(
+        page(true).contains(&said("your GitHub username")),
+        "{}",
+        page(true)
+    );
 }
 
 #[test]

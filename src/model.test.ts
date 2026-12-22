@@ -1,16 +1,66 @@
 import { Option, Schema } from "effect";
 import { describe, expect, it } from "vitest";
+import openapi from "../crates/server/assets/openapi.json" with { type: "json" };
+import emails from "./email-cases.json" with { type: "json" };
 import {
   BudgetDefinition,
   BudgetName,
   Change,
+  Email,
   MAX_LABELS,
+  Member,
   NewBudget,
   SpendQuery,
 } from "./model.ts";
 
 const hour = 60 * 60 * 1000;
 const october = Date.parse("2026-10-01T00:00Z");
+
+describe("Email", () => {
+  const isEmail = Schema.is(Email);
+  // The server publishes its rule in the API's description, which is generated from it.
+  const published = new RegExp(openapi.components.schemas.Email.pattern);
+
+  it.each(emails.addresses)("takes %j, as the server and its published pattern do", (address) => {
+    expect(isEmail(address)).toBe(true);
+    expect(published.test(address)).toBe(true);
+  });
+
+  it.each(emails.longLocals)("refuses %j, whose length the pattern leaves to words", (address) => {
+    expect(isEmail(address)).toBe(false);
+    expect(published.test(address)).toBe(true);
+  });
+
+  it.each(emails.others)("refuses %j, as the server and its published pattern do", (other) => {
+    expect(isEmail(other)).toBe(false);
+    expect(published.test(other)).toBe(false);
+  });
+
+  it("is at most 254 characters", () => {
+    const labels = "a.".repeat(125);
+    expect(isEmail(`a@${labels}co`)).toBe(true);
+    expect(isEmail(`aa@${labels}co`)).toBe(false);
+    expect(openapi.components.schemas.Email.maxLength).toBe(254);
+  });
+});
+
+describe("an email on file", () => {
+  // Recorded under an older rule than the one a new address keeps.
+  const email = "ü@example.com";
+
+  it("is read as it was recorded, in a list of people or the history", () => {
+    const member = { person: "user_1", email, name: null, role: "member" };
+    expect(Schema.decodeUnknownSync(Member)(member)).toEqual(member);
+    const change = {
+      _tag: "Deployment",
+      kind: "invitation.sent",
+      summary: "invited {subject}",
+      subject: email,
+      details: {},
+    };
+    expect(Schema.decodeUnknownSync(Change)(change)).toEqual(change);
+  });
+});
 
 describe("BudgetDefinition", () => {
   const budget = (fields: Record<string, unknown>) => ({

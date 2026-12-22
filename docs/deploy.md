@@ -44,7 +44,7 @@ sizing. See [DESIGN.md](../DESIGN.md#server) for the architecture behind it.
 | `erase-person [--yes] <email>`             | Manual, for user erasure requests      | Scrubs a user who is not in the organization: replaces their name, email, and Google account with placeholders, ends sessions, unlinks sign-in providers, and redacts their name/email from the organization's history. Rejects active members (naming the organization). Irreversible; dry-runs unless `--yes` is passed. Needs only `DATABASE_URL`.                                                                                                   |
 
 `serve` refuses to start (exiting non-zero) if the database schema is older than required (this
-build requires schema version 23). Always run `migrate` before rolling the Deployment. Every
+build requires schema version 24). Always run `migrate` before rolling the Deployment. Every
 migration keeps the schema backward-compatible with the immediately preceding release so old
 replicas can keep serving during a rolling update, with two historical exceptions (migrations 5
 and 6); see [Migration notes](#migration-notes) for upgrade details across schema versions.
@@ -119,6 +119,10 @@ lock wait) to accommodate large table rewrites.
   redirect URI `<PUBLIC_ORIGIN>/auth/callback`, and set `GOOGLE_CLIENT_ID` and
   `GOOGLE_CLIENT_SECRET`. The consent screen's audience controls who can attempt sign-in (Internal
   restricts to your Google Workspace; Tidegate still only admits emails added to an organization).
+  A person added by email, including `create-organization`'s first admin, signs in with a Gmail
+  account (`@gmail.com`) or a Google Workspace account for that address. A personal Google account
+  registered with any other address is refused, because Google verified the address only once and
+  can't confirm who holds it now. Add those people by GitHub username instead.
   To rotate the secret cleanly: add a new secret in Google Cloud, update `GOOGLE_CLIENT_SECRET`,
   restart replicas, then delete the old secret.
 - **GitHub sign-in (optional):** Create a GitHub OAuth App with callback URL
@@ -370,10 +374,10 @@ Rolling back across migration 6 is not supported, even briefly; fix forward or r
 (which loses all subsequent data). If an old replica did serve against schema 6, all counter
 columns must be rebuilt from source rows just as migration 6 initializes them. Starting with
 migration 6, every build sets its Postgres application name to `tidegate-<schema_version>`
-(`tidegate-6` through `tidegate-23`), allowing future breaking migrations to detect incompatible
+(`tidegate-6` through `tidegate-24`), allowing future breaking migrations to detect incompatible
 replicas. After migration 6 rolls out, deployments return to standard rolling updates.
 
-### Rolling migrations (7–23)
+### Rolling migrations (7–24)
 
 - **Migration 7:** adds three nullable columns to `sessions` (sign-in provider, verified email,
   and hosted domain), ignored by older replicas.
@@ -436,3 +440,44 @@ replicas. After migration 6 rolls out, deployments return to standard rolling up
   before adding channels with the new choices: if Slack's callback lands on an old replica, it
   drops the access-changes choice, and fails an addition set to no budget alerts (the admin adds
   the channel again).
+- **Migration 24:** adds a nullable mailbox column to the email outbox, which the daily limits on
+  invitation and confirmation emails count by. Old replicas leave it null, and those emails count by
+  their recipient. The build that needs schema 24 also has a stricter email rule; see below.
+
+### Emails on file (schema 24)
+
+Starting with schema 24, an email must be a plain lowercase ASCII address such as `ada@example.com`,
+with no display name, brackets, quotes, or accented characters, and at most 64 characters before
+the `@`. Earlier builds accepted some addresses that break this rule. They stay on file and still
+appear as recorded, including in History, but Tidegate doesn't send budget alerts to them. Run this
+query before upgrading to find any:
+
+```sql
+-- Emails on file that aren't plain addresses
+WITH on_file (kind, id, email) AS (
+  SELECT 'person', id, email FROM people
+  UNION ALL
+  SELECT 'alert address', tenant_id, address FROM alert_addresses
+)
+SELECT kind, id, email FROM on_file
+WHERE email NOT LIKE 'deleted-%@deleted.invalid' -- People erased with erase-person
+  AND (length(email) > 254
+    OR email !~ $rule$^(?=.{1,64}@)[a-z0-9!#$%&'*+/=?^_`{|}~-]+(\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$$rule$)
+ORDER BY kind, id;
+```
+
+It normally returns no rows. If it returns any:
+
+- **A person:** they keep their access, but get no budget alerts. To erase one, run `erase-person`
+  with the email as it is on file. Don't correct it first, because the command finds emails and
+  history entries about them by that address. Otherwise, correct it in a read-write `psql` session
+  with `UPDATE people SET email = '<email>' WHERE id = '<id>'`. If someone else already has the
+  corrected email, use a placeholder such as `unused-1@example.invalid`, then have an admin remove
+  the duplicate on **Settings > People**.
+- **An alert address:** Tidegate treats it as unset, so budget alerts go to the organization's
+  admins, and logs a warning each time. An admin can set a new address on **Settings > Alerts**.
+
+The same build stops accepting personal Google accounts registered with a non-Gmail address (see
+[OAuth & Slack setup](#oauth--slack-setup)). People who have already signed in with one keep their
+access. Someone who was added by email and hasn't signed in yet needs a Gmail or Google Workspace
+account for that address, or to be added by GitHub username.

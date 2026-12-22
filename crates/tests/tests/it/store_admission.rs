@@ -710,7 +710,7 @@ async fn an_operation_commits_its_writes_and_its_entries_with_the_history_in_seq
         Change::Deployment {
             kind: Kind::parse("access.shared").unwrap(),
             summary: Summary::parse("shared read access with {subject}").unwrap(),
-            subject: Some(Email::parse("ana@example.test").unwrap()),
+            subject: Some("ana@example.test".to_owned()),
             details: json!({}),
         }
     );
@@ -718,6 +718,41 @@ async fn an_operation_commits_its_writes_and_its_entries_with_the_history_in_seq
     assert_eq!(
         deployment.policy.admitted(),
         ["Define", "grant-access (Define)", "Define"]
+    );
+}
+
+#[tokio::test]
+async fn an_entrys_subject_reads_as_it_was_recorded_whatever_the_email_rule_is_now() {
+    let deployment = Deployment::new().await;
+    let tenant = deployment.tenant();
+    allowed(tenant.define_app(&admin(), &app("web")).await);
+    let noted: Called<Result<(), ()>> = tenant
+        .extend(&admin(), "invite", async |extension, _: &Grant<Define>| {
+            extension.note(entry(
+                "invitation.sent",
+                "invited {subject}",
+                Some("ana@example.test"),
+            )?);
+            Ok(Ok(()))
+        })
+        .await;
+    allowed(noted).unwrap();
+    // As an entry recorded before the rule for an email refused its kind.
+    sqlx::query(
+        r#"UPDATE changes SET change = jsonb_set(change, '{subject}', '"ü@example.test"')
+           WHERE change->>'_tag' = 'Deployment'"#,
+    )
+    .execute(deployment.pool())
+    .await
+    .unwrap();
+
+    let history = deployment.history().await;
+
+    assert_eq!(history[0].2, Change::AppDefined { app: app("web") });
+    assert!(
+        matches!(&history[1].2, Change::Deployment { subject: Some(subject), .. } if subject == "ü@example.test"),
+        "{:?}",
+        history[1].2
     );
 }
 

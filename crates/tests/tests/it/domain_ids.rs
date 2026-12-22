@@ -83,43 +83,55 @@ fn tenant_person_and_grant_ids_have_their_prefix_and_letters_or_digits() {
 }
 
 #[test]
-fn an_email_is_lower_case_with_one_at_and_a_dot_after_it() {
-    let local = "a".repeat(254 - "@b.co".len());
-    let longest = format!("{local}@b.co");
-    let too_long = format!("a{longest}");
+fn an_email_is_a_plain_ascii_address_in_lower_case() {
+    // The cases `src/model.test.ts` checks the TypeScript rule and the published pattern by.
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../src/email-cases.json")).unwrap();
+    let listed = |name: &str| -> Vec<String> {
+        cases[name]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|case| case.as_str().unwrap().to_owned())
+            .collect()
+    };
+    let good = listed("addresses");
+    let bad = [listed("longLocals"), listed("others")].concat();
+    assert!(good.len() > 5 && bad.len() > 20, "the cases are missing");
     check(
         Email::parse,
-        &["a@b.co", "a.b+c@d.e.f", "ü@b.co", longest.as_str()],
-        &[
-            "",
-            "A@b.co",
-            "a@B.co",
-            "a@b",
-            "a@@b.co",
-            "a@b@c.co",
-            "@b.co",
-            "a@.co",
-            "a@b.",
-            "a b@c.co",
-            too_long.as_str(),
-        ],
+        &good.iter().map(String::as_str).collect::<Vec<_>>(),
+        &bad.iter().map(String::as_str).collect::<Vec<_>>(),
     );
+
+    let longest = format!("a@{}co", "a.".repeat(125));
+    assert_eq!(longest.len(), 254);
+    let too_long = format!("a{longest}");
+    check(Email::parse, &[longest.as_str()], &[too_long.as_str()]);
+}
+
+#[test]
+fn an_emails_mailbox_drops_its_tag_and_gmails_dots() {
+    for (email, mailbox) in [
+        ("ada@example.test", "ada@example.test"),
+        ("ada+1@example.test", "ada@example.test"),
+        ("ada+1+2@example.test", "ada@example.test"),
+        // A dot tells mailboxes apart everywhere but Gmail.
+        ("a.da@example.test", "a.da@example.test"),
+        ("a.d.a+x.y@gmail.com", "ada@gmail.com"),
+        ("a.da@googlemail.com", "ada@gmail.com"),
+        ("a.da@mail.gmail.com", "a.da@mail.gmail.com"),
+        // Not an address, but still one mailbox to count.
+        ("+1@example.test", "@example.test"),
+    ] {
+        assert_eq!(Email::parse(email).unwrap().mailbox(), mailbox, "{email}");
+    }
 }
 
 #[test]
 fn whitespace_is_javascripts_class_spelled_out() {
     // JavaScript's \s includes U+FEFF and U+3000, and not U+0085 (NEL), unlike Rust's
     // char::is_whitespace; the rules are the TypeScript model's.
-    check(
-        Email::parse,
-        &["a\u{85}b@c.co"],
-        &[
-            "a\u{feff}b@c.co",
-            "a\u{3000}b@c.co",
-            "a\u{a0}b@c.co",
-            "a\tb@c.co",
-        ],
-    );
     check(
         OrganizationName::parse,
         &["\u{85}"],

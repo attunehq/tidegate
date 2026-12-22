@@ -19,7 +19,7 @@ use sqlx::{Connection, PgConnection, PgPool};
 use tidegate_domain::ending::{
     ERASED_NAME, PURGED_ORGANIZATION_NAME, erased_email, erased_subject,
 };
-use tidegate_domain::ids::{Email, PersonId, TenantId};
+use tidegate_domain::ids::{PersonId, TenantId};
 use tidegate_domain::model::Purged;
 use tidegate_domain::num::Timestamp;
 use tidegate_domain::rules::slack::escape;
@@ -414,7 +414,7 @@ pub enum Erasure {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Erased {
     /// The email they now have, which identifies no one.
-    pub email: Email,
+    pub email: String,
     /// How many sessions ended.
     pub sessions: u64,
     /// How many provider accounts they signed in with were unlinked from them.
@@ -482,7 +482,7 @@ async fn erase(connection: &mut PgConnection, person: &PersonId) -> Result<Erasu
          RETURNING was.email",
         person.as_str(),
         ERASED_NAME,
-        email.as_str(),
+        email,
         erased_subject(person),
     )
     .fetch_optional(&mut *transaction)
@@ -581,7 +581,7 @@ async fn rewrite_history(
     connection: &mut PgConnection,
     person: &PersonId,
     was: &str,
-    email: &Email,
+    email: &str,
 ) -> Result<u64, EndingError> {
     // A member added or removed: the membership the change describes.
     let memberships = sqlx::query!(
@@ -590,7 +590,7 @@ async fn rewrite_history(
              AND change->'member'->>'person' = $1
              AND change->'member'->>'email' IS DISTINCT FROM $2"#,
         person.as_str(),
-        email.as_str(),
+        email,
     )
     .execute(&mut *connection)
     .await
@@ -605,7 +605,7 @@ async fn rewrite_history(
              AND change->>'person' = $1
              AND change->>'email' IS DISTINCT FROM $2"#,
         person.as_str(),
-        email.as_str(),
+        email,
     )
     .execute(&mut *connection)
     .await
@@ -621,7 +621,7 @@ async fn rewrite_history(
              AND change->>'subject' = $1
              AND $1 <> $2"#,
         was,
-        email.as_str(),
+        email,
     )
     .execute(&mut *connection)
     .await

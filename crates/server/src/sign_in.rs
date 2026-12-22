@@ -226,6 +226,13 @@ async fn sign_in(state: &AppState, account: &ProviderAccount, back: &str) -> Res
                 },
             ),
         },
+        Ok(SignIn::EmailNotProven { email }) => refused(
+            state,
+            &CallbackRefusal::EmailNotProven {
+                email,
+                github: state.github.is_some(),
+            },
+        ),
         Ok(SignIn::EmailHeld { email }) => refused(state, &CallbackRefusal::EmailHeld { email }),
         Ok(SignIn::NotAdmitted { reason }) => {
             refused(state, &CallbackRefusal::NotAdmitted { reason })

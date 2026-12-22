@@ -322,43 +322,96 @@ checked_string! {
     schema: ObjectBuilder::new().pattern(Some("^grant_[A-Za-z0-9]+$")).max_length(Some(64))
 }
 
-/// Whether a character may appear in either part of an email address: not whitespace (as
-/// JavaScript's `\s` has it), not an ASCII capital, and not `@`.
-fn is_email_char(c: char) -> bool {
-    !is_js_whitespace(c) && !c.is_ascii_uppercase() && c != '@'
+/// The form of an email address as a pattern, which `check_email` keeps and `src/model.ts`
+/// repeats: a dot-atom, `@`, and a domain of letter-digit-hyphen labels with at least one dot. The
+/// schema says the most characters before the `@` in words: a pattern takes a lookahead for it,
+/// which the regular expressions of Go and others that read the schema lack.
+const EMAIL_PATTERN: &str = concat!(
+    r"^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*",
+    r"@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+);
+
+/// The most characters an email address may hold, as SMTP bounds a path (RFC 5321).
+const MAX_EMAIL_LENGTH: usize = 254;
+
+/// The most characters an email address may hold before its `@`, as SMTP bounds a local part (RFC
+/// 5321): mail servers and the mailer refuse a longer one.
+const MAX_LOCAL_LENGTH: usize = 64;
+
+/// Whether `c` may appear in the local part of an email address between its dots: RFC 5322's
+/// `atext`, without its capitals.
+fn is_atom_char(c: char) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || "!#$%&'*+/=?^_`{|}~-".contains(c)
+}
+
+/// Whether `label` is one label of a host name: 1 to 63 lower-case letters, digits, and hyphens,
+/// with no hyphen at either end.
+fn is_host_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 fn check_email(value: &str) -> Result<(), InvalidValue> {
-    // `^[^\sA-Z@]+@[^\sA-Z@]+\.[^\sA-Z@]+$`: one `@`, with a dot after it that has a character
-    // on each side, and no whitespace or capitals anywhere.
     let valid = value.split_once('@').is_some_and(|(local, domain)| {
-        let dot_inside = domain
-            .char_indices()
-            .any(|(at, c)| c == '.' && at > 0 && at + 1 < domain.len());
-        !local.is_empty()
-            && local.chars().all(is_email_char)
-            && domain.chars().all(is_email_char)
-            && dot_inside
-    }) && length(value) <= 254;
+        local
+            .split('.')
+            .all(|atom| !atom.is_empty() && atom.chars().all(is_atom_char))
+            && length(local) <= MAX_LOCAL_LENGTH
+            && domain.contains('.')
+            && domain.split('.').all(is_host_label)
+    }) && length(value) <= MAX_EMAIL_LENGTH;
     if valid {
         Ok(())
     } else {
         Err(InvalidValue::new(format!(
-            "{} is not an email address: use one in lower case, such as ada@example.com, at most 254 characters",
+            "{} is not an email address: use one in lower case, such as ada@example.com, with no \
+             name or brackets around it, at most {MAX_EMAIL_LENGTH} characters, and at most \
+             {MAX_LOCAL_LENGTH} before the @",
             quote(value)
         )))
     }
 }
 
 checked_string! {
-    /// An email address, in lower case, as people are added by and Google names them. Only its
-    /// shape is checked: Google says whether a person holds it, when they sign in.
+    /// An email address, in lower case, as people are added by and Google names them: the plain
+    /// ASCII address alone, with no name, brackets, quotes, or comments, so what is stored,
+    /// shown, and mailed is one and the same. Only its form is checked: Google says whether a
+    /// person holds it, when they sign in.
+    ///
+    /// It is the rule for an address someone gives now. One already on file, which may be older
+    /// than the rule, is read as a string, so it can't keep the rows around it from being read,
+    /// and is parsed only to mail it.
     Email,
     expecting: "an email address in lower case",
     check: check_email,
     schema: ObjectBuilder::new()
-        .pattern(Some(r"^[^\sA-Z@]+@[^\sA-Z@]+\.[^\sA-Z@]+$"))
-        .max_length(Some(254))
+        .description(Some(format!(
+            "An email address in lower case, such as ada@example.com, with at most \
+             {MAX_LOCAL_LENGTH} characters before the @."
+        )))
+        .pattern(Some(EMAIL_PATTERN))
+        .max_length(Some(MAX_EMAIL_LENGTH))
+}
+
+impl Email {
+    /// The mailbox the address delivers to, as far as Tidegate can tell, for counting what one
+    /// mailbox is sent under all its names: the address without a tag (`ada+x@` is `ada@`), and,
+    /// at Gmail, without its dots and under one domain (`a.da@googlemail.com` is
+    /// `ada@gmail.com`). Never an address to mail or to find a person by: it need not be an
+    /// address at all, and at a host with other rules it may be another person's.
+    pub fn mailbox(&self) -> String {
+        // The rule every address keeps gives it one `@`.
+        let (local, domain) = self.0.split_once('@').unwrap_or((&self.0, ""));
+        let untagged = local.split_once('+').map_or(local, |(name, _)| name);
+        match domain {
+            "gmail.com" | "googlemail.com" => format!("{}@gmail.com", untagged.replace('.', "")),
+            _ => format!("{untagged}@{domain}"),
+        }
+    }
 }
 
 fn check_github_login(value: &str) -> Result<(), InvalidValue> {

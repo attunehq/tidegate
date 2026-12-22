@@ -55,10 +55,10 @@ pub const CONFIRMATION_RESEND_MS: i64 = 60_000;
 /// The span over which confirmations are counted against the caps below: a day.
 pub const CONFIRMATION_CAP_MS: i64 = DAY_MS;
 
-/// How many confirmations may be mailed to one address in a day, from every organization
-/// together. Changing an organization's address mails at once, so without this, organizations
-/// could be made to mail one address over and over by switching it back and forth.
-pub const CONFIRMATIONS_PER_ADDRESS: i64 = 5;
+/// How many confirmations may be mailed to one mailbox ([`Email::mailbox`]) in a day, from every
+/// organization together. Changing an organization's address mails at once, so without this,
+/// organizations could be made to mail one mailbox over and over by switching it back and forth.
+pub const CONFIRMATIONS_PER_MAILBOX: i64 = 5;
 
 /// How many confirmations one organization may mail in a day, to any addresses: enough for an
 /// admin's typos, too few to make Tidegate a relay.

@@ -1,5 +1,5 @@
 //! Invitation mail in the store (DESIGN.md, "Alerts", and "Deliberate absences"): adding a person
-//! mails them, once, within the day's caps on their address and on the admin who added them,
+//! mails them, once, within the day's caps on their mailbox and on the admin who added them,
 //! and erasing an admin deletes the invitations that name them.
 
 use serde_json::json;
@@ -140,7 +140,28 @@ async fn adding_a_person_mails_them_once_naming_the_admin_and_the_organization()
 }
 
 #[tokio::test]
-async fn an_address_gets_three_invitations_a_day_from_every_organization_and_more_are_added_unmailed()
+async fn an_admin_whose_email_on_file_is_no_longer_one_it_would_take_can_still_add_people() {
+    let org = Org::new(october() + 9 * HOUR).await;
+    let pool = &org.database.pool;
+    sqlx::query("UPDATE people SET email = 'ü@example.test' WHERE id = 'user_admin'")
+        .execute(pool)
+        .await
+        .unwrap();
+
+    assert!(add(&org, &org.id, "sam@example.test", true).await.mailed);
+
+    let body: String = sqlx::query_scalar("SELECT body FROM outbox")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(
+        body.starts_with("Ada Admin (ü@example.test) added sam@example.test"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_mailbox_gets_three_invitations_a_day_from_every_organization_and_more_are_added_unmailed()
  {
     let org = Org::new(october() + 9 * HOUR).await;
     let pool = &org.database.pool;
@@ -169,6 +190,46 @@ async fn an_address_gets_three_invitations_a_day_from_every_organization_and_mor
             .await
             .mailed
     );
+}
+
+#[tokio::test]
+async fn an_address_counts_every_invitation_to_its_mailbox_whatever_name_it_was_given() {
+    let org = Org::new(october() + 9 * HOUR).await;
+    let mut mailed = Vec::new();
+    for address in [
+        "sam@example.test",
+        "sam+1@example.test",
+        "sam+2@example.test",
+        "sam+3@example.test",
+        // A dot is part of the name anywhere but at Gmail, so this is someone else.
+        "s.am@example.test",
+        "ada.l@gmail.com",
+        "a.dal@gmail.com",
+        "adal+x@googlemail.com",
+        "adal@gmail.com",
+    ] {
+        if add(&org, &org.id, address, true).await.mailed {
+            mailed.push(address);
+        }
+    }
+
+    let expected = [
+        "sam@example.test",
+        "sam+1@example.test",
+        "sam+2@example.test",
+        "s.am@example.test",
+        "ada.l@gmail.com",
+        "a.dal@gmail.com",
+        "adal+x@googlemail.com",
+    ];
+    assert_eq!(mailed, expected);
+    // Each went to the address as given, not to the mailbox it was counted by.
+    let recipients: Vec<String> = invitations(&org.database.pool)
+        .await
+        .into_iter()
+        .map(|(recipient, _, _)| recipient)
+        .collect();
+    assert_eq!(recipients, expected);
 }
 
 #[tokio::test]

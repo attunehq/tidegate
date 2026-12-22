@@ -173,7 +173,7 @@ impl Hub {
             subject: format!("google-{email}"),
             email: email.to_owned(),
             name: None,
-            hosted_domain: None,
+            hosted_domain: Some("example.test".to_owned()),
         };
         match self
             .state
@@ -185,6 +185,7 @@ impl Hub {
             SignIn::SignedIn { token, .. } => token.expose().to_owned(),
             refused @ (SignIn::NotInvited { .. }
             | SignIn::EmailHeld { .. }
+            | SignIn::EmailNotProven { .. }
             | SignIn::NotAdmitted { .. }) => panic!("not let in: {refused:?}"),
         }
     }

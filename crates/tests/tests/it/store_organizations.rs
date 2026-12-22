@@ -154,12 +154,12 @@ async fn finds_an_organizations_admins_by_email_and_counts_everyone_in_it() {
         [
             Person {
                 id: person_id(&database, "ada@example.test").await,
-                email: email("ada@example.test"),
+                email: "ada@example.test".to_owned(),
                 name: None,
             },
             Person {
                 id: person_id(&database, "zoe@example.test").await,
-                email: email("zoe@example.test"),
+                email: "zoe@example.test".to_owned(),
                 name: None,
             },
         ]
@@ -219,16 +219,13 @@ async fn finds_a_person_by_their_id_or_their_email() {
     let accounts = Accounts::new(database.pool.clone(), Clock::system());
     let ada = Person {
         id: person_id(&database, "ada@example.test").await,
-        email: email("ada@example.test"),
+        email: "ada@example.test".to_owned(),
         name: None,
     };
 
     assert_eq!(accounts.person(&ada.id).await.unwrap(), Some(ada.clone()));
     assert_eq!(
-        accounts
-            .person_by_email(&email("ada@example.test"))
-            .await
-            .unwrap(),
+        accounts.person_by_email("ada@example.test").await.unwrap(),
         Some(ada)
     );
     assert_eq!(
@@ -239,10 +236,7 @@ async fn finds_a_person_by_their_id_or_their_email() {
         None
     );
     assert_eq!(
-        accounts
-            .person_by_email(&email("bob@example.test"))
-            .await
-            .unwrap(),
+        accounts.person_by_email("bob@example.test").await.unwrap(),
         None
     );
 }

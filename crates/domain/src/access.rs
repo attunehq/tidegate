@@ -243,7 +243,9 @@ pub enum SignedIn {
         created_at: Timestamp,
         /// The provider that signed them in, if the session recorded one this build knows.
         provider: Option<SignInProvider>,
-        /// The email the provider vouched for then, if the session recorded it.
+        /// The email the provider reported then, if the session recorded it. For Google it is
+        /// the person's only where [`is_authoritative`](crate::google::is_authoritative) says
+        /// so.
         email: Option<String>,
         /// The domain whose owner manages the account, as the provider named it then (Google's
         /// `hd`), if it named one and the session recorded it.

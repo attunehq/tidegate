@@ -121,10 +121,22 @@ pub struct GoogleAccount {
     pub name: Option<String>,
     /// The account's hosted domain (`hd`), in lower case: the Google Workspace domain the account
     /// belongs to, which Google names only for a Workspace account, so it is `None` for a
-    /// consumer account such as a Gmail address. Where it is the email's own domain, Google is
-    /// authoritative for the email: the domain's administrator manages the account. Sign-in
-    /// doesn't use it; it is here for a policy that judges who may sign in by it.
+    /// consumer account, whatever its email. Naming one makes Google authoritative for the email
+    /// ([`is_authoritative`]). It is the Workspace's primary domain, so the email may be at
+    /// another domain the same Workspace holds.
     pub hosted_domain: Option<String>,
+}
+
+/// Whether Google is authoritative for the `email` it verified on an account with this
+/// `hosted_domain`: whether the account is proof that its holder holds the address today. It is
+/// for a Gmail address, which is Google's own, and for a Workspace account, whose administrator
+/// manages it. A consumer account may also have an address elsewhere, which Google checked once,
+/// when it was added; whoever has the address since is not asked.
+///
+/// The rule is Google's, as its guide to verifying an ID token gives it:
+/// <https://developers.google.com/identity/gsi/web/guides/verify-google-id-token>.
+pub fn is_authoritative(email: &str, hosted_domain: Option<&str>) -> bool {
+    email.ends_with("@gmail.com") || hosted_domain.is_some_and(|domain| !domain.is_empty())
 }
 
 /// Why the provider's answer couldn't be used. Its `Display` is the reason the log records
