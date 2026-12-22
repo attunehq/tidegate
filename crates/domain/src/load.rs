@@ -81,8 +81,8 @@ pub enum Lane {
 /// address, and the GitHub App's webhook. `None` for everything else, which passes untouched:
 /// liveness and readiness, the OpenAPI document, the features the deployment offers, the web app's
 /// files, the guide's old addresses, OAuth's metadata and preflights, and starting a sign-in, none
-/// of which reads the database (`/ready` does, but must answer while the replica is busy, so
-/// the load balancer keeps it in rotation).
+/// of which reads the database (`/ready` does, one check at a time, but must answer while the
+/// replica is busy, so the load balancer keeps it in rotation).
 pub fn lane(method: &Method, path: &str, mcp_name: Option<&str>) -> Option<Lane> {
     let post = method == Method::POST;
     if let Some(rest) = path.strip_prefix("/tenants/") {

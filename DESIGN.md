@@ -829,8 +829,11 @@ Key runtime behaviors:
   `frame-ancestors 'none'` and `X-Frame-Options` to protect OAuth consent.
 - **Health checks & schema gating:** `/health` returns `204` without touching Postgres (liveness).
   `/ready` returns `200` only when Postgres is reachable and all required schema versions (Tidegate
-  and deployment extensions) are applied, returning `503` once shutdown starts (readiness). `serve`
-  refuses to start against an outdated schema; `migrate` runs as a pre-deploy step.
+  and deployment extensions) are applied, returning `503` once shutdown starts (readiness). `/ready`
+  is public and bypasses the load gate, so each replica runs one readiness check at a time and
+  reuses its result for one second. Any number of probes takes at most one pool connection, and the
+  start of shutdown overrides a result still in use. `serve` refuses to start against an outdated
+  schema; `migrate` runs as a pre-deploy step.
 - **Background tasks:** Every replica runs the reconciliation loop (every 2 s), alert evaluator
   (every 1 min when email or Slack is enabled), email and Slack outbox senders (every 5 s when
   enabled), hourly outbox/GitHub cleaners, and hourly retention purge (first run 5 minutes after

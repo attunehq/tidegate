@@ -2,6 +2,7 @@
 //! document.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
@@ -37,6 +38,8 @@ use tidegate_domain::num::{GitHubId, SafeInt, Timestamp};
 use tidegate_domain::paths::GUIDE;
 use tidegate_store::ledger;
 use tidegate_store::migrations::{MigrationError, TIDEGATE};
+use tokio::sync::Mutex;
+use tokio::time::{Instant, timeout_at};
 use utoipa::ToSchema;
 use utoipa::openapi::external_docs::ExternalDocsBuilder;
 use utoipa::openapi::path::{
@@ -57,6 +60,7 @@ use crate::api::{account, tenant};
 use crate::deployment::Routes;
 use crate::http::error::ApiError;
 use crate::http::extract::Payload;
+use crate::load::now;
 use crate::log::ErrorCause;
 
 /// `GET /health`: the process is up. 204, without touching the database.
@@ -103,39 +107,92 @@ pub async fn confirm_alert_address(
     }
 }
 
+/// How long a readiness check's result answers `/ready` for. Every probe within it shares one
+/// check, so however often `/ready` is asked it takes one connection from the calls that need
+/// them; a probe asks every few seconds, so it always gets a new one.
+const CHECKED_FOR: Duration = Duration::from_secs(1);
+
+/// The replica's readiness checks: one at a time, each answering every probe that waited for it.
+#[derive(Debug, Default)]
+pub struct Readiness {
+    /// The last check's result and when it was in. Held while a check runs, so that others wait
+    /// for its result; if the probe running it goes away, the next runs its own.
+    last: Mutex<Option<(Instant, Result<(), NotReady>)>>,
+}
+
+/// Why the database isn't ready for the server.
+#[derive(Clone, Debug)]
+struct NotReady {
+    /// What `/ready` answers.
+    body: String,
+    /// What the request log says.
+    cause: String,
+}
+
+impl Readiness {
+    /// Whether the database is ready, by a check that ended within [`CHECKED_FOR`], or by one of
+    /// its own, all within `DATABASE_TIMEOUT_MS`.
+    async fn check(&self, state: &AppState) -> Result<(), NotReady> {
+        let deadline = now() + state.database_timeout;
+        let too_late = || NotReady {
+            body: "no database".to_owned(),
+            cause: format!(
+                "readiness: Postgres did not answer within {} ms",
+                state.database_timeout.as_millis()
+            ),
+        };
+        let mut last = timeout_at(deadline, self.last.lock())
+            .await
+            .map_err(|_elapsed| too_late())?;
+        if let Some((at, result)) = &*last
+            && now().saturating_duration_since(*at) < CHECKED_FOR
+        {
+            return result.clone();
+        }
+        let result = match timeout_at(deadline, schemas_ready(state)).await {
+            // A newer schema is ready too: migrations leave the schema usable by the build before
+            // them, save the two docs/deploy.md names.
+            Ok(Ok(None)) => Ok(()),
+            Ok(Ok(Some(old))) => Err(NotReady {
+                body: old.clone(),
+                cause: old,
+            }),
+            Ok(Err(error)) => Err(NotReady {
+                body: "no database".to_owned(),
+                cause: format!(
+                    "readiness: Postgres did not answer: {}",
+                    ErrorCause::of(&error).0
+                ),
+            }),
+            Err(_elapsed) => Err(too_late()),
+        };
+        *last = Some((now(), result.clone()));
+        result
+    }
+}
+
 /// `GET /ready`: the database answers within `DATABASE_TIMEOUT_MS`, each of its schemas (Tidegate's,
 /// then the deployment's) is new enough, and the server isn't draining. 200 or 503, in plain
 /// text saying which. A 503 for the database carries its cause to the request log; one for
 /// draining is the server working as it should.
 pub async fn ready(State(state): State<AppState>) -> Response {
+    let stopping = || text(StatusCode::SERVICE_UNAVAILABLE, "stopping".to_owned());
     if state.draining.is_draining() {
-        return text(StatusCode::SERVICE_UNAVAILABLE, "stopping".to_owned());
+        return stopping();
     }
-    let checked = tokio::time::timeout(state.database_timeout, schemas_ready(&state)).await;
-    let refusal = match checked {
-        // A newer schema is ready too: migrations leave the schema usable by the build before
-        // them, save the two docs/deploy.md names.
-        Ok(Ok(None)) => return text(StatusCode::OK, "ready".to_owned()),
-        Ok(Ok(Some(old))) => (old.clone(), old),
-        Ok(Err(error)) => (
-            "no database".to_owned(),
-            format!(
-                "readiness: Postgres did not answer: {}",
-                ErrorCause::of(&error).0
-            ),
-        ),
-        Err(_elapsed) => (
-            "no database".to_owned(),
-            format!(
-                "readiness: Postgres did not answer within {} ms",
-                state.database_timeout.as_millis()
-            ),
-        ),
-    };
-    let (body, cause) = refusal;
-    let mut response = text(StatusCode::SERVICE_UNAVAILABLE, body);
-    response.extensions_mut().insert(ErrorCause(cause));
-    response
+    let checked = state.readiness.check(&state).await;
+    // Draining may have started while the check ran.
+    if state.draining.is_draining() {
+        return stopping();
+    }
+    match checked {
+        Ok(()) => text(StatusCode::OK, "ready".to_owned()),
+        Err(NotReady { body, cause }) => {
+            let mut response = text(StatusCode::SERVICE_UNAVAILABLE, body);
+            response.extensions_mut().insert(ErrorCause(cause));
+            response
+        }
+    }
 }
 
 /// `None` when every schema `/ready` checks is at least the version this server needs, else

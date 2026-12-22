@@ -189,7 +189,9 @@ the stub origin (used by automated tests; the local dev identity stub does not i
 - **Liveness:** `GET /health` returns `204` whenever the HTTP server is running and does not query
   Postgres, so database outages never trigger crash loops.
 - **Readiness:** `GET /ready` returns `200` when Postgres is reachable and on the expected schema
-  version, and `503` otherwise (including as soon as graceful shutdown begins).
+  version, and `503` otherwise (including as soon as graceful shutdown begins). Each replica checks
+  Postgres at most once a second, however often it is probed, so a recovery can take an extra second
+  to show.
 - **Startup:** the server validates the schema before binding its listener, typically becoming
   ready within 1–2 seconds.
 

@@ -64,6 +64,7 @@ use crate::log::{Log, duration_ms, fields};
 use crate::mail::Mailer;
 use crate::outside::Outside;
 use crate::shutdown::{Draining, Stopping};
+use crate::system::Readiness;
 use crate::web::WebApp;
 
 /// Everything a handler may use. Cheap to clone: axum clones it for each request.
@@ -102,6 +103,8 @@ pub struct AppState {
     pub sign_in_policy: Arc<dyn SignInPolicy>,
     /// Whether the server is shutting down, so `/ready` turns away new traffic.
     pub draining: Draining,
+    /// The replica's readiness checks, which every probe of `/ready` at once shares.
+    pub readiness: Arc<Readiness>,
     /// The web app's build, if this server serves it.
     pub web: Option<Arc<WebApp>>,
     /// Where request and lifecycle lines go: stdout, unless a test reads them.
@@ -147,6 +150,7 @@ impl AppState {
             http,
             sign_in_policy: Arc::new(Closed),
             draining: Draining::default(),
+            readiness: Arc::default(),
             web: web.map(Arc::new),
             log: Log::stdout(),
             mail: None,
