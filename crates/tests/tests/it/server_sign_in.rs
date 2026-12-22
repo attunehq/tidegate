@@ -22,6 +22,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::json;
 use tidegate_domain::credentials::{new_organization_id, pkce_challenge};
+use tidegate_domain::github::GitHubProvider;
 use tidegate_domain::google::IdentityProvider;
 use tidegate_domain::ids::{Email, OrganizationName, PersonId, TenantId};
 use tidegate_domain::model::{AccountOrganization, NewMember, PersonRole, SignInProvider};
@@ -227,7 +228,7 @@ impl Fixture {
             subject: subject.to_owned(),
             email: email.to_owned(),
             name: None,
-            hosted_domain: None,
+            hosted_domain: Some("example.test".to_owned()),
         };
         match self
             .state
@@ -239,6 +240,7 @@ impl Fixture {
             SignIn::SignedIn { token, .. } => token.expose().to_owned(),
             refused @ (SignIn::NotInvited { .. }
             | SignIn::EmailHeld { .. }
+            | SignIn::EmailNotProven { .. }
             | SignIn::NotAdmitted { .. }) => panic!("should have been let in: {refused:?}"),
         }
     }
@@ -377,12 +379,13 @@ fn assert_refused(page: &Answer, status: u16, title: &str) {
     );
 }
 
+/// Ada's Google Workspace account.
 fn ada(email: &str) -> Choice {
     Choice {
         subject: "google-ada",
         email: email.to_owned(),
         name: Some("Ada Lovelace"),
-        hosted_domain: None,
+        hosted_domain: Some("example.test"),
     }
 }
 
@@ -474,7 +477,7 @@ async fn turns_away_someone_no_organization_added() {
                 subject: "google-stranger",
                 email: "stranger@example.test".to_owned(),
                 name: None,
-                hosted_domain: None,
+                hosted_domain: Some("example.test"),
             },
             "/keys",
         )
@@ -491,6 +494,38 @@ async fn turns_away_someone_no_organization_added() {
         .await
         .unwrap();
     assert_eq!(sessions, 0);
+}
+
+#[tokio::test]
+async fn says_the_same_of_an_email_google_cannot_confirm_whether_or_not_someone_was_added_by_it() {
+    let mut fixture = Fixture::new().await;
+    fixture.organization("ada@example.test").await;
+
+    let known = unproven(&fixture, "ada@example.test").await;
+
+    assert_eq!(known, unproven(&fixture, "nobody@example.test").await);
+    // GitHub is suggested only by a Tidegate that signs people in with it.
+    assert!(!known.contains("GitHub"), "{known}");
+    let github = GitHubProvider::github("client".to_owned(), "secret".to_owned());
+    fixture.app = router(fixture.state.clone().with_github(Some(github)));
+    let suggested = unproven(&fixture, "ada@example.test").await;
+    assert!(suggested.contains("GitHub username"), "{suggested}");
+}
+
+/// The page a Google account no domain manages is refused with, for `email`, without the email.
+async fn unproven(fixture: &Fixture, email: &str) -> String {
+    let choice = Choice {
+        hosted_domain: None,
+        ..ada(email)
+    };
+    let page = fixture.sign_in(choice, "/keys").await.page;
+    assert_refused(&page, 403, "Google can&#39;t confirm your email");
+    assert!(
+        page.body.contains(&format!("<strong>{email}</strong>")),
+        "{}",
+        page.body
+    );
+    page.body.replace(email, "")
 }
 
 #[tokio::test]
@@ -536,7 +571,7 @@ async fn refuses_an_email_whose_person_another_google_account_holds() {
         subject: "google-someone-else",
         email: "ada@example.test".to_owned(),
         name: None,
-        hosted_domain: None,
+        hosted_domain: Some("example.test"),
     };
     let flow = fixture.sign_in(impostor, "/keys").await;
 
@@ -698,29 +733,21 @@ async fn signs_in_someone_no_organization_added_only_when_the_deployments_policy
     };
 
     // Google's `hd` reaches the policy, which judges by it.
-    let unmanaged = fixture
+    let elsewhere = fixture
         .sign_in(
             Choice {
                 subject: "google-max",
-                email: "max@example.test".to_owned(),
+                email: "max@elsewhere.test".to_owned(),
                 name: None,
-                hosted_domain: None,
+                hosted_domain: Some("elsewhere.test"),
             },
             "/keys",
         )
         .await;
-    assert_refused(&unmanaged.page, 403, "Not in Tidegate yet");
+    assert_refused(&elsewhere.page, 403, "Not in Tidegate yet");
     assert_eq!(people().await, 0);
 
-    let managed = fixture
-        .sign_in(
-            Choice {
-                hosted_domain: Some("example.test"),
-                ..ada("ada@example.test")
-            },
-            "/keys",
-        )
-        .await;
+    let managed = fixture.sign_in(ada("ada@example.test"), "/keys").await;
     let (token, next) = kept_by_page(&managed.page);
     assert_eq!(next, "/keys");
     let person = fixture

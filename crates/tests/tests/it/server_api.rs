@@ -19,6 +19,7 @@ use tidegate_domain::site::Origin;
 use tidegate_server::deployment::BoxFuture;
 use tidegate_server::log::Log;
 use tidegate_server::mail::{MailError, Mailer, Outgoing, RawMailer, send_due_mail};
+use tidegate_server::outside::Outside;
 use tidegate_server::{AppState, router};
 use tidegate_store::accounts::{GrantRequest, SignIn};
 use tidegate_store::admission::Admission;
@@ -32,7 +33,7 @@ use crate::store_ledger_fixture::{
     DAY, HOUR, TestClock, admin_id, assert_matches, at, decode, member_id, new_organization,
     october,
 };
-use crate::support::{TestDatabase, own_price};
+use crate::support::{TestDatabase, largest_spend_filter, own_price};
 
 /// A day-long window, repeating from the epoch.
 fn daily() -> Value {
@@ -83,7 +84,7 @@ impl Api {
             Clock::new(clock.clone()),
             Origin::parse("http://127.0.0.1:8080").unwrap(),
             IdentityProvider::google("test.apps.googleusercontent.com".to_owned(), "x".to_owned()),
-            reqwest::Client::builder().build().unwrap(),
+            Outside::new(reqwest::Client::builder().build().unwrap()),
             None,
         );
         let state = match admission {
@@ -118,7 +119,7 @@ impl Api {
             subject: format!("google-{email}"),
             email: email.to_owned(),
             name: None,
-            hosted_domain: None,
+            hosted_domain: Some("example.test".to_owned()),
         };
         match self
             .state
@@ -130,6 +131,7 @@ impl Api {
             SignIn::SignedIn { token, .. } => token.expose().to_owned(),
             refused @ (SignIn::NotInvited { .. }
             | SignIn::EmailHeld { .. }
+            | SignIn::EmailNotProven { .. }
             | SignIn::NotAdmitted { .. }) => panic!("not let in: {refused:?}"),
         }
     }
@@ -477,6 +479,18 @@ async fn runs_a_tenant_s_keys_meters_prices_budgets_and_spend() {
         ok(&api.get("/history", &api.member).await)["next"],
         json!(null)
     );
+}
+
+#[tokio::test]
+async fn reports_spend_for_the_largest_filter_a_query_may_carry() {
+    let api = Api::new().await;
+    let query = json!({
+        "boundaries": [0, HOUR],
+        "filter": largest_spend_filter(),
+        "groupBy": [],
+    });
+    let report = ok(&api.post("/spend", &api.member, query).await);
+    assert_eq!(report["rows"], json!([]));
 }
 
 #[tokio::test]
@@ -1417,6 +1431,74 @@ async fn shows_a_person_their_account_and_signs_them_out() {
         .await
         .envelope(401, "Unauthorized");
     ok(&api.request("GET", "/account", Some(&second), None).await);
+}
+
+#[tokio::test]
+async fn a_token_names_its_caller_to_the_load_gate_from_its_first_good_answer_to_its_first_401() {
+    let api = Api::new().await;
+    let knows = |token: &str| api.state.load.knows(&sha256_hex(token));
+
+    // A session is looked up before its call runs, whatever then comes of it.
+    assert!(!knows(&api.member));
+    api.post("/keys", &api.member, json!({}))
+        .await
+        .envelope(400, "BadRequest");
+    assert!(knows(&api.member));
+    no_content(
+        &api.request("POST", "/account/sign-out", Some(&api.member), None)
+            .await,
+    );
+    api.request("GET", "/account", Some(&api.member), None)
+        .await
+        .envelope(401, "Unauthorized");
+    assert!(!knows(&api.member));
+
+    // A key is looked up as its call runs: one that may not make the call is still a key.
+    api.define_tokens().await;
+    let spender = api.key("spender", "spender", None, "production").await;
+    let idle = api.key("idle", "spender", None, "production").await;
+    assert!(!knows(&spender.secret));
+    ok(&api.reserve(&spender.secret, "r1", 1).await);
+    assert!(knows(&spender.secret));
+    api.get("/members", &idle.secret)
+        .await
+        .envelope(403, "Forbidden");
+    assert!(knows(&idle.secret));
+    // One refused before it is looked up says nothing.
+    let unknown = format!("tg_{}", "b".repeat(43));
+    api.post("/reservations", &unknown, json!({}))
+        .await
+        .envelope(400, "BadRequest");
+    assert!(!knows(&unknown));
+    api.get("/meters", &unknown)
+        .await
+        .envelope(401, "Unauthorized");
+    assert!(!knows(&unknown));
+
+    no_content(
+        &api.delete(&format!("/keys/{}", spender.id), &api.admin)
+            .await,
+    );
+    api.reserve(&spender.secret, "r2", 1)
+        .await
+        .envelope(401, "Unauthorized");
+    assert!(!knows(&spender.secret));
+
+    // A route that takes no bearer token looks at none, and so proves none, though it succeeds.
+    let registration = json!({
+        "client_name": "Agent",
+        "redirect_uris": ["http://127.0.0.1/callback"],
+    });
+    let registered = api
+        .request(
+            "POST",
+            "/oauth/register",
+            Some(&unknown),
+            Some(registration),
+        )
+        .await;
+    assert_eq!(registered.status.as_u16(), 201, "{registered:?}");
+    assert!(!knows(&unknown));
 }
 
 #[tokio::test]

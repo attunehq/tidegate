@@ -1,6 +1,7 @@
 //! What the tests share: decoding and encoding JSON as the server does, and a fresh database per
 //! test on the shared Postgres server.
 
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::str::FromStr;
 use std::time::Duration;
@@ -8,6 +9,7 @@ use std::time::Duration;
 use rand::RngExt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use sqlx::postgres::PgConnectOptions;
@@ -15,6 +17,7 @@ use sqlx::{AssertSqlSafe, ConnectOptions, Connection, PgConnection, PgPool};
 use tidegate_domain::access::{Caller, SignedIn};
 use tidegate_domain::defaults::{default_meters, default_prices};
 use tidegate_domain::ids::PersonId;
+use tidegate_domain::maps::{MAX_FILTER_VALUES, MAX_LABELS};
 use tidegate_domain::model::SignInProvider;
 use tidegate_domain::num::Timestamp;
 use tidegate_store::migrations::TIDEGATE;
@@ -40,6 +43,27 @@ pub fn own_price(price: &serde_json::Value) -> serde_json::Value {
     let mut listed = price.clone();
     listed["listPrice"] = serde_json::Value::Bool(false);
     listed
+}
+
+/// The largest filter a spend query may carry, whose every value is as long as its rule allows, in
+/// four-byte characters where it allows them.
+pub fn largest_spend_filter() -> serde_json::Value {
+    let values = |value: fn(usize) -> String| (0..MAX_FILTER_VALUES).map(value).collect::<Vec<_>>();
+    let labels: BTreeMap<_, _> = (0..MAX_LABELS)
+        .map(|key| (format!("{key:k>64}"), values(|n| wide(n, 256))))
+        .collect();
+    json!({
+        "apps": values(|n| format!("{n:a>128}")),
+        "environments": values(|n| format!("{n:e>32}")),
+        "vendors": values(|n| wide(n, 64)),
+        "meters": values(|n| format!("{n:m>128}")),
+        "labels": labels,
+    })
+}
+
+/// The `n`th of some distinct texts of `length` characters, most of them of four bytes.
+pub fn wide(n: usize, length: usize) -> String {
+    format!("{n:\u{1f980}>length$}")
 }
 
 /// Decodes `json` as `T`, with the error as the server words a bad body: the path to the bad

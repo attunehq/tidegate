@@ -2,7 +2,12 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Result } from "effect";
 import { extensions } from "#extensions";
 import { useRef, useState } from "react";
-import { type AddedMember, type Member, MemberRequest, type PersonRole } from "../../src/model.ts";
+import {
+  type AddedMember,
+  type Member,
+  type MemberRequest,
+  type PersonRole,
+} from "../../src/model.ts";
 import { Confirm } from "../components/confirm.tsx";
 import { FormDialog } from "../components/form-dialog.tsx";
 import {
@@ -27,8 +32,8 @@ import { client } from "../lib/client.ts";
 import { useFormChange } from "../lib/change.ts";
 import { cn } from "../lib/cn.ts";
 import { useMailOn, useSignInProviders } from "../lib/features.ts";
-import { decodeForm, text } from "../lib/form.ts";
-import { addressee, shownAddress } from "../lib/people.ts";
+import { text } from "../lib/form.ts";
+import { addressee, memberRequest, shownAddress } from "../lib/people.ts";
 import { queryKeys, useSigned, useTenant } from "../lib/tenant.ts";
 
 /** What each role may do, as the pages and the dialogs say it. */
@@ -223,18 +228,17 @@ function AddPersonForm({
       {...form}
       description={
         github
-          ? "Enter an email for Google sign-in, or a GitHub username for GitHub sign-in."
+          ? "Enter the Gmail or Google Workspace address, or the GitHub username, they'll sign in with."
           : mailOn === true
-            ? "They'll sign in with Google using this email."
-            : "They'll sign in with Google using this email. Tidegate won't email them — let them know to sign in here."
+            ? "Enter the Gmail or Google Workspace address they'll sign in with."
+            : "Enter the Gmail or Google Workspace address they'll sign in with. Tidegate won't email them, so let them know to sign in here."
       }
       onSubmit={(data) => {
         const named = github
           ? addressee(text(data, "who"))
           : { email: text(data, "who").toLowerCase() };
         form.submit(
-          decodeForm(MemberRequest, {
-            ...named,
+          memberRequest(named, {
             role: text(data, "role"),
             ...(mailOn === true && "email" in named ? { mail: data.get("mail") === "on" } : {}),
           }),

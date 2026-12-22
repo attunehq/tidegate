@@ -744,6 +744,100 @@ async fn an_address_counts_the_confirmations_every_organization_mailed_it() {
 }
 
 #[tokio::test]
+async fn an_address_counts_the_confirmations_mailed_to_its_mailbox_whatever_name_it_was_given() {
+    let watched = Watched::new(october() + 9 * HOUR).await;
+    for tag in 1..=5 {
+        set_address(&watched, &format!("ada+{tag}@example.test")).await;
+    }
+
+    assert_eq!(
+        try_address(&watched, "ada+6@example.test").await,
+        Err(SetAlertAddressError::TooManyConfirmations(
+            TooManyConfirmations {}
+        ))
+    );
+    assert!(try_address(&watched, "bea@example.test").await.is_ok());
+    assert_eq!(
+        watched.outbox().await[4].0,
+        "ada+5@example.test",
+        "a confirmation goes to the address as given"
+    );
+}
+
+/// An alert address kept from before the email rule refused its kind.
+async fn set_old_address(watched: &Watched, address: &str) {
+    sqlx::query(
+        "INSERT INTO alert_addresses (tenant_id, address, set_at, confirmed_at)
+         VALUES ($1, $2, 0, 0)",
+    )
+    .bind(watched.org.id.as_str())
+    .bind(address)
+    .execute(watched.pool())
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_alert_address_that_breaks_the_email_rule_is_left_out_and_the_admins_are_mailed() {
+    let watched = Watched::new(october() + 9 * HOUR).await;
+    set_old_address(&watched, "Alerts <alerts@example.test>").await;
+    watched.sign_in(&admin_id()).await;
+    watched.budget("daily", 10, json!({})).await;
+    watched.reserve("r1", 10, json!({})).await;
+
+    let checked = watched.check().await;
+
+    assert!(checked.failures.is_empty(), "{:?}", checked.failures);
+    assert_eq!(checked.unusable, std::slice::from_ref(&watched.org.id));
+    assert_eq!(checked.mailed, 1);
+    assert_eq!(watched.outbox().await[0].0, "admin@example.test");
+}
+
+#[tokio::test]
+async fn an_alert_address_that_breaks_the_email_rule_reads_as_none_and_can_be_replaced() {
+    let watched = Watched::new(october() + 9 * HOUR).await;
+    set_old_address(&watched, "Alerts <alerts@example.test>").await;
+    watched.sign_in(&admin_id()).await;
+
+    assert_eq!(
+        allowed(watched.tenant().alert_address(&admin()).await),
+        AlertAddress {
+            address: None,
+            confirmed: false,
+        }
+    );
+    assert_eq!(
+        allowed(watched.tenant().alert_preference(&admin(), true).await),
+        AlertPreference {
+            setting: None,
+            emailed: true,
+        },
+        "an admin is mailed by default without one"
+    );
+    let set = set_address(&watched, "alerts@example.test").await;
+    assert_eq!(
+        set.address,
+        Some(Email::parse("alerts@example.test").unwrap())
+    );
+}
+
+#[tokio::test]
+async fn a_member_whose_email_on_file_is_not_an_address_reads_their_setting_and_is_mailed_nothing()
+{
+    let watched = Watched::new(october() + 9 * HOUR).await;
+    watched.sign_in(&admin_id()).await;
+    let emailed = async || allowed(watched.tenant().alert_preference(&admin(), true).await).emailed;
+    assert!(emailed().await);
+
+    sqlx::query("UPDATE people SET email = 'ü@example.test' WHERE id = 'user_admin'")
+        .execute(watched.pool())
+        .await
+        .unwrap();
+
+    assert!(!emailed().await);
+}
+
+#[tokio::test]
 async fn an_alert_address_is_the_admins_to_set_and_remove_and_its_changes_are_recorded() {
     let watched = Watched::new(october() + 9 * HOUR).await;
     let address = Email::parse("alerts@example.test").unwrap();

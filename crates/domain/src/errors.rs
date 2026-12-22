@@ -7,9 +7,9 @@
 //! - Each operation has its own error enum listing only its declared tags ([`ReserveError`],
 //!   [`RemoveAppError`], …), so an endpoint can only answer with the tags its clients expect.
 //! - The transport tags ([`BadRequest`], [`UnsupportedMediaType`], [`PayloadTooLarge`],
-//!   [`NotFound`], [`MethodNotAllowed`], [`Unauthorized`], [`Forbidden`], [`NotAdmitted`],
-//!   [`TooManyRequests`], [`Unavailable`], [`Internal`]) cover what happens before or around an
-//!   operation.
+//!   [`RequestTimeout`], [`NotFound`], [`MethodNotAllowed`], [`Unauthorized`], [`Forbidden`],
+//!   [`NotAdmitted`], [`TooManyRequests`], [`Unavailable`], [`Internal`]) cover what happens
+//!   before or around an operation.
 //!
 //! Every error serializes as its whole envelope and implements [`ErrorEnvelope`], which gives its
 //! status, so the server's response mapping is one generic function.
@@ -21,8 +21,8 @@ use utoipa::openapi::schema::{ObjectBuilder, OneOfBuilder, Schema, Type};
 use utoipa::{PartialSchema, ToSchema};
 
 use crate::ids::{
-    AppId, BudgetId, BudgetName, Email, GitHubLogin, GrantId, KeyId, MeterId, PersonId,
-    ReservationId, SlackChannelId, SlackWorkspaceId,
+    AppId, BudgetId, BudgetName, GitHubLogin, GrantId, KeyId, MeterId, PersonId, ReservationId,
+    SlackChannelId, SlackWorkspaceId,
 };
 use crate::maps::Split;
 use crate::model::{BudgetUnit, SignInProvider, Window};
@@ -431,7 +431,7 @@ tagged_error! {
     MemberConflict, CONFLICT,
     {
         /// Their email address.
-        email ("email"): Email,
+        email ("email"): String,
     },
     |e| format!("{} is already a member, with another role", e.email)
 }
@@ -563,11 +563,11 @@ tagged_error! {
 
 tagged_error! {
     /// Setting the alert address would mail a confirmation, but too many were mailed in the last
-    /// day: five to this address, from every organization together, or ten from this
-    /// organization. Nothing changed; the address before, if any, stands. 429.
+    /// day: five to this mailbox (an address and its `+tag`s), from every organization together, or
+    /// ten from this organization. Nothing changed; the address before, if any, stands. 429.
     TooManyConfirmations, TOO_MANY_REQUESTS,
     {},
-    |_e| "Too many confirmation links were mailed lately, to this address or from this organization; try again tomorrow".to_owned()
+    |_e| "Too many confirmation links were mailed lately, to this mailbox or from this organization; try again tomorrow".to_owned()
 }
 
 tagged_error! {
@@ -718,6 +718,17 @@ tagged_error! {
     PayloadTooLarge, PAYLOAD_TOO_LARGE,
     {},
     |_e| "the body is larger than Tidegate accepts".to_owned()
+}
+
+tagged_error! {
+    /// The request's body didn't all arrive in the time Tidegate waits for one. Nothing of the
+    /// request ran, so it may be sent again. 408.
+    RequestTimeout, REQUEST_TIMEOUT,
+    {},
+    |_e| format!(
+        "the body took longer than {} seconds to arrive",
+        crate::load::BODY_DEADLINE.as_secs()
+    )
 }
 
 tagged_error! {

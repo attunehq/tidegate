@@ -274,7 +274,7 @@ async fn sign_in(state: &AppState, email: &str) -> String {
         subject: format!("google-{email}"),
         email: email.to_owned(),
         name: None,
-        hosted_domain: None,
+        hosted_domain: Some("example.test".to_owned()),
     };
     match state
         .accounts
@@ -285,6 +285,7 @@ async fn sign_in(state: &AppState, email: &str) -> String {
         SignIn::SignedIn { token, .. } => token.expose().to_owned(),
         refused @ (SignIn::NotInvited { .. }
         | SignIn::EmailHeld { .. }
+        | SignIn::EmailNotProven { .. }
         | SignIn::NotAdmitted { .. }) => panic!("not let in: {refused:?}"),
     }
 }

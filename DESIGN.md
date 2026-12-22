@@ -280,7 +280,8 @@ authentication (eliminating CSRF on API routes); the only cookies used are short
 during OAuth flows. The reservation and settlement request paths make no outbound network calls.
 Only interactive flows call external services: Google sign-in (one call), GitHub sign-in (two
 calls), and connecting a GitHub App installation (ownership check; see
-[GitHub Actions](#github-actions)).
+[GitHub Actions](#github-actions)). None of them holds a database slot while it waits for the other
+service (see [Load](#load)).
 
 All Tidegate tokens are opaque random byte strings with type-identifying prefixes: `tg_` for API
 keys, `tgs_` for user sessions, `tga_` and `tgr_` for agent OAuth access and refresh tokens, and
@@ -315,17 +316,27 @@ authorization code flow with PKCE and exchanges the code directly with Google's 
 TLS using the client secret; per the OIDC spec for direct token endpoint responses, it validates
 issuer, audience, and expiry without re-verifying the JWT signature. Google must report a verified
 email. Sign-in also captures the hosted domain (`hd`, present for Google Workspace accounts and
-absent for consumer Gmail accounts) in `GoogleAccount` (`crates/domain/src/google.rs`); when `hd`
-matches the email's domain, Google is authoritative for that address. Tidegate matches returning
-Google users by `sub`, or on first sign-in by an email an admin previously added (linking that email
-to the Google account once). An email already linked to another Google account cannot be claimed by
-a second account. Display names refresh from the most recent sign-in provider.
+absent for consumer accounts) in `GoogleAccount` (`crates/domain/src/google.rs`).
+
+Tidegate matches returning Google users by `sub`, or on first sign-in by an email an admin
+previously added (linking that email to the Google account once). Matching by email requires an
+account that proves the person holds the address today. Google documents when it is authoritative
+for an email, and `google::is_authoritative` is that rule: the address ends in `@gmail.com`, or the
+account has an `hd`. The `hd` is the Workspace's primary domain, so it doesn't have to match the
+email's domain. A consumer Google account can also be registered with an address elsewhere, which
+Google verified once, when the account was created, and someone else may hold the address since. An
+account like that (`ProviderAccount::proves_email` is false) only signs in the person it's already
+linked to. Tidegate never matches it to a person by email and never creates a person from it under
+any policy. The refusal page explains which accounts work, and is the same whether or not Tidegate
+knows the email. An email already linked to another Google account cannot be claimed by a second
+account. Display names refresh from the most recent sign-in provider.
 
 Linked sign-in accounts live in `person_identities` (unique per `(provider, subject)` and at most
 one per `(person, provider)`). Google sign-ins also dual-write `people.google_subject` for rolling
 deploy compatibility with pre-schema-9 replicas, and backfill `person_identities` if a user is found
-only via `google_subject`. Matching by email is restricted to Google and only for people who have no
-linked identity yet, because only an authoritative provider may claim an unlinked email address.
+only via `google_subject`. Matching by email is restricted to Google accounts that prove their email
+and to people who have no linked identity yet, because only an authoritative provider may claim an
+unlinked email address.
 
 GitHub is an optional second provider (`crates/server/src/github.rs`, pure logic in
 `crates/domain/src/github.rs`), enabled by setting `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`
@@ -359,9 +370,11 @@ session cannot permanently attach an attacker's account. Starting a link stores 
 URL. The callback looks up and atomically deletes that row rather than trusting browser parameters,
 preventing replay or cross-user linking. Linking replaces any existing account for that provider,
 rejects accounts belonging to another person, and (for Google) rejects accounts whose email belongs
-to another person. Linking Google allows a user originally created via GitHub to sign in with Google
-as well. Email-based matching is safe only for Google behind an Internal OAuth consent screen or an
-explicit `hd` rule; GitHub is never matched by email.
+to another person. A signed-in person can link a Google account that doesn't prove its email, since
+Tidegate finds the account by `sub` from then on and linking never changes the person's email. The
+email a session records is therefore what the provider reported, and a policy that relies on it must
+check `google::is_authoritative` with the session's hosted domain. Linking Google allows a user
+originally created via GitHub to sign in with Google as well. GitHub is never matched by email.
 
 Sign-in admission rules are encapsulated in `SignInPolicy` (`crates/domain/src/policy.rs`), held in
 server state and evaluated synchronously without I/O. It controls:
@@ -369,7 +382,8 @@ server state and evaluated synchronously without I/O. It controls:
 - `admit`: whether a `ProviderAccount` (provider, subject, email, name, hosted domain) may sign in
   or link at all, returning a user-facing reason if rejected.
 - `Unmatched`: whether an unknown account is rejected as uninvited or creates a new person record
-  (valid for any provider, including GitHub).
+  (valid for any provider, including GitHub). Not asked for a Google account that doesn't prove its
+  email, which is always rejected.
 - Membership joining: whether `POST /members` creates an active membership immediately or rejects
   with `409 MembershipNeedsAcceptance` (`Joining::WhenAccepted`, worded via
   `SignInPolicy::add_member_refusal`) so the deployment can handle invitation acceptance through its
@@ -696,7 +710,7 @@ Postgres schema and version table (created automatically). `migrate` applies it 
 and `serve` and `/ready` verify all sequences. Deployment tables may reference Tidegate tables via
 foreign keys, but deployment migrations must never alter Tidegate tables.
 
-There are 24 schema versions:
+There are 25 schema versions:
 
 - **Versions 1–4:** Migrated verbatim from the original TypeScript server (`schema_migrations`
   compatibility lets existing databases upgrade seamlessly): ledger and account tables (1–2),
@@ -755,10 +769,13 @@ There are 24 schema versions:
   ignore the columns, post no access changes, and keep a channel's flags when they re-add or change
   it (choice rows outrank `no_budgets`). An addition set to `None` that Slack's callback brings to
   a pre-23 replica fails to decode there, and the admin adds the channel again.
-- **Version 24:** `github_jobs.cancelled_at` (nullable) and `github_jobs.force_cancelled`
+- **Version 24:** The mailbox each email goes to (nullable `outbox.mailbox`), which the daily email
+  caps count by. Rolling-compatible: pre-24 replicas leave it null, and the caps count those rows by
+  recipient.
+- **Version 25:** `github_jobs.cancelled_at` (nullable) and `github_jobs.force_cancelled`
   (`NOT NULL DEFAULT false`), which time a denied run's forced cancellation, and
   `github_jobs.default_branch` (nullable), which tells whether another caller's reservation is the
-  job's. Rolling-compatible: pre-24 replicas ignore all three, and new ones keep writing the older
+  job's. Rolling-compatible: pre-25 replicas ignore all three, and new ones keep writing the older
   `cancelled` flag, which nothing else reads anymore.
 
 SQL queries are compile-time type-checked against the schema via sqlx macros using committed
@@ -798,7 +815,7 @@ fails a later FK check or gets swept up on retry and is unreadable with all keys
 
 **Erasing a person** applies only to someone who belongs to no organization (rejecting active
 members so organizations never end up with anonymous members or admins). In a single transaction, it
-replaces their `people` row with valid, non-colliding placeholders (`crates/domain/src/ending.rs`):
+replaces their `people` row with non-colliding placeholders (`crates/domain/src/ending.rs`):
 name `"Deleted person"`, email `deleted-<sha256-of-id-hex>@deleted.invalid`, and `google_subject`
 `deleted:<id>`, ensuring no future sign-in or email link can match the row while preserving the row
 ID for historical audit references. It deletes their sessions, `person_identities`,
@@ -840,8 +857,11 @@ Key runtime behaviors:
   `frame-ancestors 'none'` and `X-Frame-Options` to protect OAuth consent.
 - **Health checks & schema gating:** `/health` returns `204` without touching Postgres (liveness).
   `/ready` returns `200` only when Postgres is reachable and all required schema versions (Tidegate
-  and deployment extensions) are applied, returning `503` once shutdown starts (readiness). `serve`
-  refuses to start against an outdated schema; `migrate` runs as a pre-deploy step.
+  and deployment extensions) are applied, returning `503` once shutdown starts (readiness). `/ready`
+  is public and bypasses the load gate, so each replica runs one readiness check at a time and
+  reuses its result for one second. Any number of probes takes at most one pool connection, and the
+  start of shutdown overrides a result still in use. `serve` refuses to start against an outdated
+  schema; `migrate` runs as a pre-deploy step.
 - **Background tasks:** Every replica runs the reconciliation loop (every 2 s), alert evaluator
   (every 1 min when email or Slack is enabled), email and Slack outbox senders (every 5 s when
   enabled), hourly outbox/GitHub cleaners, and hourly retention purge (first run 5 minutes after
@@ -857,19 +877,22 @@ Key runtime behaviors:
   logs once. Headers and bearer tokens are never logged. Successful `/health` and `/ready` probes
   are suppressed (they previously accounted for 94% of log volume). Startup errors print plain-text
   `ERROR:` lines to stderr and exit `1`.
+- **Terminal output:** Names and emails come from users, so everything the CLI and the logger print
+  goes through `crates/server/src/printable.rs`, which escapes control characters and
+  text-direction marks. Command tables are built only from `table_row`, which escapes each value.
 - **TLS:** The container image bundles Amazon RDS CA certificates via `PGSSLROOTCERT`, enabling
   `sslmode=verify-full` against RDS out of the box.
 
 The process wires four runtime capabilities in `AppState` (`crates/server/src/lib.rs`): `Clock`
 (trait object newtype in `crates/store/src/clock.rs`), identity provider configuration, Postgres
 pool, and optional `Mailer` (trait object newtype backed by `Smtp` in `crates/server/src/mail.rs`
-when `SMTP_HOST` is set and `MAIL` is not `off`). It also holds `SlackApp` config, the shared HTTP
-client, `Log` (trait object newtype for test inspection), `SignInPolicy` (default `Closed`), and
-`Admission` (default `AdmitAll`). Tests swap capabilities directly via constructors, intentionally
-avoiding a DI framework (the TypeScript version used Effect layers; Rust equivalents like `aerosol`
-would add indirection for four capabilities). `clippy.toml` enforces this boundary by banning direct
-wall-clock reads, env reads, HTTP client construction, and SMTP transport construction outside the
-designated wiring modules.
+when `SMTP_HOST` is set and `MAIL` is not `off`). It also holds `SlackApp` config, `Outside` (the
+only way to the shared HTTP client; see [Load](#load)), `Log` (trait object newtype for test
+inspection), `SignInPolicy` (default `Closed`), and `Admission` (default `AdmitAll`). Tests swap
+capabilities directly via constructors, intentionally avoiding a DI framework (the TypeScript
+version used Effect layers; Rust equivalents like `aerosol` would add indirection for four
+capabilities). `clippy.toml` enforces this boundary by banning direct wall-clock reads, env reads,
+HTTP client construction, and SMTP transport construction outside the designated wiring modules.
 
 Custom binaries extend Tidegate without forking by passing a `Deployment` implementation
 (`crates/server/src/deployment.rs`) to `cli::main` (the community `main.rs` passes `()`). A
@@ -895,27 +918,94 @@ directly, preventing one bursty caller or slow spend report from exhausting a re
 - **Slots:** Each replica allows as many concurrent DB calls as its pool size, and each caller is
   capped at `LOAD_PER_CALLER` slots (default `ceil(pool_size / 3)`, e.g., 4 of 10), so at least
   three callers are needed to saturate a replica. Slots are held until the response completes or the
-  client disconnects; per-caller semaphores are allocated lazily only when a caller saturates its
-  slots, and the hold-time EWMA is updated lock-free.
-- **Caller identification:** Identified synchronously from the request before any DB query: the
-  SHA-256 of any Tidegate-prefixed bearer token (API key, session, or agent token), computed once
-  and passed to the `Credential` extractor via request extensions to avoid hashing twice. Floods of
-  invalid tokens stay bounded in their own queue. Unauthenticated DB routes (OAuth callbacks,
-  token exchange, client registration) key by client IP: either the socket IP or, when
-  `TRUSTED_PROXY_HOPS > 0`, the Nth entry from the right in `X-Forwarded-For` (falling back to the
-  socket IP if malformed or too short; default `0` ignores the header).
+  client disconnects, except while a call waits on another service (see **Outside calls** below).
+  Per-caller semaphores are allocated lazily only when a caller saturates its slots, and the
+  hold-time EWMA is updated lock-free.
+- **Caller identification:** Identified synchronously from the request before any DB query. A
+  request with a Tidegate-prefixed bearer token (API key, session, or agent token) is its own caller
+  only if this replica has seen that token authenticate in the last hour (`load/proven.rs`). The
+  replica remembers the hashes of the last 4,096 such tokens. The set affects only which slots a
+  call uses; the database still checks every token. Every other request is identified by client IP:
+  OAuth callbacks, token exchange, client registration, and any token the replica hasn't seen
+  authenticate, since a well-formed token alone doesn't identify anyone. The code that looks a token
+  up is what reports the result (`load::token_proven` and `load::token_refused`, called from the
+  session extractor, the tenant call's result, and MCP authentication). A successful response alone
+  proves nothing, because a public route succeeds without looking at the token. A refused token,
+  such as a revoked key, is forgotten immediately. The SHA-256 is computed once and passed to the
+  `Credential` extractor via request extensions.
+- **Client IPs:** The socket IP or, when `TRUSTED_PROXY_HOPS > 0`, the Nth entry from the right in
+  `X-Forwarded-For` (falling back to the socket IP if malformed or too short; default `0` ignores
+  the header). IPv6 addresses are grouped by `/64`, because one client commonly controls a whole
+  `/64`.
+- **Callers identified by IP share half:** All callers identified by IP together use at most half
+  of anything callers share on a replica (`strangers_share`): 5 of 10 slots, 1 of the 2 spend report
+  slots, half of the outside calls, and half of the memory for request bodies. Such a call waits for
+  its place in that half before it joins any line that authenticated callers wait in, so requests
+  from any number of IPs delay only each other. A token's first call to a replica after a deploy,
+  or after an hour without one, is counted by IP too.
 - **Queueing and early rejection:** Calls finding no free slot wait FIFO (fair tokio semaphore) up
   to `LOAD_BUDGET_MS` (5 seconds total for wait + execution). Each queue tracks an EWMA of slot hold
   time (weight 1/5); if queued work ahead plus estimated execution already exceeds the remaining
-  budget, the gate rejects immediately instead of making the client wait 5 seconds. Request bodies
-  are read before acquiring a slot (without cloning request parts) so slow uploads never tie up
-  concurrency. Accepted HTTP sockets enable `TCP_NODELAY`, path/query extractors borrow strings
-  directly without intermediate JSON maps, JSON payloads fast-path `serde_json::from_slice` before
-  invoking `serde_path_to_error` on failure, and stdout request logs format and flush in batches on
-  a dedicated background writer thread.
+  budget, the gate rejects immediately instead of making the client wait 5 seconds. Accepted HTTP
+  sockets enable `TCP_NODELAY`, path/query extractors borrow strings directly without intermediate
+  JSON maps, JSON payloads fast-path `serde_json::from_slice` before invoking `serde_path_to_error`
+  on failure, and stdout request logs format and flush in batches on a dedicated background writer
+  thread.
+- **Request bodies (`load/bodies.rs`):** The gate reads each body before the call waits for a slot,
+  so a slow upload never ties up concurrency. Every limit is a constant in
+  `crates/domain/src/load.rs`:
+  - Each route's limit fits the largest body that is valid there: 2 MiB for spend queries, over the
+    API or MCP (a filter with 16 labels of 100 values each is 1.7 MB), 25 MiB for
+    `/github/webhook` (the most GitHub sends, and it never resends a delivery), and 128 KiB for the
+    rest. `domain_load` builds the largest valid bodies and checks them against the limits. A
+    deployment sets its own with `RouteLane::body_limit`. A longer body returns `413` as soon as its
+    declared or received length passes the limit.
+  - A body has 10 seconds to arrive in full, or the request returns `408`. AWS ALB buffers a
+    request's headers but forwards its body as it arrives, so the server sets this deadline itself.
+  - A replica holds at most 64 MiB of bodies at once: 32 MiB from authenticated callers and 32 MiB
+    from callers identified by IP. Neither half can use the other's. Bytes count from when they
+    arrive, not when they are declared, until the response is ready.
+  - When a half is full, a new body makes room by cutting off the oldest request in that half that
+    isn't being served yet, whether its body is still arriving or it is waiting for a slot. That
+    request returns `503`. Most requests are served within milliseconds, so one that is still
+    waiting after many others has a slow or stalled client, or a caller with many calls queued. A
+    request that has its slot keeps its body. If those alone leave no room, the new body gets the
+    `503`.
+  - A body of up to 8 KiB, which includes any reservation or settlement with ASCII labels, doesn't
+    count toward the memory. It is read however full the memory is, and takes no lock.
+
+  Each of these refusals closes the connection rather than read the rest of the body.
+
+  No caller has a limit on its own share, and the cut doesn't look for the caller that holds the
+  most. An IP doesn't identify one client reliably, so neither would share the memory any more
+  fairly, and a 25 MiB webhook would usually be the largest body waiting and so the first cut off.
+
+- **Memory for large bodies:** Three things keep what a replica uses close to the bodies it counts
+  when many large ones arrive at once. With all three, 1,000 deliveries of 25 MiB at once peak at
+  140–180 MiB. The rest of the recommended limit
+  ([docs/deploy.md](docs/deploy.md#resources)) is mostly for the kernel's socket buffers, which
+  grow with the number of connections.
+  - The server reads at most 8 KiB from a connection at a time (`connection.rs`). hyper otherwise
+    grows a connection's read buffer to about 400 KiB when its client sends quickly, and the gate
+    can't count those bytes, which would come to several times the ones it does.
+  - A body's buffer grows as its bytes arrive instead of being allocated at its declared length.
+  - The image sets `MALLOC_MMAP_THRESHOLD_`, so glibc returns large buffers to the system as they
+    are freed instead of keeping some for each thread.
+
+- **Outside calls:** Requests to other services (Google, GitHub, and Slack) go through `Outside`
+  (`crates/server/src/outside.rs`), which owns the HTTP client and doesn't expose it. While a gated
+  request waits for the other service, `Outside` returns its replica slots so another call can use
+  the connection. The request keeps its caller's own slot, so `LOAD_PER_CALLER` still limits how
+  many each caller has in progress. The time away doesn't count toward the hold-time EWMA. When the
+  answer arrives, the request waits its turn for a slot again. That wait is never cut short, even
+  past `LOAD_BUDGET_MS`, because the outside call may have already used a one-time code. A replica
+  has at most 64 of these requests out or waiting to return (32 from callers identified by IP).
+  Past that, the call fails as an unreachable service does. A handler must not hold a connection or
+  transaction across an outside call. Background workers use `Outside` too, without slots or the
+  cap.
 - **Refusals:** Per-caller saturation returns `429 TooManyRequests`; replica saturation returns
   `503 Unavailable` (`code: "busy"`). Both include an integer `Retry-After` header (at least `1`
-  second) based on estimated drain time, and execute no database work.
+  second) based on estimated drain time (always `1` for body memory), and execute no database work.
 - **Spend report lane:** Because spend reports can run for seconds, they use a separate nested lane
   (1 per caller, 2 per replica, plus a shared replica slot) with 3× timeouts (15 s DB statement
   timeout, 15 s load budget). Reports cannot starve reservations, and reservations cannot block
@@ -925,7 +1015,9 @@ directly, preventing one bursty caller or slow spend report from exhausting a re
   the replica in rotation), `/openapi.json`, static web assets, legacy guide redirects, OAuth
   metadata/preflights, and sign-in initiation. `server_load` checks the server's route table, so a
   new route fails the tests until it gets a lane or joins that list. A deployment's added routes
-  pass ungated unless they register a lane (`Routes::lane`), which shares the replica's slots.
+  pass ungated unless they register a lane (`Routes::lane`), which shares the replica's slots. An
+  ungated route's body is limited to 128 KiB, but has no deadline and doesn't count toward the
+  replica's body memory.
 
 Load queues live solely in each replica's memory, and idle callers are evicted automatically. The
 admission policy runs after acquiring a slot, keeping hosted plan limits separate from per-replica
@@ -1032,13 +1124,16 @@ Cross-cutting HTTP error envelopes:
   `403 Forbidden` when credentials lack permission in the tenant.
 - `403 NotAdmitted` and `503 Unavailable` (with `Retry-After` / `retryAfter` and optional `code`)
   from the deployment's admission policy.
-- `429 TooManyRequests` (per-caller load gate), `503 Unavailable` (`code: "busy"` for replica load
-  gate, `code: "database_unavailable"` with `Retry-After: 1` for lost/timed-out DB connections).
+- `429 TooManyRequests` (per-caller load gate), `503 Unavailable`
+  (`code: "busy"` for replica load gate and its body memory, `code: "database_unavailable"` with
+  `Retry-After: 1` for lost/timed-out DB connections).
   Budget denials also use `429` with `_tag: "Denied"`.
 - `400 BadRequest` with field-level path and reason for malformed JSON, missing/mistyped fields,
   unknown fields (`deny_unknown_fields`), out-of-range values, invalid label keys (rejected, never
   silently dropped), non-integer numbers where integers are required, or bad path/query params.
-- `415 UnsupportedMediaType` for non-`application/json` bodies; `413 PayloadTooLarge` over 2 MiB.
+- `415 UnsupportedMediaType` for non-`application/json` bodies; `413 PayloadTooLarge` over 128 KiB
+  (2 MiB for spend queries and MCP, 25 MiB for GitHub webhooks); `408 RequestTimeout` for a body
+  that takes more than 10 seconds to arrive. See [Load](#load).
 - `404 NotFound` (case-sensitive routing, no trailing or doubled slashes) and
   `405 MethodNotAllowed` (with `Allow`).
 - `500 Internal` with an opaque message (details logged server-side).
@@ -1306,8 +1401,10 @@ to email (see [Model](#model)) and connected Slack channels (see [Slack](#slack)
   SHA-256, valid for 7 days) pointing to `{PUBLIC_ORIGIN}/confirm-alert-address?token=...`.
   Confirming via `POST /alert-address-confirmations` requires no session and isn't logged in
   history. Resending to the same pending address is rate-limited to once per minute; global daily
-  caps (5 per recipient across all orgs, 10 per org) reject excess changes with
+  caps (5 per mailbox across all orgs, 10 per org) reject excess changes with
   `429 TooManyConfirmations` without mutating state. Returns `409 MailOff` when email is disabled.
+  An address on file from before the email rule that breaks it counts as no address: the alert job
+  emails the admins instead and logs a warning, and the Alerts page shows none.
 - **Personal preference:** Controlled via the `leave` capability (excluding keys and stand-ins) in a
   single statement and excluded from organization history.
 - **Invitation emails (`crates/domain/src/rules/invitations.rs`,
@@ -1315,10 +1412,25 @@ to email (see [Model](#model)) and connected Slack channels (see [Slack](#slack)
   queues an invitation email (unless `"mail": false` is passed; custom deployments with acceptance
   flows use `Extension::mail_invitation` and optional `SignInPolicy::invitation_note`). Invitations
   carry no auth token, just `{PUBLIC_ORIGIN}/`, since joining requires signing in with an
-  authoritative account for that address. Daily caps (3 per recipient globally, 50 per inviter
+  authoritative account for that address. Someone added at a non-Gmail address is told it must
+  belong to a Google Workspace account. Daily caps (3 per mailbox globally, 50 per inviter
   across all orgs, tracked via `outbox.requested_by`) prevent spam without blocking team onboarding:
   past either cap, the member is still added with `mailed: false` so the UI prompts the admin to
   notify them directly. Erasing an inviter deletes their queued/sent invitations.
+- **Addresses and mailboxes:** An `Email` (`crates/domain/src/ids.rs`) is a plain lowercase ASCII
+  address: a dot-atom of at most 64 characters, `@`, and a dotted domain, with no display name,
+  brackets, quotes, or comments. The SMTP mailer parses the stored recipient as a bare address,
+  never as a mailbox with a name, so an email goes to exactly the address on file. One mailbox can
+  have many addresses, so the daily caps count by `Email::mailbox`, which drops a `+tag` everywhere
+  and, at Gmail, dots and the `googlemail.com` domain. `enqueue` stores it in `outbox.mailbox`, so
+  the rule exists only in Rust. The email itself still goes to the address as given. The published
+  schema's pattern leaves out the 64-character limit, which its description gives instead, because
+  many regular expression engines can't express it.
+- **Emails on file:** `Email` is the rule for an address someone gives now, including the 64
+  characters SMTP allows before the `@`. An email already on file may be older than the rule, so
+  people, sessions, and history are read with their emails as plain strings, and one old row can't
+  fail a list for everyone. Code that emails someone on file parses the address first and skips one
+  that isn't an `Email`.
 
 ## Slack
 
@@ -1632,10 +1744,12 @@ built over the shared API contract in `src/`.
   - `http/`, `api/`, `mcp/`: auth/decoding extractors, error responses, REST handlers, MCP server.
   - `oauth.rs`, `sign_in.rs`, `google.rs`, `github.rs`: OAuth 2.1 authorization server and identity
     provider handlers.
-  - `load.rs`, `mail.rs`, `slack.rs`, `github_app.rs`, `retention.rs`: load gate and background
-    workers/webhooks.
-  - `web.rs`, `system.rs`, `log.rs`, `assets/`: SPA static serving, guide/community redirects,
-    `/health`, `/ready`, `/openapi.json`, JSON logger, committed OpenAPI spec.
+  - `load.rs`, `load/`, `outside.rs`, `connection.rs`: load gate, the tokens it knows and the bodies
+    it reads, calls to other services, and how much is read from a connection at a time.
+  - `mail.rs`, `slack.rs`, `github_app.rs`, `retention.rs`: background workers/webhooks.
+  - `web.rs`, `system.rs`, `log.rs`, `printable.rs`, `assets/`: SPA static serving,
+    guide/community redirects, `/health`, `/ready`, `/openapi.json`, JSON logger, escaping for
+    terminal output, committed OpenAPI spec.
 - **`crates/tests/` (`tidegate-tests`):** Consolidated Rust test suite (`tests/it/` for `domain_*`,
   `store_*`, `server_*`; `tests/compile_fail/` for `Grant<C>` proof checks; `tests/data/` for test
   vectors and schema snapshots). Library crates set `test = false` so production and test builds
@@ -1733,8 +1847,8 @@ built over the shared API contract in `src/`.
 - **Live membership and identity uniqueness:** Roles and stand-in permissions are evaluated live on
   every call (with share locks on writes). Sessions and agent tokens carry no cached roles. Each
   `(provider, subject)` maps to at most one person and each `(person, provider)` has at most one
-  account (`person_identities`). Email matching is restricted to authoritative Google sign-ins for
-  unlinked users; GitHub is never matched by arbitrary email. Agent codes are single-use (`DELETE`
+  account (`person_identities`). Email matching is restricted to Google accounts that prove their
+  email (`ProviderAccount::proves_email`) and to unlinked users; GitHub is never matched by arbitrary email. Agent codes are single-use (`DELETE`
   on redeem), cascade on membership removal, and user disconnect queries scope by person ID.
 - **Organization and erasure integrity:** Organization creation and first-admin membership share one
   caller transaction. The community binary enforces single-org via `TenantId::default_organization`
@@ -1761,6 +1875,11 @@ built over the shared API contract in `src/`.
   `server_openapi` keeps `openapi.json` exact. `src/` contains zero server code. Every DB-backed
   route passes through the load gate (`server_load` checks the route table). Server routes and
   SPA pages never collide (`ServerPath::of_route`).
+- **Load fairness:** Only a token that the database has accepted on this replica gets its own slots,
+  and callers identified by IP together never take more than half of any shared limit. No handler
+  holds a slot, connection, or transaction while it waits on another service; `Outside` is the only
+  way to make such a call. Request bodies are bounded in size, time, and total memory before any
+  work is done for them, and a full memory never refuses a small body such as a reservation's.
 - **Linting gates:** Rust denies warnings, `unsafe`, `unwrap`, `expect`, panics, `todo!`, wildcard
   enum matches, ignored results, `#[allow]` (requiring `#[expect(..., reason = "...")]`),
   `snafu::Whatever`, and ambient clock/env/HTTP/SMTP calls (`clippy.toml`). TypeScript denies
@@ -1798,10 +1917,10 @@ built over the shared API contract in `src/`.
 - **No internal server-side DB retries:** Lost connections return `503` so the caller decides
   whether retrying is safe (avoiding double execution on ambiguous commits).
 - **No cross-tenant transactions or tenant-wide locks:** See [Concurrency](#concurrency).
-- **No HTTP header-read timeout:** Front-end load balancers (such as AWS ALB) buffer slow clients
-  before forwarding requests, and hyper's header timeout also closes idle keep-alive connections,
-  which races with ALB's idle timeout and causes `502`s. Slow uploads still hold no DB connection or
-  load-gate slot because bodies are read before acquiring a slot.
+- **No HTTP header-read timeout:** Front-end load balancers (such as AWS ALB) hold a request until
+  its headers are complete, and hyper's header timeout also closes idle keep-alive connections,
+  which races with ALB's idle timeout and causes `502`s. Load balancers forward a body as it
+  arrives, so bodies do have a deadline, which the load gate enforces (see [Load](#load)).
 - **No dependency-injection framework:** Four capabilities wired in `AppState` don't justify DI
   machinery like `aerosol`.
 - **No sqlx migration runner:** Tidegate's custom runner preserves `schema_migrations` compatibility

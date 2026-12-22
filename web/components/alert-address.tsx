@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Result, Schema } from "effect";
+import { Result } from "effect";
 import { useId, useState } from "react";
 import { type AlertAddress as Address, Email } from "../../src/model.ts";
 import { useCan } from "../lib/access.ts";
@@ -162,8 +162,6 @@ function AddressCard({
   );
 }
 
-const AddressRequest = Schema.Struct({ address: Email });
-
 function SetAddress({
   current,
   onClose,
@@ -174,7 +172,7 @@ function SetAddress({
   const tenant = useTenant();
   const form = useFormChange(
     {
-      call: (payload: typeof AddressRequest.Type) =>
+      call: (payload: { readonly address: string }) =>
         client.tenant.setAlertAddress({ params: { tenant: tenant.id }, payload }),
       touches: touches(tenant.id),
     },
@@ -185,7 +183,11 @@ function SetAddress({
       {...form}
       description={`We'll send a confirmation link (valid for 7 days). Once confirmed, ${tenant.name}'s budget alerts go here instead of to admins by default.`}
       onSubmit={(data) =>
-        form.submit(decodeForm(AddressRequest, { address: text(data, "address").toLowerCase() }))
+        form.submit(
+          Result.map(decodeForm(Email, text(data, "address").toLowerCase()), (address) => ({
+            address,
+          })),
+        )
       }
       submit={current === null ? "Set address" : "Change address"}
       title={current === null ? "Set alert address" : "Change alert address"}

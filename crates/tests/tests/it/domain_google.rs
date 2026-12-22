@@ -5,7 +5,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
 use tidegate_domain::google::{
-    ExchangeFailure, GoogleAccount, IdentityProvider, validate_token_response,
+    ExchangeFailure, GoogleAccount, IdentityProvider, is_authoritative, validate_token_response,
 };
 use tidegate_domain::num::Timestamp;
 
@@ -273,4 +273,23 @@ fn an_answer_that_is_not_a_jwt_is_refused_by_what_is_wrong() {
         r#"{"id_token":"a.bm90IGpzb24.c"}"#,
         ExchangeFailure::MissingClaim,
     );
+}
+
+#[test]
+fn google_is_authoritative_for_gmail_addresses_and_workspace_accounts_alone() {
+    for (email, hosted_domain, authoritative) in [
+        ("ada@gmail.com", None, true),
+        ("ada@example.com", Some("example.com"), true),
+        // A Workspace names its primary domain, and may hold others.
+        ("ada@example.net", Some("example.com"), true),
+        ("ada@example.com", None, false),
+        ("ada@notgmail.com", None, false),
+        ("ada@gmail.com.example.com", None, false),
+    ] {
+        assert_eq!(
+            is_authoritative(email, hosted_domain),
+            authoritative,
+            "{email}, {hosted_domain:?}"
+        );
+    }
 }

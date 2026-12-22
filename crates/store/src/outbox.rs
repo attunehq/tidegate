@@ -12,7 +12,7 @@
 
 use snafu::{ResultExt, Snafu};
 use sqlx::{PgConnection, PgPool};
-use tidegate_domain::ids::{PersonId, TenantId};
+use tidegate_domain::ids::{Email, PersonId, TenantId};
 use tidegate_domain::rules::alerts::{
     Letter, MAIL_ATTEMPTS, MAIL_KEPT_MS, MAIL_LEASE_MS, retry_after,
 };
@@ -64,8 +64,9 @@ impl MailKind {
 pub struct Queued<'a> {
     /// The organization it is about.
     pub tenant: &'a TenantId,
-    /// Where it goes.
-    pub recipient: &'a str,
+    /// Where it goes, as given. Its mailbox ([`Email::mailbox`]) is kept beside it, which the
+    /// day's caps count by.
+    pub recipient: &'a Email,
     /// What it says.
     pub letter: &'a Letter,
     /// What it is.
@@ -89,7 +90,14 @@ pub(crate) async fn enqueue(
         .iter()
         .map(|mail| mail.tenant.as_str())
         .collect::<Vec<_>>();
-    let recipients = mail.iter().map(|mail| mail.recipient).collect::<Vec<_>>();
+    let recipients = mail
+        .iter()
+        .map(|mail| mail.recipient.as_str())
+        .collect::<Vec<_>>();
+    let mailboxes = mail
+        .iter()
+        .map(|mail| mail.recipient.mailbox())
+        .collect::<Vec<_>>();
     let subjects = mail
         .iter()
         .map(|mail| mail.letter.subject.as_str())
@@ -108,12 +116,15 @@ pub(crate) async fn enqueue(
         .collect::<Vec<_>>();
     sqlx::query!(
         "INSERT INTO outbox
-           (tenant_id, recipient, subject, body, kind, requested_by, created_at, due_at)
-         SELECT m.tenant_id, m.recipient, m.subject, m.body, m.kind, m.requested_by, $7, $7
-         FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
-           AS m (tenant_id, recipient, subject, body, kind, requested_by)",
+           (tenant_id, recipient, mailbox, subject, body, kind, requested_by, created_at, due_at)
+         SELECT m.tenant_id, m.recipient, m.mailbox, m.subject, m.body, m.kind, m.requested_by,
+                $8, $8
+         FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
+                     $7::text[])
+           AS m (tenant_id, recipient, mailbox, subject, body, kind, requested_by)",
         &tenants as &[&str],
         &recipients as &[&str],
+        &mailboxes,
         &subjects as &[&str],
         &bodies as &[&str],
         &kinds as &[&str],

@@ -99,8 +99,9 @@ pub enum AccountsError {
 pub struct Person {
     /// Their id.
     pub id: PersonId,
-    /// Their email, which an organization added them by.
-    pub email: Email,
+    /// Their email, which an organization added them by, as it is on file: one recorded under an
+    /// older rule still reads.
+    pub email: String,
     /// Their name, Google's, from their latest sign-in; `None` until their first.
     pub name: Option<String>,
 }
@@ -115,8 +116,10 @@ pub struct Session {
     /// The provider that signed the person in: `None` for a session made before sessions
     /// recorded it, or by a provider this build doesn't know.
     pub provider: Option<SignInProvider>,
-    /// The email the provider vouched for then, which may differ from the person's own: `None`
-    /// for a session made before sessions recorded it. Kept as the provider gave it, unchecked
+    /// The email the provider reported then, which may differ from the person's own: `None` for
+    /// a session made before sessions recorded it. A person may link a Google account whose
+    /// email it doesn't prove, so for Google it is theirs only where
+    /// [`is_authoritative`](tidegate_domain::google::is_authoritative) says so. Kept as the provider gave it, unchecked
     /// by the email's value rule, so a session whose email breaks it still signs its person in.
     pub email: Option<String>,
     /// The domain whose owner manages the account, as the provider named it then (Google's
@@ -137,6 +140,13 @@ pub enum SignIn {
     },
     /// No person has the account or its email, and the policy refuses to make one.
     NotInvited {
+        /// The email the provider reported.
+        email: String,
+    },
+    /// No person has the account, and it doesn't prove its email
+    /// ([`ProviderAccount::proves_email`]), so no one was looked for by it and no one made. The
+    /// same whether or not a person has the email.
+    EmailNotProven {
         /// The email the provider reported.
         email: String,
     },
@@ -267,6 +277,10 @@ impl Accounts {
     /// matches and `policy` says to, makes a new person from the account; then starts a session
     /// (§6.3). The person's name is refreshed from the account.
     ///
+    /// Only an account that proves its email ([`ProviderAccount::proves_email`]) is matched by
+    /// it or made a person: any other may belong to someone who no longer has the address. Such an
+    /// account signs in only the person it is linked to.
+    ///
     /// GitHub is never linked by email: GitHub checks an address once, when it is added, so an
     /// address someone has since lost stays verified on their account. A GitHub account is a
     /// person's only once an admin added them by it ([`find_or_make_github_person`]), once they
@@ -289,7 +303,10 @@ impl Accounts {
             // A person is made only with an email that passes the value rule every stored email
             // does, so their account can always be read back.
             None => match Email::parse(&account.email) {
-                Ok(email) if policy.unmatched(account) == Unmatched::NewPerson => {
+                Ok(email)
+                    if account.proves_email()
+                        && policy.unmatched(account) == Unmatched::NewPerson =>
+                {
                     match self.make_person(account, &email, now).await? {
                         Some(id) => Some(id),
                         // A person with the account or the email was made meanwhile: by this
@@ -304,7 +321,9 @@ impl Accounts {
         };
         let Some(id) = found else {
             let email = account.email.clone();
-            return Ok(if self.email_held(&account.email, None).await? {
+            return Ok(if !account.proves_email() {
+                SignIn::EmailNotProven { email }
+            } else if self.email_held(&account.email, None).await? {
                 SignIn::EmailHeld { email }
             } else {
                 SignIn::NotInvited { email }
@@ -341,8 +360,8 @@ impl Accounts {
     /// The id of the person `account` signs in, refreshing their name: found by the account in
     /// `person_identities`; or, for Google, by `people.google_subject`, where the build before
     /// schema 8 kept it and still reads it (a person that build linked while the two ran side by
-    /// side gets their row here); or, for Google, a person with the account's email who signs in
-    /// with no account at all yet, linked by it, writing both.
+    /// side gets their row here); or, for a Google account that proves its email, a person with
+    /// that email who signs in with no account at all yet, linked by it, writing both.
     ///
     /// A person found by a GitHub account whose email is still one of its no-reply addresses gets
     /// the current one, which follows the account's login, unless someone else has it (an admin
@@ -411,6 +430,9 @@ impl Accounts {
         })?;
         if healed.is_some() {
             return Ok(healed);
+        }
+        if !account.proves_email() {
+            return Ok(None);
         }
         // Only a person no account at all has claimed is linked by email, so another account with
         // the same email can't take over a person who signs in with one already.
@@ -630,10 +652,13 @@ impl Accounts {
         }
         match account.provider {
             SignInProvider::Google => {
-                // Google vouches for its account's email, so an email someone else has is theirs,
-                // whatever account they sign in with: read in the transaction, which holds the
-                // account's row. (A GitHub account's no-reply address vouches for nothing, and
-                // linking never changes the person's email, so GitHub skips this.)
+                // An email someone else has is theirs, whatever account they sign in with: an
+                // account that proves the email is that person's, and one that doesn't claims
+                // an address that isn't its holder's. Read in the transaction, which holds the
+                // account's row. An account whose email no one has may be linked without proving
+                // it, since from then on it is found by its subject, and linking never changes
+                // the person's email. (GitHub skips this: its no-reply address is the account's
+                // own.)
                 let held = sqlx::query_scalar!(
                     r#"SELECT EXISTS (SELECT FROM people WHERE email = $1 AND id <> $2) AS "held!""#,
                     account.email,
@@ -826,7 +851,7 @@ impl Accounts {
         providers.sort_unstable();
         let found = AccountPerson {
             id: parse_row(&row.id, PersonId::parse, "a person's id")?,
-            email: parse_row(&row.email, Email::parse, "a person's email")?,
+            email: row.email,
             name: row.name,
             providers,
         };
@@ -1516,7 +1541,7 @@ pub(crate) fn parse_row<T>(
     })
 }
 
-/// A person from their row's columns, each parsed by its value rule.
+/// A person from their row's columns.
 pub(crate) fn person_of(
     id: &str,
     email: &str,
@@ -1524,7 +1549,7 @@ pub(crate) fn person_of(
 ) -> Result<Person, AccountsError> {
     Ok(Person {
         id: parse_row(id, PersonId::parse, "a person's id")?,
-        email: parse_row(email, Email::parse, "a person's email")?,
+        email: email.to_owned(),
         name,
     })
 }

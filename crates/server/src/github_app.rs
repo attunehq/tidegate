@@ -44,6 +44,7 @@ use url::Url;
 use crate::AppState;
 use crate::http::error::ApiError;
 use crate::log::fields;
+use crate::outside::OutsideError;
 
 /// How often each replica's worker looks for due jobs when nothing wakes it sooner.
 pub const WORK_EVERY: Duration = Duration::from_secs(2);
@@ -60,7 +61,7 @@ pub enum GitHubCallError {
         /// What the call was for, such as `cancel a run`.
         call: &'static str,
         /// The failure.
-        source: reqwest::Error,
+        source: OutsideError,
     },
     /// GitHub answered with a status the call doesn't take.
     #[snafu(display("GitHub answered {status} when asked to {call}"))]
@@ -104,26 +105,27 @@ async fn call(
     let mut bearer = HeaderValue::from_str(&format!("Bearer {token}"))
         .map_err(|_invalid| GitHubCallError::Signing)?;
     bearer.set_sensitive(true);
-    let response = state
+    let answer = state
         .http
-        .request(method, url)
-        .header(AUTHORIZATION, bearer)
-        .header(
-            ACCEPT,
-            HeaderValue::from_static("application/vnd.github+json"),
-        )
-        // GitHub's API refuses a request without one.
-        .header(USER_AGENT, HeaderValue::from_static("Tidegate"))
-        .header(
-            "x-github-api-version",
-            HeaderValue::from_static(API_VERSION),
-        )
-        .send()
+        .call(|client| {
+            client
+                .request(method, url)
+                .header(AUTHORIZATION, bearer)
+                .header(
+                    ACCEPT,
+                    HeaderValue::from_static("application/vnd.github+json"),
+                )
+                // GitHub's API refuses a request without one.
+                .header(USER_AGENT, HeaderValue::from_static("Tidegate"))
+                .header(
+                    "x-github-api-version",
+                    HeaderValue::from_static(API_VERSION),
+                )
+        })
         .await
         .context(UnreachableSnafu { call })?;
-    let status = response.status().as_u16();
-    let body = response.bytes().await.context(UnreachableSnafu { call })?;
-    Ok((status, body))
+    let body = answer.body.context(UnreachableSnafu { call })?;
+    Ok((answer.status.as_u16(), body))
 }
 
 /// The App's own token, now.

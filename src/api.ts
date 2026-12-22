@@ -163,8 +163,9 @@ export class Admission extends HttpApiMiddleware.Service<Admission>()("tidegate/
 
 /**
  * Too many of the caller's own calls were in flight on the replica to serve this one in time: its
- * own volume, where Tidegate's is a 503 `Unavailable`. A caller is its bearer token, or its address
- * without one. Nothing changed; retry after `retryAfter` seconds, as `Retry-After` says too.
+ * own volume, where Tidegate's is a 503 `Unavailable`. A caller is its bearer token, once the
+ * replica has seen it authenticate, or else its address. Nothing changed; retry after `retryAfter`
+ * seconds, as `Retry-After` says too.
  */
 export class TooManyRequests extends Schema.TaggedError<TooManyRequests>()(
   "TooManyRequests",
@@ -416,8 +417,8 @@ export class UnknownBudget extends Schema.TaggedError<UnknownBudget>()(
 
 /**
  * Setting the alert address would mail a confirmation, but too many were mailed in the last day:
- * five to the address, from every organization together, or ten from this organization. Nothing
- * changed; the address before, if any, stands.
+ * five to the mailbox (an address and its `+tag`s), from every organization together, or ten from
+ * this organization. Nothing changed; the address before, if any, stands.
  */
 export class TooManyConfirmations extends Schema.TaggedError<TooManyConfirmations>()(
   "TooManyConfirmations",

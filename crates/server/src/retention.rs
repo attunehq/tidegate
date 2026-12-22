@@ -21,7 +21,8 @@ use tidegate_store::retention::{self, Mode, Purge, RetentionError};
 
 use crate::AppState;
 use crate::deployment::{BoxError, BoxFuture};
-use crate::log::fields;
+use crate::log::{ErrorCause, fields};
+use crate::printable::table_row;
 
 /// What each organization keeps of its spend. The deployment supplies it
 /// ([`crate::deployment::Deployment::retention`]); the purge asks it for every organization each
@@ -229,30 +230,34 @@ fn log_purge(state: &AppState, purge: &TenantPurge) {
 /// reservations, lines, charges, spend rows, and denials. One that keeps everything shows
 /// `forever` for its cutoff, and dashes; one that failed shows its error.
 pub fn purge_table(purges: &[TenantPurge]) -> String {
-    let header =
-        "id\tcutoff\tkept since\treservations\tlines\tcharges\tspend rows\tdenials".to_owned();
-    let lines = purges.iter().map(|purge| match &purge.outcome {
-        Ok(None) => format!("{}\tforever\t-\t-\t-\t-\t-\t-", purge.tenant.as_str()),
-        Ok(Some(done)) => format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            purge.tenant.as_str(),
-            done.cutoff.get(),
-            done.kept_since
-                .map_or_else(|| "-".to_owned(), |at| at.get().to_string()),
-            done.purged.reservations,
-            done.purged.lines,
-            done.purged.charges,
-            done.purged.spend_rows,
-            done.purged.denials,
-        ),
-        Err(error) => format!(
-            "{}\tERROR: {}",
-            purge.tenant.as_str(),
-            snafu::Report::from_error(error)
-        ),
+    let header = table_row(&[
+        "id",
+        "cutoff",
+        "kept since",
+        "reservations",
+        "lines",
+        "charges",
+        "spend rows",
+        "denials",
+    ]);
+    let lines = purges.iter().map(|purge| {
+        let id = purge.tenant.as_str();
+        match &purge.outcome {
+            Ok(None) => table_row(&[id, "forever", "-", "-", "-", "-", "-", "-"]),
+            Ok(Some(done)) => table_row(&[
+                id,
+                &done.cutoff.get().to_string(),
+                &done
+                    .kept_since
+                    .map_or_else(|| "-".to_owned(), |at| at.get().to_string()),
+                &done.purged.reservations.to_string(),
+                &done.purged.lines.to_string(),
+                &done.purged.charges.to_string(),
+                &done.purged.spend_rows.to_string(),
+                &done.purged.denials.to_string(),
+            ]),
+            Err(error) => table_row(&[id, &format!("ERROR: {}", ErrorCause::of(error).0)]),
+        }
     });
-    std::iter::once(header)
-        .chain(lines)
-        .map(|line| line + "\n")
-        .collect()
+    std::iter::once(header).chain(lines).collect()
 }

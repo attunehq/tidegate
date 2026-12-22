@@ -175,6 +175,7 @@ column outbox.sent_at bigint
 column outbox.failed_at bigint
 column outbox.last_error text
 column outbox.requested_by text COLLATE "C"
+column outbox.mailbox text COLLATE "C"
 column people.id text COLLATE "C" NOT NULL
 column people.email text COLLATE "C" NOT NULL
 column people.name text

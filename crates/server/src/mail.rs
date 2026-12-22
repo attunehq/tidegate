@@ -142,14 +142,16 @@ impl Smtp {
 impl RawMailer for Smtp {
     fn send<'a>(&'a self, mail: Outgoing<'a>) -> BoxFuture<'a, Result<(), MailError>> {
         Box::pin(async move {
-            let to = mail.to.parse::<Mailbox>().map_err(|error| MailError {
+            // Read as an address alone, never as a mailbox, whose syntax can hold a name and
+            // another address: the mail goes to exactly what the outbox holds, or nowhere.
+            let to = mail.to.parse::<Address>().map_err(|error| MailError {
                 summary: "the recipient is not an address the mailer can send to".to_owned(),
                 detail: error.to_string(),
                 retry: Retry::Never,
             })?;
             let message = Message::builder()
                 .from(self.from.clone())
-                .to(to)
+                .to(Mailbox::new(None, to))
                 .subject(mail.subject)
                 .header(ContentType::TEXT_PLAIN)
                 .header(AutoSubmitted)
@@ -257,6 +259,12 @@ pub async fn check_alerts_once(state: &AppState) {
                         ("tenant", tenant.as_str().into()),
                         ("person", person.as_str().into()),
                     ]),
+                );
+            }
+            for tenant in &checked.unusable {
+                state.log.warning(
+                    "An organization's alert address on file isn't an address, so its admins were mailed",
+                    fields([("tenant", tenant.as_str().into())]),
                 );
             }
             for (tenant, budget, error) in &checked.failures {

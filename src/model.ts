@@ -80,12 +80,21 @@ export const PersonId = Schema.String.check(
 export type PersonId = typeof PersonId.Type;
 
 /**
- * An email address, in lower case, as people are added by and Google names them. Only its shape
- * is checked: Google says whether a person holds it, when they sign in.
+ * An email address, in lower case, as people are added by and Google names them: the plain ASCII
+ * address alone (a dot-atom of at most 64 characters, `@`, and a domain of letter-digit-hyphen
+ * labels with at least one dot), with no name, brackets, quotes, or comments. Only its form is
+ * checked: Google says whether a person holds it, when they sign in. It is the rule for an address
+ * someone gives now: one on file may be older than the rule, and is read as a string.
  */
 export const Email = Schema.String.check(
-  Schema.isPattern(/^[^\sA-Z@]+@[^\sA-Z@]+\.[^\sA-Z@]+$/),
-  Schema.isMaxLength(254),
+  Schema.isPattern(
+    /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/,
+    { message: "Enter a plain email address, such as ada@example.com" },
+  ),
+  Schema.isPattern(/^[^@]{1,64}@/, {
+    message: "Enter a plain email address, such as ada@example.com",
+  }),
+  Schema.isMaxLength(254, { message: "Enter a plain email address, such as ada@example.com" }),
 );
 
 /**
@@ -93,7 +102,9 @@ export const Email = Schema.String.check(
  * letters, digits, and hyphens. GitHub says whose account it is when they are added, and Tidegate
  * keeps the account by its id from then on, which no rename changes.
  */
-export const GitHubLogin = Schema.String.check(Schema.isPattern(/^[a-z0-9-]{1,39}$/));
+export const GitHubLogin = Schema.String.check(
+  Schema.isPattern(/^[a-z0-9-]{1,39}$/, { message: "Enter a GitHub username, such as ada" }),
+);
 
 /** The domain of GitHub's no-reply addresses, `<id>+<login>@users.noreply.github.com`. */
 const NOREPLY = /^\d+\+([a-z0-9-]{1,39})@users\.noreply\.github\.com$/;
@@ -114,7 +125,8 @@ export type PersonRole = typeof PersonRole.Type;
 /** A person in an organization, with their role there. */
 export const Member = Schema.Struct({
   person: PersonId,
-  email: Email,
+  /** Their email, as it is on file: one recorded under an older rule is still listed. */
+  email: Schema.String,
   /**
    * Their name, as their latest sign-in gave it (or GitHub, when added by their GitHub login), or
    * null until then.
@@ -126,7 +138,7 @@ export type Member = typeof Member.Type;
 
 /**
  * A person an admin added, and whether Tidegate mailed them that it did: not when it sends no
- * mail, when they were a member already, or when their address, or the admin, has had the day's
+ * mail, when they were a member already, or when their mailbox, or the admin, has had the day's
  * invitation mail.
  */
 export const AddedMember = Schema.Struct({ ...Member.fields, mailed: Schema.Boolean });
@@ -183,7 +195,8 @@ export type LinkStart = typeof LinkStart.Type;
 export const Account = Schema.Struct({
   person: Schema.Struct({
     id: PersonId,
-    email: Email,
+    /** Their email, as it is on file. */
+    email: Schema.String,
     name: Schema.NullOr(Schema.String),
     providers: Schema.Array(SignInProvider),
   }),
@@ -1055,8 +1068,8 @@ export const Change = Schema.Union([
   Schema.TaggedStruct("Deployment", {
     kind: Kind,
     summary: Summary,
-    /** The person the entry is about, if any. */
-    subject: Schema.NullOr(Email),
+    /** The email of the person the entry is about, if any, as it was recorded. */
+    subject: Schema.NullOr(Schema.String),
     details: Schema.Record(Schema.String, Schema.Unknown),
   }),
 ]);

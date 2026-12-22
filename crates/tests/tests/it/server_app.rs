@@ -3,6 +3,8 @@
 
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -17,7 +19,7 @@ use tidegate_server::{router, router_with, routes};
 use tidegate_store::migrations::REQUIRED_VERSION;
 use tidegate_store::pool::{self, DatabaseConfig};
 
-use crate::server_support::{app, get, send, state_with};
+use crate::server_support::{app, get, send, state, state_with};
 use crate::store_migrations::EXTRA;
 use crate::support::TestDatabase;
 
@@ -81,8 +83,74 @@ async fn is_not_ready_until_a_deployments_own_schema_is_new_enough_too() {
     assert_eq!(lines.all()[0]["cause"], expected);
 
     EXTRA.migrate(&database.pool).await.unwrap();
-    let ready = get(&app, "/ready").await;
+    // The last check answers for a second.
+    let ready = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let answer = get(&app, "/ready").await;
+            if answer.status.as_u16() == 200 {
+                return answer;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("it is ready within a few seconds");
     assert_eq!((ready.status.as_u16(), ready.body.as_str()), (200, "ready"));
+}
+
+#[tokio::test]
+async fn probes_at_once_share_one_check_which_never_answers_ready_past_the_start_of_draining() {
+    let database = TestDatabase::new().await;
+    let taken = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&taken);
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .before_acquire(move |_, _| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(true) })
+        })
+        .connect(&database.url())
+        .await
+        .unwrap();
+    let (state, _) = state_with(pool.clone(), Duration::from_secs(30), None);
+    let app = router(state.clone());
+
+    // Twenty probes, while another call has the pool's connection.
+    let held = pool.acquire().await.unwrap();
+    let before = taken.load(Ordering::Relaxed);
+    let probes: Vec<_> = (0..20)
+        .map(|_| {
+            let app = app.clone();
+            tokio::spawn(async move { get(&app, "/ready").await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(held);
+    for answer in probes {
+        assert_eq!(answer.await.unwrap().status.as_u16(), 200);
+    }
+    assert_eq!(get(&app, "/ready").await.status.as_u16(), 200);
+    assert_eq!(
+        taken.load(Ordering::Relaxed) - before,
+        1,
+        "times they took a connection"
+    );
+
+    // Its answer isn't good once draining starts, though it is under a second old.
+    state.draining.start();
+    assert_eq!(get(&app, "/ready").await.status.as_u16(), 503);
+}
+
+#[tokio::test]
+async fn is_not_ready_if_draining_starts_while_it_checks() {
+    let (state, _) = state();
+    let app = router(state.clone());
+    let held = state.pool.acquire().await.unwrap();
+    let probe = tokio::spawn(async move { get(&app, "/ready").await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    state.draining.start();
+    drop(held);
+    assert_eq!(probe.await.unwrap().body, "stopping");
 }
 
 #[tokio::test]

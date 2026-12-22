@@ -681,6 +681,7 @@ impl SignInPolicy for Worded {
             | CallbackRefusal::NotSignedIn { .. }
             | CallbackRefusal::ProviderFailed { .. }
             | CallbackRefusal::NotInvited { .. }
+            | CallbackRefusal::EmailNotProven { .. }
             | CallbackRefusal::EmailHeld { .. }
             | CallbackRefusal::NotAdmitted { .. }
             | CallbackRefusal::LinkedElsewhere { .. } => None,

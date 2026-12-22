@@ -35,6 +35,8 @@ use axum::response::Response;
 use serde::Serialize;
 use tidegate_store::clock::Clock;
 
+use crate::printable::printable_json;
+
 /// What made a response fail, for the request's log line. Never sent to the client.
 #[derive(Clone, Debug)]
 pub struct ErrorCause(pub String);
@@ -156,17 +158,21 @@ impl Log {
 
     /// Writes a line's JSON synchronously.
     fn write_sync(&self, line: &impl Serialize) {
-        let encoded = serde_json::to_string(line);
-        let text = match &encoded {
-            Ok(text) => text.as_str(),
-            // Every line is strings, numbers, and a map with string keys, which always encode.
-            Err(_encoding_error) => {
-                r#"{"level":"ERROR","message":"a log line could not be encoded"}"#
-            }
-        };
+        let text = encoded(line);
         match &self.sink {
-            Sink::Stdout => write_stdout_line(text),
-            Sink::Sync(sink) => sink.write(text),
+            Sink::Stdout => write_stdout_line(&text),
+            Sink::Sync(sink) => sink.write(&text),
+        }
+    }
+}
+
+/// A line's JSON, with what a terminal would act on escaped, since people read the log in one.
+fn encoded(line: &impl Serialize) -> String {
+    match serde_json::to_string(line) {
+        Ok(text) => printable_json(text),
+        // Every line is strings, numbers, and a map with string keys, which always encode.
+        Err(_encoding_error) => {
+            r#"{"level":"ERROR","message":"a log line could not be encoded"}"#.to_owned()
         }
     }
 }
@@ -203,7 +209,7 @@ struct OwnedRequestLine {
 }
 
 impl OwnedRequestLine {
-    /// Serializes this record directly into `writer` followed by a newline.
+    /// Writes this record's JSON to `writer`, followed by a newline.
     fn write_to(&self, writer: &mut impl std::io::Write) {
         let record = RequestLine {
             timestamp: format_timestamp(self.now_ms),
@@ -215,15 +221,9 @@ impl OwnedRequestLine {
             duration_ms: self.duration_ms,
             cause: self.cause.as_deref(),
         };
-        match serde_json::to_writer(&mut *writer, &record) {
-            Ok(()) => match writer.write_all(b"\n") {
-                Ok(()) | Err(_) => {}
-            },
-            Err(_encoding_error) => match writer.write_all(
-                b"{\"level\":\"ERROR\",\"message\":\"a log line could not be encoded\"}\n",
-            ) {
-                Ok(()) | Err(_) => {}
-            },
+        match writeln!(writer, "{}", encoded(&record)) {
+            // As for stdout: a write the log can't make has nowhere else to go.
+            Ok(()) | Err(_) => {}
         }
     }
 }

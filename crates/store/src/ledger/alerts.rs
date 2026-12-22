@@ -27,7 +27,7 @@ use tidegate_domain::model::{
 use tidegate_domain::num::{AlertPercent, Timestamp};
 use tidegate_domain::rules::alerts::{
     ALERT_COOLDOWN_MS, AddressOnFile, AlertMail, CONFIRMATION_CAP_MS, CONFIRMATION_LIFETIME_MS,
-    CONFIRMATION_RESEND_MS, CONFIRMATIONS_PER_ADDRESS, CONFIRMATIONS_PER_ORGANIZATION, Fired,
+    CONFIRMATION_RESEND_MS, CONFIRMATIONS_PER_MAILBOX, CONFIRMATIONS_PER_ORGANIZATION, Fired,
     Firing, Member, alert_letter, allows_alerts, check, confirmation_letter, recipients,
 };
 use tidegate_domain::rules::slack::alert_post;
@@ -130,7 +130,8 @@ impl Ledger<'_> {
         .transpose()
     }
 
-    /// The organization's alert address, and whether it is confirmed.
+    /// The organization's alert address, and whether it is confirmed. None when what is on file
+    /// isn't an address ([`on_file`]), so an admin can set another.
     pub async fn alert_address(
         &mut self,
         _grant: &Grant<Audit>,
@@ -145,16 +146,17 @@ impl Ledger<'_> {
         .context(QuerySnafu {
             doing: "reading the alert address",
         })?;
-        match row {
-            None => Ok(AlertAddress {
+        let on_file = row.and_then(|row| on_file(&row.address, row.confirmed));
+        Ok(match on_file {
+            None => AlertAddress {
                 address: None,
                 confirmed: false,
-            }),
-            Some(row) => Ok(AlertAddress {
-                address: Some(Email::parse(&row.address).map_err(invalid("an alert address"))?),
-                confirmed: row.confirmed,
-            }),
-        }
+            },
+            Some(AddressOnFile { address, confirmed }) => AlertAddress {
+                address: Some(address),
+                confirmed,
+            },
+        })
     }
 
     /// Sets the organization's alert address, and queues the mail that asks someone there to
@@ -164,8 +166,8 @@ impl Ledger<'_> {
     /// A new address replaces the one before, confirmed or not, and waits for its own
     /// confirmation; it is recorded. The same address again, while unconfirmed, mails a new link,
     /// if the last was mailed over [`CONFIRMATION_RESEND_MS`] ago, and records nothing; the same
-    /// address, confirmed, changes nothing. A change that would mail a link, when the address or
-    /// the organization has had its day's links ([`CONFIRMATIONS_PER_ADDRESS`],
+    /// address, confirmed, changes nothing. A change that would mail a link, when the address's
+    /// mailbox ([`Email::mailbox`]) or the organization has had its day's links ([`CONFIRMATIONS_PER_MAILBOX`],
     /// [`CONFIRMATIONS_PER_ORGANIZATION`]), is refused and changes nothing. Two statements: the
     /// address, under its row's lock, then the mail, if any.
     pub async fn set_alert_address(
@@ -188,12 +190,13 @@ impl Ledger<'_> {
                           OR old.token_expires_at > $3 + $5::bigint - $6::bigint)
                  ) AS mails
                ), recent AS (
-                 SELECT count(*) FILTER (WHERE recipient = $2) AS to_address,
+                 SELECT count(*) FILTER (WHERE coalesce(mailbox = $10, recipient = $2))
+                          AS to_mailbox,
                         count(*) FILTER (WHERE tenant_id = $1) AS from_organization
                  FROM outbox
                  WHERE kind = 'alert_address_confirmation' AND created_at > $3 - $7::bigint
                ), allowed AS (
-                 SELECT NOT w.mails OR (r.to_address < $8 AND r.from_organization < $9) AS ok
+                 SELECT NOT w.mails OR (r.to_mailbox < $8 AND r.from_organization < $9) AS ok
                  FROM wanted w, recent r
                ), set AS (
                  INSERT INTO alert_addresses AS a
@@ -223,8 +226,9 @@ impl Ledger<'_> {
             CONFIRMATION_LIFETIME_MS,
             CONFIRMATION_RESEND_MS,
             CONFIRMATION_CAP_MS,
-            CONFIRMATIONS_PER_ADDRESS,
+            CONFIRMATIONS_PER_MAILBOX,
             CONFIRMATIONS_PER_ORGANIZATION,
+            address.mailbox(),
         )
         .fetch_one(&mut *self.conn)
         .await
@@ -241,7 +245,7 @@ impl Ledger<'_> {
             let letter = confirmation_letter(&organization, address, origin, token.expose());
             let queued = [Queued {
                 tenant: &self.tenant,
-                recipient: address.as_str(),
+                recipient: address,
                 letter: &letter,
                 kind: MailKind::AlertAddressConfirmation,
                 requested_by: None,
@@ -288,7 +292,16 @@ impl Ledger<'_> {
     }
 }
 
-/// A member's alert setting, as the statements above read it.
+/// An organization's alert address as its row holds it, if it is one. A row older than the rule for
+/// an email may break it, and mail to it can't be relied on to reach it, so it counts as no
+/// address: the organization's admins get its alerts, and one of them can set another.
+fn on_file(address: &str, confirmed: bool) -> Option<AddressOnFile> {
+    let address = Email::parse(address).ok()?;
+    Some(AddressOnFile { address, confirmed })
+}
+
+/// A member's alert setting, as the statements above read it. A member whose email isn't an address
+/// is mailed no alerts, as the alert job skips them.
 fn preference(
     role: &str,
     setting: Option<bool>,
@@ -298,31 +311,27 @@ fn preference(
     confirmed: bool,
     mail: bool,
 ) -> Result<AlertPreference, LedgerError> {
-    let member = Member {
-        email: Email::parse(email).map_err(invalid("a person's email"))?,
-        role: person_role(role)?,
-        setting,
-        signed_in,
-    };
-    let address = address
-        .map(|address| {
-            Ok::<_, LedgerError>(AddressOnFile {
-                address: Email::parse(address).map_err(invalid("an alert address"))?,
-                confirmed,
-            })
-        })
-        .transpose()?;
+    let role = person_role(role)?;
+    let address = address.and_then(|address| on_file(address, confirmed));
     let emailed = mail
-        && recipients(address.as_ref(), std::slice::from_ref(&member))
-            .iter()
-            .any(|recipient| recipient.email == member.email);
+        && Email::parse(email).is_ok_and(|email| {
+            let member = Member {
+                email,
+                role,
+                setting,
+                signed_in,
+            };
+            recipients(address.as_ref(), std::slice::from_ref(&member))
+                .iter()
+                .any(|recipient| recipient.email == member.email)
+        });
     Ok(AlertPreference { setting, emailed })
 }
 
 /// Confirms an organization's alert address, from the token its link carried: answers the
 /// organization's name and the address, or `None` for a token that is no link's, one already
-/// used, one whose week is up, or one of an organization being purged. One statement; not
-/// recorded in the history, since no member makes it, and the address's setting was.
+/// used, one whose week is up, one of an address that isn't one ([`on_file`]), or one of an
+/// organization being purged. One statement; not recorded in the history, since no member makes it, and the address's setting was.
 pub async fn confirm_alert_address(
     pool: &PgPool,
     clock: &Clock,
@@ -344,14 +353,14 @@ pub async fn confirm_alert_address(
     .context(QuerySnafu {
         doing: "confirming an alert address",
     })?;
-    row.map(|row| {
-        Ok(ConfirmedAlertAddress {
-            organization: OrganizationName::parse(&row.name)
-                .map_err(invalid("an organization's name"))?,
-            address: Email::parse(&row.address).map_err(invalid("an alert address"))?,
-        })
-    })
-    .transpose()
+    let Some((name, on_file)) = row.and_then(|row| Some((row.name, on_file(&row.address, true)?)))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ConfirmedAlertAddress {
+        organization: OrganizationName::parse(&name).map_err(invalid("an organization's name"))?,
+        address: on_file.address,
+    }))
 }
 
 /// What one check of every budget's alerts did.
@@ -368,6 +377,9 @@ pub struct AlertsChecked {
     /// The members it left out of the mail because their email on file isn't an address, each
     /// by their organization and person id, never the address.
     pub skipped: Vec<(TenantId, PersonId)>,
+    /// The organizations whose alert address on file isn't one, so their admins were mailed
+    /// instead.
+    pub unusable: Vec<TenantId>,
     /// The budgets it couldn't check or record, each by its organization and id, with why. The
     /// next check tries them again.
     pub failures: Vec<(String, String, LedgerError)>,
@@ -527,6 +539,9 @@ pub async fn check_alerts(
                         .into_iter()
                         .map(|person| (alerted.tenant.clone(), person)),
                 );
+                if recorded.unusable {
+                    checked.unusable.push(alerted.tenant.clone());
+                }
             }
             Err(error) => checked.failures.push((
                 alerted.tenant.as_str().to_owned(),
@@ -673,6 +688,8 @@ struct RecordedFirings {
     posted: usize,
     /// The members it left out, whose email on file isn't an address.
     skipped: Vec<PersonId>,
+    /// Whether the organization's alert address on file isn't one, so it was left out.
+    unusable: bool,
 }
 
 /// Records a budget's alerts that fired, in one short transaction of its own, and queues what
@@ -765,6 +782,7 @@ async fn record_firings(
     let mut mailed = 0;
     let mut posted = 0;
     let mut skipped = Vec::new();
+    let mut unusable = false;
     if !fired.is_empty() {
         let message = AlertMail {
             tenant: &alerted.tenant,
@@ -777,6 +795,7 @@ async fn record_firings(
         if deliveries.mail {
             let members = recipients_of(&mut transaction, &alerted.tenant).await?;
             skipped = members.skipped;
+            unusable = members.unusable;
             let letters = recipients(members.address.as_ref(), &members.members)
                 .into_iter()
                 .map(|recipient| {
@@ -790,7 +809,7 @@ async fn record_firings(
                 .iter()
                 .map(|(recipient, letter)| Queued {
                     tenant: &alerted.tenant,
-                    recipient: recipient.as_str(),
+                    recipient,
                     letter,
                     kind: MailKind::BudgetAlert,
                     requested_by: None,
@@ -844,6 +863,7 @@ async fn record_firings(
         mailed,
         posted,
         skipped,
+        unusable,
     })
 }
 
@@ -901,6 +921,8 @@ async fn channels_of(
 struct RecipientsOf {
     /// Its alert address, if it has one.
     address: Option<AddressOnFile>,
+    /// Whether it has one on file that isn't an address, so it is as if it had none.
+    unusable: bool,
     /// Its members.
     members: Vec<Member>,
     /// The members left out, whose email on file isn't an address: one bad row leaves its member
@@ -933,16 +955,17 @@ async fn recipients_of(
     .context(QuerySnafu {
         doing: "reading an organization's alert recipients",
     })?;
-    let mut address = None;
+    // Every row carries the organization's one alert address, if it has one.
+    let stored = rows
+        .first()
+        .and_then(|row| Some((row.address.clone()?, row.confirmed)));
+    let address = stored
+        .as_ref()
+        .and_then(|(address, confirmed)| on_file(address, *confirmed));
+    let unusable = stored.is_some() && address.is_none();
     let mut members = Vec::new();
     let mut skipped = Vec::new();
     for row in rows {
-        if let (None, Some(on_file)) = (&address, &row.address) {
-            address = Some(AddressOnFile {
-                address: Email::parse(on_file).map_err(invalid("an alert address"))?,
-                confirmed: row.confirmed,
-            });
-        }
         if let (Some(person), Some(email), Some(role)) = (row.person, row.email, row.role) {
             match Email::parse(&email) {
                 Ok(email) => members.push(Member {
@@ -958,6 +981,7 @@ async fn recipients_of(
     }
     Ok(RecipientsOf {
         address,
+        unusable,
         members,
         skipped,
     })

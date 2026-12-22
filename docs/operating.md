@@ -189,6 +189,8 @@ Check the exact response Tidegate returned:
 | `422 {"_tag":"UnknownMeter","meter":...}`                                         | Meter ID isn't defined in this org; define it on **Settings > Meters** or fix the caller's meter ID.     |
 | `409 {"_tag":"ReservationConflict","id":...}`                                     | Caller reused a reservation ID with different quantities or labels (caller bug).                         |
 | `400 {"_tag":"BadRequest","message":...}` or `415 UnsupportedMediaType`           | Malformed request payload or missing JSON content type; `message` pinpoints the error (caller bug).      |
+| `413 {"_tag":"PayloadTooLarge",...}`                                              | Request body over 128 KiB (2 MiB for spend queries and MCP, 25 MiB for GitHub webhooks) (caller bug).    |
+| `408 {"_tag":"RequestTimeout",...}`                                               | The request body took over 10 seconds to arrive: a stalled client or a very slow network. Safe to retry. |
 | Any failure on a settlement                                                       | Vendor call succeeded, but actual cost wasn't recorded; reservation remains at its estimate.             |
 
 Every Tidegate error returns JSON with `_tag`, a plain-sentence `message`, and error-specific
@@ -258,9 +260,11 @@ restarted.
 
 Each replica queues database-backed requests FIFO against `DATABASE_POOL_SIZE` (default 10) slots,
 capping any single caller (API key, user session, agent, or client IP) at `LOAD_PER_CALLER` (4)
-and spend reports at 1 per caller / 2 per replica. If estimated queue + execution time exceeds
-`LOAD_BUDGET_MS` (5s default; 15s for spend reports), the request is rejected immediately without
-executing ([deploy.md](deploy.md#load)).
+and spend reports at 1 per caller / 2 per replica. A token that hasn't authenticated on the replica
+in the last hour, which includes every token just after a deploy, counts as its client IP for its
+first request. All client IPs together get at most half of the slots.
+If estimated queue + execution time exceeds `LOAD_BUDGET_MS` (5s default; 15s for spend reports),
+the request is rejected immediately without executing ([deploy.md](deploy.md#load)).
 
 - **`429 TooManyRequests`:** one caller saturated its own concurrency allowance while other
   callers remain unaffected. `Retry-After` indicates queue drain time. Have the caller reduce
@@ -269,10 +273,20 @@ executing ([deploy.md](deploy.md#load)).
 - **`503 Unavailable` (`code: "busy"`):** the replica's entire pool is saturated across callers,
   either from traffic growth or slow Postgres queries holding slots too long. Check
   [the database](#the-database-is-busy) and slow request logs first; if Postgres is healthy, add
-  replicas (keeping total pool connections within `max_connections`).
+  replicas (keeping total pool connections within `max_connections`). If only sign-ins, OAuth
+  requests, webhooks, invalid tokens, and the first request from each key after a deploy or an idle
+  hour get `503` while other requests with working keys don't, the half of the slots that client IPs
+  share is full. The logged `cause` says `the replica's memory for request bodies is full` when the
+  limit reached was that memory instead. That `503` usually goes to an upload that stalled or was
+  slow, or to a caller with many requests queued, which Tidegate cut off to make room. Almost every reservation and settlement is small
+  enough (up to 8 KiB) not to need that room.
 - **`503 Unavailable` (`code: "database_unavailable"`):** a dropped DB connection or pool timeout.
   A brief burst right after a Postgres restart or failover is normal as idle connections recycle
   and clears within a second. If it persists, see [Database unreachable](#database-unreachable).
+
+A sign-in or integration that fails with `this replica has too many calls to other services in
+flight` in the logged `cause` reached the limit on requests waiting for Google, GitHub, or Slack,
+which usually means one of them is responding slowly.
 
 Count load rejections by status, path, and cause:
 
@@ -378,6 +392,7 @@ past migration 6 is restoring a pre-migration snapshot, losing all subsequent re
 | Google: `Error 403: org_internal`                                    | User isn't in the Google Workspace owning the Internal OAuth consent screen                                           | Expected if restricted; otherwise switch consent screen to External (Tidegate still only admits invited emails)                                                                                                                                                                                                                     |
 | Tidegate `Not signed in`: "Google's answer couldn't be used"         | Token exchange with Google failed; check `/auth/callback` logs (`A sign-in failed`, `cause`)                          | `the token endpoint answered 401`: `GOOGLE_CLIENT_SECRET` is wrong or deleted; add a new secret, deploy, restart, then delete the old one. `the token endpoint could not be reached`: replicas lack egress to `https://oauth2.googleapis.com`. Otherwise file a bug with the log line                                               |
 | Tidegate `Not in Tidegate yet`                                       | The organization hasn't added this email                                                                              | Have an admin add them on **Settings > People** ([Add a person](#add-a-person-or-make-the-organization))                                                                                                                                                                                                                            |
+| Tidegate `Google can't confirm your email`                           | An unlinked personal Google account with a non-Gmail address, which Google verified only once                         | Sign in with a Gmail or Google Workspace account for the address, or have an admin add their GitHub username on **Settings > People**. The page is the same whether or not the address was added                                                                                                                                    |
 | Tidegate `Sign-in expired`                                           | Sign-in took > 10 minutes, browser dropped the cookie, or flow started on a different origin                          | Retry sign-in from `PUBLIC_ORIGIN`                                                                                                                                                                                                                                                                                                  |
 | GitHub: "The `redirect_uri` is not associated with this application" | OAuth App callback URL isn't `<PUBLIC_ORIGIN>/auth/github/callback`                                                   | Update callback URL in GitHub (**Settings > Developer settings > OAuth Apps**)                                                                                                                                                                                                                                                      |
 | GitHub: `404` on `github.com/login/oauth/authorize`                  | `GITHUB_CLIENT_ID` doesn't match an existing OAuth App                                                                | Verify `GITHUB_CLIENT_ID` against GitHub                                                                                                                                                                                                                                                                                            |
@@ -411,7 +426,10 @@ the outbox every 5 seconds (DESIGN.md, "Alerts"). Check these steps in order:
    address plus opted-in members who have signed in at least once. Users who have never signed in
    are never emailed. Admins default to on unless the org has a confirmed alert address; members
    default to off (**Settings > Your account**). If `Budget alerts fired` logs `mails: 0`, nobody
-   was eligible.
+   was eligible. If an email on file isn't a plain address (possible only for one stored before
+   schema 24), alerts skip it and log `An organization's alert address on file isn't an address, so
+   its admins were mailed` or `A member's email on file isn't an address, so budget alerts skipped
+   them`; see [Emails on file](deploy.md#emails-on-file-schema-24).
 4. **Did SMTP delivery succeed?** Check [Mail in the outbox](#mail-in-the-outbox) for attempts and
    `last_error`. Logs show `Mail sent`, `Sending mail failed; it will be tried again`, or
    `Sending mail failed, and it won't be tried again` (with `mail`, `kind`, `tenant`, and `error`; never
@@ -427,8 +445,12 @@ the outbox every 5 seconds (DESIGN.md, "Alerts"). Check these steps in order:
 | Alert fired, no outbox row                     | No eligible recipients at firing time                                            | Review steps 1 and 3                                                                                                               |
 
 Alert-address confirmation emails use the same outbox (`kind: alert_address_confirmation`).
-Resending sends a fresh 7-day link (max 1/minute, 5/day per address across all orgs, 10/day per
-org; exceeding limits returns `TooManyConfirmations` until the next day).
+Resending sends a fresh 7-day link, at most once a minute. Two daily limits also apply, and
+exceeding either returns `TooManyConfirmations` until the next day:
+
+- 5 per mailbox across all orgs. An address and its `+tag` variants share one mailbox, as do a Gmail
+  address's spellings with and without dots, so a new address can be over the limit already.
+- 10 per org.
 
 ### Slack posts aren't arriving
 
@@ -481,7 +503,8 @@ on every replica: reserving minutes, cancelling denied runs, and counting finish
    and `/github/webhook` returns `404`.
 2. **Are webhooks arriving?** Check `POST /github/webhook` in logs: `202` = job/run accepted,
    `204` = ping or ignored event, `401` = signature mismatch against `GITHUB_APP_WEBHOOK_SECRET`,
-   `400` = invalid payload. If no lines appear, inspect **Recent Deliveries** in the GitHub App's
+   `400` = invalid payload, `503` = turned away for load ([above](#calls-turned-away-for-load)). If
+   no lines appear, inspect **Recent Deliveries** in the GitHub App's
    **Advanced** settings to check reachability. GitHub doesn't auto-retry failed webhooks, so use
    **Redeliver** (idempotent on already-received events).
 3. **Is the installation connected?** Run [GitHub connections](#github-connections). Webhooks for
@@ -1055,7 +1078,8 @@ Revoked keys are permanently deleted and cannot be restored. To issue a replacem
 Admins invite users on **Settings > People** by email (Google sign-in) or, if configured, by
 GitHub username (bound to their numeric GitHub ID so username changes don't break access). Create
 the organization once with its initial admin using `create-organization` (prints its ID,
-`org_default`):
+`org_default`). An email must be a Gmail address or belong to a Google Workspace account, because
+Tidegate matches a Google account to an email only when Google can confirm who holds it:
 
 ```sh
 tidegate create-organization "<name>" <admin email>
@@ -1094,7 +1118,7 @@ Without `--yes`, it dry-runs and prints what it would do.
 Because Tidegate prevents removing the last admin, this is only needed if every admin is locked
 out of their sign-in provider. This is the one recovery step performed in SQL and is not recorded
 in audit history. With authorization from the organization's owner, grant admin access to a
-lowercase Google email in a read-write `psql` session:
+lowercase Gmail or Google Workspace email in a read-write `psql` session:
 
 ```sh
 psql "$DATABASE_URL" -c "

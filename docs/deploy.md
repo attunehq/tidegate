@@ -44,7 +44,7 @@ sizing. See [DESIGN.md](../DESIGN.md#server) for the architecture behind it.
 | `erase-person [--yes] <email>`             | Manual, for user erasure requests      | Scrubs a user who is not in the organization: replaces their name, email, and Google account with placeholders, ends sessions, unlinks sign-in providers, and redacts their name/email from the organization's history. Rejects active members (naming the organization). Irreversible; dry-runs unless `--yes` is passed. Needs only `DATABASE_URL`.                                                                                                   |
 
 `serve` refuses to start (exiting non-zero) if the database schema is older than required (this
-build requires schema version 24). Always run `migrate` before rolling the Deployment. Every
+build requires schema version 25). Always run `migrate` before rolling the Deployment. Every
 migration keeps the schema backward-compatible with the immediately preceding release so old
 replicas can keep serving during a rolling update, with two historical exceptions (migrations 5
 and 6); see [Migration notes](#migration-notes) for upgrade details across schema versions.
@@ -119,6 +119,10 @@ lock wait) to accommodate large table rewrites.
   redirect URI `<PUBLIC_ORIGIN>/auth/callback`, and set `GOOGLE_CLIENT_ID` and
   `GOOGLE_CLIENT_SECRET`. The consent screen's audience controls who can attempt sign-in (Internal
   restricts to your Google Workspace; Tidegate still only admits emails added to an organization).
+  A person added by email, including `create-organization`'s first admin, signs in with a Gmail
+  account (`@gmail.com`) or a Google Workspace account for that address. A personal Google account
+  registered with any other address is refused, because Google verified the address only once and
+  can't confirm who holds it now. Add those people by GitHub username instead.
   To rotate the secret cleanly: add a new secret in Google Cloud, update `GOOGLE_CLIENT_SECRET`,
   restart replicas, then delete the old secret.
 - **GitHub sign-in (optional):** Create a GitHub OAuth App with callback URL
@@ -189,7 +193,9 @@ the stub origin (used by automated tests; the local dev identity stub does not i
 - **Liveness:** `GET /health` returns `204` whenever the HTTP server is running and does not query
   Postgres, so database outages never trigger crash loops.
 - **Readiness:** `GET /ready` returns `200` when Postgres is reachable and on the expected schema
-  version, and `503` otherwise (including as soon as graceful shutdown begins).
+  version, and `503` otherwise (including as soon as graceful shutdown begins). Each replica checks
+  Postgres at most once a second, however often it is probed, so a recovery can take an extra second
+  to show.
 - **Startup:** the server validates the schema before binding its listener, typically becoming
   ready within 1–2 seconds.
 
@@ -223,10 +229,15 @@ least 30s for the 25s defaults). No `preStop` hook is needed.
 ## Load
 
 Each replica gates database-backed requests through a per-replica FIFO queue bounded by
-`DATABASE_POOL_SIZE` concurrent slots. A single caller (identified by its bearer token hash, or by
-client IP for unauthenticated endpoints like OAuth callbacks) can hold at most `LOAD_PER_CALLER`
-slots at once. Heavy spend reports are further capped at 1 per caller and 2 per replica, with a
-3× query timeout (`15s` default) and 3× load budget.
+`DATABASE_POOL_SIZE` concurrent slots. A single caller can hold at most `LOAD_PER_CALLER` slots at
+once. Heavy spend reports are further capped at 1 per caller and 2 per replica, with a 3× query
+timeout (`15s` default) and 3× load budget.
+
+A caller is identified by its bearer token once the replica has seen that token authenticate in the
+last hour. Every other request is identified by client IP (or `/64` for IPv6): unauthenticated
+endpoints like OAuth callbacks, tokens that don't work, and each token's first request to a replica.
+All callers identified by IP together can hold at most half of a replica's slots, which leaves the
+other half for authenticated callers.
 
 If a queued request cannot finish within `LOAD_BUDGET_MS` based on recent latency estimates,
 Tidegate sheds it immediately before executing anything:
@@ -234,7 +245,25 @@ Tidegate sheds it immediately before executing anything:
 - `429 TooManyRequests` (with `Retry-After`) when the caller's own concurrency saturated its
   per-caller cap.
 - `503 Unavailable` (`code: "busy"`, with `Retry-After`) when the replica's overall pool is
-  saturated.
+  saturated, or the half of it available to callers identified by IP.
+
+Each replica also limits the request bodies it reads. These limits are fixed:
+
+| Limit                                         | Value                                                                 | Response past it                   |
+| --------------------------------------------- | --------------------------------------------------------------------- | ---------------------------------- |
+| Size of one body                              | 128 KiB (2 MiB for spend queries and MCP, 25 MiB for GitHub webhooks) | `413 PayloadTooLarge`              |
+| Time for a whole body to arrive               | 10 seconds                                                            | `408 RequestTimeout`               |
+| Bodies held at once, authenticated callers    | 32 MiB                                                                | `503 Unavailable` (`code: "busy"`) |
+| Bodies held at once, callers identified by IP | 32 MiB                                                                | `503 Unavailable` (`code: "busy"`) |
+
+When either 32 MiB is full, Tidegate makes room by cutting off the oldest request that isn't being
+served yet, so the `503` usually goes to a client that stalled or one with many requests queued.
+Bodies up to 8 KiB, which includes almost every reservation and settlement, don't count and are
+always read.
+
+Requests waiting on Google, GitHub, or Slack (sign-ins and connecting an integration) release their
+slot while they wait. A replica allows 64 of these at once, 32 of them from callers identified by
+IP. Past that, the sign-in or connection fails as if the other service were unreachable.
 
 Queues and pools are local to each replica. Liveness, readiness, `/openapi.json`, and static web
 assets bypass the load gate entirely.
@@ -256,7 +285,13 @@ Based on load-testing the container image pinned to 1 CPU against co-located Pos
 
 - **Memory:** ~1.3 MiB working set (~8 MiB RSS) at idle, under 6 MiB (~12 MiB RSS) at 3,600 req/s,
   plus ~2 MiB for the preloaded web assets. Headroom accommodates large `/spend` responses held in
-  memory while serializing. Recommended: **64 MiB request, 256 MiB limit**.
+  memory while serializing, and up to 64 MiB of request bodies ([Load](#load)). One GitHub webhook
+  of 25 MiB, the largest GitHub sends, takes a replica to ~31 MiB. With 1,000 of them arriving at
+  once it peaked at 140–180 MiB, and with 3,000 large requests at once at 170–430 MiB, up to half of
+  that in the kernel's socket buffers. Recommended: **64 MiB request, 512 MiB limit**. A 256 MiB
+  limit is enough for everything except large bursts of large requests. If you run the binary outside the image on a glibc system, set
+  `MALLOC_MMAP_THRESHOLD_=131072` as the image does. Without it, glibc keeps much of the memory that
+  large webhooks used, and the replica can outgrow the recommended limit.
 - **CPU:** ~0.2 ms per reservation and 0.1–0.3 ms per read, so one core handles several thousand
   requests/sec across orgs. Recommended: **100m request, no limit (or ≥ 1 core)**. Avoid tight CPU
   throttling: a throttled replica holds Postgres row locks longer, stalling other reservations on
@@ -339,10 +374,10 @@ Rolling back across migration 6 is not supported, even briefly; fix forward or r
 (which loses all subsequent data). If an old replica did serve against schema 6, all counter
 columns must be rebuilt from source rows just as migration 6 initializes them. Starting with
 migration 6, every build sets its Postgres application name to `tidegate-<schema_version>`
-(`tidegate-6` through `tidegate-24`), allowing future breaking migrations to detect incompatible
+(`tidegate-6` through `tidegate-25`), allowing future breaking migrations to detect incompatible
 replicas. After migration 6 rolls out, deployments return to standard rolling updates.
 
-### Rolling migrations (7–24)
+### Rolling migrations (7–25)
 
 - **Migration 7:** adds three nullable columns to `sessions` (sign-in provider, verified email,
   and hosted domain), ignored by older replicas.
@@ -405,7 +440,47 @@ replicas. After migration 6 rolls out, deployments return to standard rolling up
   before adding channels with the new choices: if Slack's callback lands on an old replica, it
   drops the access-changes choice, and fails an addition set to no budget alerts (the admin adds
   the channel again).
-- **Migration 24:** adds `github_jobs.cancelled_at`, `github_jobs.force_cancelled`, and
+- **Migration 24:** adds a nullable mailbox column to the email outbox, which the daily limits on
+  invitation and confirmation emails count by. Old replicas leave it null, and those emails count by
+  their recipient. The build that needs schema 24 also has a stricter email rule; see below.
+- **Migration 25:** adds `github_jobs.cancelled_at`, `github_jobs.force_cancelled`, and
   `github_jobs.default_branch`, ignored by older replicas. An old replica that picks up a denied job
   during the rollout cancels its run without recording when, so the run may not be force-cancelled
   later, and marks a denied job's completion as handled without counting its minutes.
+
+### Emails on file (schema 24)
+
+Starting with schema 24, an email must be a plain lowercase ASCII address such as `ada@example.com`,
+with no display name, brackets, quotes, or accented characters, and at most 64 characters before
+the `@`. Earlier builds accepted some addresses that break this rule. They stay on file and still
+appear as recorded, including in History, but Tidegate doesn't send budget alerts to them. Run this
+query before upgrading to find any:
+
+```sql
+-- Emails on file that aren't plain addresses
+WITH on_file (kind, id, email) AS (
+  SELECT 'person', id, email FROM people
+  UNION ALL
+  SELECT 'alert address', tenant_id, address FROM alert_addresses
+)
+SELECT kind, id, email FROM on_file
+WHERE email NOT LIKE 'deleted-%@deleted.invalid' -- People erased with erase-person
+  AND (length(email) > 254
+    OR email !~ $rule$^(?=.{1,64}@)[a-z0-9!#$%&'*+/=?^_`{|}~-]+(\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$$rule$)
+ORDER BY kind, id;
+```
+
+It normally returns no rows. If it returns any:
+
+- **A person:** they keep their access, but get no budget alerts, and `erase-person` doesn't accept
+  their email. Correct it in a read-write `psql` session with
+  `UPDATE people SET email = '<email>' WHERE id = '<id>'`. If someone else already has the corrected
+  email, use a placeholder such as `unused-1@example.invalid`, then have an admin remove the
+  duplicate on **Settings > People**.
+- **An alert address:** Tidegate treats it as unset, so budget alerts go to the organization's
+  admins, and logs a warning each time. An admin can set a new address on **Settings > Alerts**.
+
+The same build stops accepting personal Google accounts registered with a non-Gmail address (see
+[OAuth & Slack setup](#oauth--slack-setup)). People who have already signed in with one keep their
+access. Someone who was added by email and hasn't signed in yet needs a Gmail or Google Workspace
+account for that address, or to be added by GitHub username.

@@ -33,6 +33,7 @@ use tidegate_domain::site::Origin;
 use tidegate_store::pool::lost_connection;
 
 use crate::AppState;
+use crate::load::{token_proven, token_refused};
 use crate::mcp::transport::Admitted;
 
 /// `POST /mcp`: one JSON-RPC message. Without a valid access token it is 401 with
@@ -85,18 +86,24 @@ async fn authenticate(
         return Err(unauthorized(origin, true));
     };
     match state.accounts.agent(token).await {
-        Ok(Some(agent)) => Ok(Delegate {
-            tenant: agent.tenant,
-            caller: Caller::Person {
-                person: agent.person,
-                signed_in: SignedIn::Agent {
-                    client: agent.client,
-                    name: agent.name,
+        Ok(Some(agent)) => {
+            token_proven();
+            Ok(Delegate {
+                tenant: agent.tenant,
+                caller: Caller::Person {
+                    person: agent.person,
+                    signed_in: SignedIn::Agent {
+                        client: agent.client,
+                        name: agent.name,
+                    },
                 },
-            },
-            origin: origin.clone(),
-        }),
-        Ok(None) => Err(unauthorized(origin, true)),
+                origin: origin.clone(),
+            })
+        }
+        Ok(None) => {
+            token_refused();
+            Err(unauthorized(origin, true))
+        }
         Err(failed) => {
             let cause = format!(
                 "the MCP endpoint failed to look up an access token: {}",

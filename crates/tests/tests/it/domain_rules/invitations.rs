@@ -25,7 +25,7 @@ fn organization() -> OrganizationName {
 fn ana() -> Inviter {
     Inviter {
         name: Some("Ana Lee".to_owned()),
-        email: email("ana@attune.test"),
+        email: "ana@attune.test".to_owned(),
     }
 }
 
@@ -81,7 +81,7 @@ fn a_person_added_at_once_is_told_they_were_added_and_to_sign_in() {
     let (organization, invitee, origin) = (organization(), email("sam@example.test"), origin());
     let inviter = Inviter {
         name: None,
-        email: email("ana@attune.test"),
+        email: "ana@attune.test".to_owned(),
     };
 
     let letter = invitation_letter(&InvitationMail {
@@ -108,9 +108,36 @@ fn a_person_added_at_once_is_told_they_were_added_and_to_sign_in() {
          \n\
          https://tidegate.example.test/\n\
          \n\
+         If you haven't signed in to Tidegate before, you'll need a Google Workspace account for \
+         sam@example.test. If you don't have one, ask ana@attune.test to add your @gmail.com \
+         address instead.\n\
+         \n\
          If you didn't expect this, ask ana@attune.test why, or ignore it: Tidegate mails this \
          address nothing more unless someone signs in with it.\n"
     );
+}
+
+#[test]
+fn only_a_person_added_at_an_address_other_than_gmails_is_told_which_account_works() {
+    let (organization, inviter, origin) = (organization(), ana(), origin());
+    let says = |address: &str, joining| {
+        let invitee = email(address);
+        invitation_letter(&mail(
+            &organization,
+            &inviter,
+            &invitee,
+            &origin,
+            joining,
+            None,
+        ))
+        .body
+        .contains("Google Workspace")
+    };
+
+    assert!(says("sam@example.test", Joining::WhenAdded));
+    assert!(!says("sam@gmail.com", Joining::WhenAdded));
+    // A deployment whose invitations wait says which accounts it takes, in its note.
+    assert!(!says("sam@example.test", Joining::WhenAccepted));
 }
 
 #[test]

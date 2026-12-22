@@ -3,10 +3,11 @@
 //!
 //! An invitation mails an address no one has proven, at an admin's word, and anyone may sign up
 //! and become an admin. So the mail carries no secret (accepting is signing in with an account
-//! for the address, never a link), and it is capped: a day's invitation mail to one address, from
+//! for the address, never a link), and it is capped: a day's invitation mail to one mailbox, from
 //! every organization together, and from one inviter, across every organization they are in.
 //! Past either cap the invitation still stands, unmailed, and the admin is told to tell them.
 
+use crate::google::is_authoritative;
 use crate::ids::{Email, OrganizationName};
 use crate::model::PersonRole;
 use crate::policy::Joining;
@@ -17,10 +18,10 @@ use crate::site::Origin;
 /// The span over which invitation mail is counted against the caps below: a day.
 pub const INVITATION_CAP_MS: i64 = DAY_MS;
 
-/// How many invitations may be mailed to one address in a day, from every organization together:
-/// enough for an admin to invite someone again, with another role, too few for organizations
-/// made for the purpose to flood one inbox.
-pub const INVITATIONS_PER_ADDRESS: i64 = 3;
+/// How many invitations may be mailed to one mailbox ([`Email::mailbox`]) in a day, from every
+/// organization together: enough for an admin to invite someone again, with another role, too few
+/// for organizations made for the purpose to flood one inbox.
+pub const INVITATIONS_PER_MAILBOX: i64 = 3;
 
 /// How many invitations one person may have mailed in a day, from every organization they are an
 /// admin of together: a team's worth, and too few to make Tidegate a relay, however many
@@ -28,9 +29,9 @@ pub const INVITATIONS_PER_ADDRESS: i64 = 3;
 pub const INVITATIONS_PER_INVITER: i64 = 50;
 
 /// Whether an invitation may be mailed, given the invitation mail of the last
-/// [`INVITATION_CAP_MS`]: how many went to its address, and how many its inviter sent.
-pub fn may_mail_invitation(to_address: i64, from_inviter: i64) -> bool {
-    to_address < INVITATIONS_PER_ADDRESS && from_inviter < INVITATIONS_PER_INVITER
+/// [`INVITATION_CAP_MS`]: how many went to its mailbox, and how many its inviter sent.
+pub fn may_mail_invitation(to_mailbox: i64, from_inviter: i64) -> bool {
+    to_mailbox < INVITATIONS_PER_MAILBOX && from_inviter < INVITATIONS_PER_INVITER
 }
 
 /// The admin who invited someone, as the mail names them.
@@ -38,21 +39,21 @@ pub fn may_mail_invitation(to_address: i64, from_inviter: i64) -> bool {
 pub struct Inviter {
     /// Their name, if a sign-in gave one.
     pub name: Option<String>,
-    /// Their email.
-    pub email: Email,
+    /// Their email, as it is on file.
+    pub email: String,
 }
 
 impl Inviter {
     /// How a subject names them: their name, or else their email.
     fn short(&self) -> &str {
-        self.name.as_deref().unwrap_or(self.email.as_str())
+        self.name.as_deref().unwrap_or(&self.email)
     }
 
     /// How a body names them: their name and email, or their email alone.
     fn long(&self) -> String {
         match &self.name {
             Some(name) => format!("{name} ({})", self.email),
-            None => self.email.as_str().to_owned(),
+            None => self.email.clone(),
         }
     }
 }
@@ -81,6 +82,10 @@ pub struct InvitationMail<'a> {
 /// how to join, which is signing in with Google as the address, at Tidegate's origin. It carries
 /// no token: whoever it is forwarded to can do nothing with it that its recipient couldn't
 /// without it.
+///
+/// A person added at once at an address that isn't Gmail's is told which account signs in with it
+/// ([`is_authoritative`]). A deployment whose invitations wait to be accepted says which of its
+/// own accounts do, in its note.
 pub fn invitation_letter(mail: &InvitationMail<'_>) -> Letter {
     let InvitationMail {
         organization,
@@ -131,6 +136,17 @@ pub fn invitation_letter(mail: &InvitationMail<'_>) -> Letter {
         String::new(),
         format!("{origin}/"),
     ];
+    if *joining == Joining::WhenAdded && !is_authoritative(invitee.as_str(), None) {
+        lines.extend([
+            String::new(),
+            format!(
+                "If you haven't signed in to Tidegate before, you'll need a Google Workspace \
+                 account for {invitee}. If you don't have one, ask {} to add your @gmail.com \
+                 address instead.",
+                inviter.short()
+            ),
+        ]);
+    }
     if let Some(note) = note {
         lines.extend([String::new(), (*note).to_owned()]);
     }

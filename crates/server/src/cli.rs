@@ -43,6 +43,8 @@ use crate::deployment::{Additions, BoxError, Deployment, Task};
 use crate::github::{self, GitHubExchangeError};
 use crate::log::{ErrorCause, Log, fields, lifecycle};
 use crate::mail::{self, Mailer, Smtp, SmtpError};
+use crate::outside::Outside;
+use crate::printable::{printable, printable_lines, table_row};
 use crate::retention::{PurgeAllError, RetentionPolicy, TenantPurge, purge_table, purge_task};
 use crate::shutdown::Stopping;
 use crate::slack;
@@ -98,9 +100,10 @@ pub const USAGE: &str = "Usage: tidegate [command]
                                           Make this Tidegate's organization, with the person with
                                           that email as its first admin, and print its id,
                                           org_default. They sign in with the Google account that
-                                          holds the email. Given @ and a GitHub login instead,
-                                          they sign in with that GitHub account, which GitHub is
-                                          asked for by its login. A Tidegate holds one
+                                          holds the email, which must be a Gmail address or a
+                                          Google Workspace account's. Given @ and a GitHub login
+                                          instead, they sign in with that GitHub account, which
+                                          GitHub is asked for by its login. A Tidegate holds one
                                           organization, so once it has it, this is refused.
   show-organization                       Print the organization, a field and its value a line,
                                           tab-separated: its id, name, admins' emails, how many
@@ -196,10 +199,16 @@ pub async fn main(deployment: &dyn Deployment, arguments: &[String]) -> ExitCode
             // Plain text on stderr, which a script reading stdout (the JSON log lines, or
             // `create-organization`'s id alone) never sees: the whole cause chain, as a
             // request's log line gives it, not only the outermost message.
-            eprintln!("ERROR: {}", ErrorCause::of(error.as_ref()).0);
+            eprint!("{}", error_text(error.as_ref()));
             ExitCode::FAILURE
         }
     }
+}
+
+/// What a failed command prints: `ERROR: <message and its causes>`, keeping the lines a message
+/// breaks itself into, such as a list of what is wrong with the configuration.
+pub fn error_text(error: &(dyn std::error::Error + 'static)) -> String {
+    format!("ERROR: {}\n", printable_lines(&ErrorCause::of(error).0))
 }
 
 /// Why one of the server's commands failed. Each says only what its own error says.
@@ -789,7 +798,7 @@ pub async fn create_organization(
     id: &TenantId,
     name: &str,
     admin: &str,
-    github: Option<(&reqwest::Client, &GitHubProvider)>,
+    github: Option<(&Outside, &GitHubProvider)>,
     now: Timestamp,
 ) -> Result<(), CreateOrganizationError> {
     // Each is checked before the database is touched. An email or a login holds no capitals, and
@@ -881,7 +890,7 @@ pub struct OrganizationSummary {
     /// Its id and name.
     pub organization: Organization,
     /// Its admins' emails, in order.
-    pub admins: Vec<Email>,
+    pub admins: Vec<String>,
     /// How many people are in it, admins and members together.
     pub members: u64,
     /// How many requests it made this calendar month, in UTC: reservations granted and
@@ -976,42 +985,20 @@ pub async fn summarize(
 
 /// What `show-organization` prints: a header line, then a line for each of the organization's
 /// fields, its name and its value apart by a tab: its id, its name, its admins' emails apart by
-/// commas, how many people are in it, and how many requests it made this month. A name's control
-/// characters, such as a tab, are printed escaped (`\t`), so each field stays one line of two.
+/// commas, how many people are in it, and how many requests it made this month.
 pub fn organization_table(summary: &OrganizationSummary) -> String {
-    let admins: Vec<&str> = summary.admins.iter().map(Email::as_str).collect();
-    let mut table = String::new();
-    for (field, value) in [
-        ("field", "value".to_owned()),
-        ("id", summary.organization.id.as_str().to_owned()),
-        ("name", printable(summary.organization.name.as_str())),
-        ("admins", admins.join(",")),
-        ("people", summary.members.to_string()),
-        (
+    [
+        table_row(&["field", "value"]),
+        table_row(&["id", summary.organization.id.as_str()]),
+        table_row(&["name", summary.organization.name.as_str()]),
+        table_row(&["admins", &summary.admins.join(",")]),
+        table_row(&["people", &summary.members.to_string()]),
+        table_row(&[
             "requests this month (UTC)",
-            summary.requests_this_month.to_string(),
-        ),
-    ] {
-        table.push_str(field);
-        table.push('\t');
-        table.push_str(&value);
-        table.push('\n');
-    }
-    table
-}
-
-/// `text` with its control characters, such as a tab, escaped (`\t`), so it prints on one line
-/// as one field of a tab-separated one.
-pub fn printable(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() {
-                c.escape_default().to_string()
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
+            &summary.requests_this_month.to_string(),
+        ]),
+    ]
+    .concat()
 }
 
 /// Why `set-retention` or `purge-spend` failed.
@@ -1211,11 +1198,11 @@ async fn ending_pool(database: &DatabaseConfig) -> Result<sqlx::PgPool, EndingCo
 
 /// A header line, `what` and `count` apart by a tab, then a line for each count, the same way.
 fn counts_table(what: &str, counts: &[(&str, u64)]) -> String {
-    std::iter::once(format!("{what}\tcount\n"))
+    std::iter::once(table_row(&[what, "count"]))
         .chain(
             counts
                 .iter()
-                .map(|(name, count)| format!("{name}\t{count}\n")),
+                .map(|(name, count)| table_row(&[name, &count.to_string()])),
         )
         .collect()
 }
@@ -1266,7 +1253,7 @@ pub async fn erase_person(
                 .map(|organization| {
                     format!(
                         "{} ({})",
-                        organization.name.as_str(),
+                        printable(organization.name.as_str()),
                         organization.id.as_str()
                     )
                 })

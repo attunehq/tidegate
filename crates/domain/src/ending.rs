@@ -1,6 +1,5 @@
 //! What ending leaves behind: the values a purged organization and an erased person keep in place
-//! of their own, which the schema and its value rules still accept, so every row that names them
-//! still reads.
+//! of their own, which the schema still accepts, so every row that names them still reads.
 //!
 //! An organization's purge keeps its row, renamed, as a tombstone other rows may still reference.
 //! A person's erasure keeps their row, since the history names them by id, with a name, an email,
@@ -9,7 +8,7 @@
 //! no sign-in finds the row or links to it by email again.
 
 use crate::credentials::sha256_hex;
-use crate::ids::{Email, PersonId};
+use crate::ids::PersonId;
 
 /// A purged organization's name, which keeps the organization name's rule. It is only a name:
 /// a live organization may be called this too, so what marks one purged is when its purge began
@@ -20,14 +19,11 @@ pub const PURGED_ORGANIZATION_NAME: &str = "Deleted organization";
 pub const ERASED_NAME: &str = "Deleted person";
 
 /// An erased person's email: `deleted-`, the SHA-256 of their id in lowercase hex, then
-/// `@deleted.invalid`. Lowercase whatever the id's case, as every stored email is; unique, as the
-/// id is; and 88 characters, within the email's 254.
-pub fn erased_email(person: &PersonId) -> Email {
-    Email::parse(&format!(
-        "deleted-{}@deleted.invalid",
-        sha256_hex(person.as_str())
-    ))
-    .unwrap_or_else(|_| unreachable!("an erased person's email keeps the email's rule"))
+/// `@deleted.invalid`. Lowercase whatever the id's case, as every stored email is, and unique, as
+/// the id is. It isn't an [`Email`](crate::ids::Email), which holds an address mail can be sent to:
+/// what is before its `@` is too long for one.
+pub fn erased_email(person: &PersonId) -> String {
+    format!("deleted-{}@deleted.invalid", sha256_hex(person.as_str()))
 }
 
 /// What an erased person's provider subject starts with, before their id: no provider issues

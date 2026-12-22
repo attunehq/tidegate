@@ -19,6 +19,7 @@ use tidegate_domain::model::SignInProvider;
 use tidegate_domain::policy::ProviderAccount;
 use tidegate_domain::site::Origin;
 use tidegate_server::github_app::work_due;
+use tidegate_server::outside::Outside;
 use tidegate_server::{AppState, router};
 use tidegate_store::accounts::SignIn;
 use tidegate_store::clock::Clock;
@@ -189,7 +190,7 @@ impl Hub {
             subject: format!("google-{email}"),
             email: email.to_owned(),
             name: None,
-            hosted_domain: None,
+            hosted_domain: Some("example.test".to_owned()),
         };
         match self
             .state
@@ -201,6 +202,7 @@ impl Hub {
             SignIn::SignedIn { token, .. } => token.expose().to_owned(),
             refused @ (SignIn::NotInvited { .. }
             | SignIn::EmailHeld { .. }
+            | SignIn::EmailNotProven { .. }
             | SignIn::NotAdmitted { .. }) => panic!("not let in: {refused:?}"),
         }
     }
@@ -447,7 +449,7 @@ fn state(pool: &PgPool, clock: &TestClock) -> AppState {
         Clock::new(clock.clone()),
         Origin::parse("http://127.0.0.1:8080").unwrap(),
         IdentityProvider::google("test.apps.googleusercontent.com".to_owned(), "x".to_owned()),
-        reqwest::Client::builder().build().unwrap(),
+        Outside::new(reqwest::Client::builder().build().unwrap()),
         None,
     )
 }

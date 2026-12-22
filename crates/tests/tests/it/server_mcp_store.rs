@@ -8,13 +8,14 @@ use std::time::Duration;
 use axum::Router;
 use serde_json::{Value, json};
 use tidegate_domain::access::Caller;
-use tidegate_domain::credentials::{ACCESS_LIFETIME_MS, hash_key};
+use tidegate_domain::credentials::{ACCESS_LIFETIME_MS, hash_key, sha256_hex};
 use tidegate_domain::google::IdentityProvider;
 use tidegate_domain::ids::{PersonId, TenantId};
 use tidegate_domain::model::SignInProvider;
 use tidegate_domain::policy::ProviderAccount;
 use tidegate_domain::site::Origin;
 use tidegate_server::log::Log;
+use tidegate_server::outside::Outside;
 use tidegate_server::{AppState, router};
 use tidegate_store::accounts::{GrantRequest, SignIn};
 use tidegate_store::clock::Clock;
@@ -24,7 +25,7 @@ use crate::store_ledger_fixture::{
     HOUR, TestClock, admin, admin_id, allowed, assert_matches, at, decode, member_id,
     new_organization, october,
 };
-use crate::support::{TestDatabase, own_price};
+use crate::support::{TestDatabase, largest_spend_filter, own_price};
 
 /// Where the test server is served, which `get_api_endpoint` and the 401's challenge name.
 const ORIGIN: &str = "http://127.0.0.1:8080";
@@ -56,7 +57,7 @@ impl Server {
             Clock::new(clock.clone()),
             Origin::parse(ORIGIN).unwrap(),
             identity,
-            reqwest::Client::builder().build().unwrap(),
+            Outside::new(reqwest::Client::builder().build().unwrap()),
             None,
         )
         .with_log(Log::new(Lines::default(), Clock::system()));
@@ -258,7 +259,7 @@ async fn refuses_any_token_but_an_agents_and_an_agent_whose_person_left_the_orga
                 subject: "google-admin".to_owned(),
                 email: "admin@example.test".to_owned(),
                 name: None,
-                hosted_domain: None,
+                hosted_domain: Some("example.test".to_owned()),
             },
             server.state.sign_in_policy.as_ref(),
         )
@@ -310,6 +311,9 @@ async fn refuses_any_token_but_an_agents_and_an_agent_whose_person_left_the_orga
 async fn an_access_token_stops_working_when_it_expires() {
     let server = Server::new().await;
     let token = server.token(&member_id()).await;
+    // Working, it names its own caller to the load gate.
+    let known = || server.state.load.knows(&sha256_hex(&token));
+    assert!(!known());
     server.clock.advance(ACCESS_LIFETIME_MS - 1);
     assert_eq!(
         server
@@ -318,9 +322,11 @@ async fn an_access_token_stops_working_when_it_expires() {
             .status,
         200
     );
+    assert!(known());
     server.clock.advance(1);
     let answer = server.post(Some(&token), "tools/list", json!({})).await;
     assert_eq!(challenge(&answer), invalid_token());
+    assert!(!known());
 }
 
 // The protocol, through the router.
@@ -1090,4 +1096,18 @@ async fn reports_real_spend_by_utc_day_app_and_label_at_settled_quantities() {
             "labelKeys": ["job"],
         })
     );
+}
+
+#[tokio::test]
+async fn reports_spend_for_the_largest_filter_a_query_may_carry() {
+    let server = Server::new().await;
+    let member = server.token(&member_id()).await;
+    let report = server
+        .succeeds(
+            &member,
+            "spend_report",
+            json!({ "from": 0, "to": 10, "granularity": "total", "filter": largest_spend_filter() }),
+        )
+        .await;
+    assert_eq!(report["rows"], json!([]));
 }

@@ -67,8 +67,8 @@ use tidegate_domain::errors::{
     UnknownApp, UnknownMeter,
 };
 use tidegate_domain::ids::{
-    AppId, BudgetId, Email, EnvironmentId, KeyHash, KeyId, KeyName, MeterId, PersonId,
-    SlackChannelId, SlackWorkspaceId, TenantId, Vendor, VendorMeter,
+    AppId, BudgetId, EnvironmentId, KeyHash, KeyId, KeyName, MeterId, PersonId, SlackChannelId,
+    SlackWorkspaceId, TenantId, Vendor, VendorMeter,
 };
 use tidegate_domain::model::{
     Actor, AddedMember, ApiKey, AppDefinition, Change, DeploymentEntry, EffectivePrice,
@@ -1218,7 +1218,7 @@ impl<'c> Ledger<'c> {
                 })?;
                 Member {
                     person: PersonId::parse(&person.id).map_err(invalid("a person's id"))?,
-                    email: email.clone(),
+                    email: email.as_str().to_owned(),
                     name: person.name,
                     role: request.role,
                 }
@@ -1264,7 +1264,7 @@ impl<'c> Ledger<'c> {
                     Change::MemberAdded {
                         member: MemberDescription {
                             person: member.person.as_str().to_owned(),
-                            email: member.email.as_str().to_owned(),
+                            email: member.email.clone(),
                             role: member.role,
                         },
                     },
@@ -1372,7 +1372,7 @@ impl<'c> Ledger<'c> {
             grant,
             Change::MemberRoleChanged {
                 person: person.as_str().to_owned(),
-                email: member.email.as_str().to_owned(),
+                email: member.email.clone(),
                 before,
                 after: role,
             },
@@ -1444,7 +1444,7 @@ impl<'c> Ledger<'c> {
             Change::MemberRemoved {
                 member: MemberDescription {
                     person: person.as_str().to_owned(),
-                    email: member.email.as_str().to_owned(),
+                    email: member.email.clone(),
                     role: member.role,
                 },
             },
@@ -1502,7 +1502,7 @@ impl<'c> Ledger<'c> {
             Change::MemberRemoved {
                 member: MemberDescription {
                     person: me.as_str().to_owned(),
-                    email: member.email.as_str().to_owned(),
+                    email: member.email.clone(),
                     role: member.role,
                 },
             },
@@ -1618,7 +1618,7 @@ impl<'c> Ledger<'c> {
         self.changes.push(Noted::own(Change::MemberAdded {
             member: MemberDescription {
                 person: member.person.as_str().to_owned(),
-                email: member.email.as_str().to_owned(),
+                email: member.email.clone(),
                 role: member.role,
             },
         }));
@@ -1920,7 +1920,7 @@ fn member_of(
 ) -> Result<Member, LedgerError> {
     Ok(Member {
         person: PersonId::parse(person).map_err(invalid("a person's id"))?,
-        email: Email::parse(email).map_err(invalid("a person's email"))?,
+        email: email.to_owned(),
         name,
         role: person_role(role)?,
     })

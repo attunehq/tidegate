@@ -31,8 +31,9 @@ impl PersonRole {
 pub struct Member {
     /// Who they are.
     pub person: PersonId,
-    /// Their email address.
-    pub email: Email,
+    /// Their email address, as it is on file.
+    // A string, not an `Email`: one older than the rule can't keep everyone else from being listed.
+    pub email: String,
     /// Their name, as their latest sign-in gave it (or GitHub, when added by their GitHub login),
     /// or null until then.
     pub name: Option<String>,
@@ -47,7 +48,7 @@ pub struct AddedMember {
     #[serde(flatten)]
     pub member: Member,
     /// Whether Tidegate mailed them that they were added. False when the request said not to,
-    /// when it sends no mail, when they were a member already, and when their address, or the
+    /// when it sends no mail, when they were a member already, and when their mailbox, or the
     /// admin who added them, has had the day's invitation mail; then the admin tells them.
     pub mailed: bool,
 }

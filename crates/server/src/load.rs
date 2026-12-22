@@ -1,50 +1,61 @@
 //! The load gate: the middleware in front of every route that uses the database, which keeps
-//! one caller, or a burst of them, from starving the rest (DESIGN.md, "Load"). It holds each
-//! call in a line until a slot is free, in the order calls came, and answers the call once it
-//! is clear it can't be served within the latency budget: a 429 `TooManyRequests` when the line
-//! it was waiting in was the caller's own, and a 503 `Unavailable` when it was the replica's,
-//! each with `Retry-After`. Which routes it holds, and who a caller is, are
+//! one caller, or a burst of them, from starving the rest (DESIGN.md, "Load"). It reads each
+//! call's body, holds the call in a line until a slot is free, in the order calls came, and answers
+//! it once it is clear it can't be served within the latency budget: a 429 `TooManyRequests` when
+//! the line it was waiting in was the caller's own, and a 503 `Unavailable` when it was the
+//! replica's, each with `Retry-After`. Which routes it holds, and who a caller is, are
 //! [`tidegate_domain::load`]'s.
 //!
 //! A call in the general lane takes one of its caller's slots, then one of the replica's, of
 //! which there are as many as the pool has connections, so the pool's own wait almost never
 //! comes into it. A spend report takes its caller's one slot for reports, then one of the
-//! replica's two for reports, then one of the replica's slots that every call shares. Each slot is
-//! held from the moment the call takes it until its response is made, whether it succeeds or
-//! fails, or until it is dropped, as when its client goes away; a call holds at most one
-//! connection at a time, so a replica holds no more connections than slots. (A connection goes
-//! back to the pool a round trip after its call ends, since sqlx tests it on its way back, so a
-//! call that takes the slot in that moment waits that long in the pool.)
+//! replica's two for reports, then one of the replica's slots that every call shares. A caller that
+//! has yet to authenticate on this replica, and so is told apart only by its address, first takes
+//! one of the strangers' shares of those the replica's callers share, half of each: it waits for
+//! that before it joins a line callers who have authenticated wait in, so however many
+//! addresses calls come from, they only ever delay each other.
+//!
+//! Each slot is held from the moment the call takes it until its response is made, whether it
+//! succeeds or fails, or until it is dropped, as when its client goes away, but for the time it
+//! waits on another service ([`step_outside`]). A call holds at most one connection at a time, so
+//! a replica holds no more connections than slots. (A connection goes back to the pool a round trip
+//! after its call ends, since sqlx tests it on its way back, so a call that takes the slot in that
+//! moment waits that long in the pool.)
 //!
 //! Everything here is the replica's own, in memory: replicas don't share their lines, as each
 //! has its own pool.
 
+mod bodies;
+mod proven;
+
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, FromRequest, Request, State};
+use axum::body::Body;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, Method};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use tidegate_domain::access::Refusal;
 use tidegate_domain::config::LoadConfig;
-use tidegate_domain::credentials::{ApiBearer, parse_bearer};
+use tidegate_domain::credentials::{BearerToken, parse_bearer};
 use tidegate_domain::errors::{Never, TooManyRequests, Unavailable};
 use tidegate_domain::load::{
-    CallerKey, Lane, SPEND_FACTOR, SPEND_PER_CALLER, SPEND_PER_REPLICA, client_address, hopeless,
-    lane, retry_after,
+    BODY_LIMIT, CallerKey, Lane, OUTSIDE_PER_REPLICA, SPEND_FACTOR, SPEND_PER_CALLER,
+    SPEND_PER_REPLICA, body_limit, caller, hopeless, lane, retry_after, strangers_share,
 };
 use tidegate_domain::paths::ServerPath;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use crate::http::error::ApiError;
-use crate::http::extract::{PreParsedBearer, body_rejection};
+use crate::http::extract::PreParsedBearer;
+use crate::load::bodies::Bodies;
+use crate::load::proven::Proven;
 use crate::log::ErrorCause;
 
 /// The header that names the tool an MCP `tools/call` runs.
@@ -67,6 +78,9 @@ pub struct RouteLane {
     pub path: ServerPath,
     /// The lane it waits in.
     pub lane: Lane,
+    /// The most bytes of its body the gate reads; a longer one is 413. [`BODY_LIMIT`] unless
+    /// [`Self::body_limit`] sets it.
+    pub body_limit: usize,
 }
 
 impl RouteLane {
@@ -76,6 +90,7 @@ impl RouteLane {
             method: None,
             path,
             lane,
+            body_limit: BODY_LIMIT,
         }
     }
 
@@ -85,6 +100,17 @@ impl RouteLane {
             method: Some(method),
             path,
             lane,
+            body_limit: BODY_LIMIT,
+        }
+    }
+
+    /// The same rule, reading bodies of up to `bytes`. None can be larger than the half of
+    /// [`tidegate_domain::load::BODIES_PER_REPLICA`] its caller shares with others.
+    #[must_use]
+    pub fn body_limit(self, bytes: usize) -> Self {
+        Self {
+            body_limit: bytes,
+            ..self
         }
     }
 
@@ -107,11 +133,17 @@ struct Inner {
     /// How many proxies in front of the server append to `X-Forwarded-For`.
     proxy_hops: u32,
     /// The replica's slots, one for each of the pool's connections, which every call takes.
-    replica: Line,
+    replica: Shared,
     /// Every call that uses the database but a spend report.
     general: Arc<LaneLines>,
     /// Spend reports.
     spend: Arc<LaneLines>,
+    /// The calls to other services the replica's requests have in flight.
+    outside: Shared,
+    /// The tokens this replica has seen authenticate.
+    proven: Proven,
+    /// The memory the replica gives request bodies.
+    bodies: Bodies,
 }
 
 /// A lane's own lines, and what its calls take.
@@ -123,9 +155,9 @@ struct LaneLines {
     per_caller: usize,
     /// Each caller's line, while it has a call in flight or waiting, and how many it has.
     callers: Mutex<HashMap<CallerKey, Member>>,
-    /// The replica's line of the lane's own, before its slots every call shares: the spend
+    /// The replica's slots of the lane's own, taken before those every call shares: the spend
     /// lane's, none for the general lane.
-    own: Option<Line>,
+    own: Option<Shared>,
     /// How long the lane's calls hold the replica's slot, of late.
     held: Estimate,
 }
@@ -141,7 +173,7 @@ struct Member {
 impl Gate {
     /// The gate for a replica whose pool has `pool_size` connections, by `config`.
     pub fn new(pool_size: u32, config: &LoadConfig) -> Self {
-        let lanes = |budget: Duration, per_caller: usize, own: Option<Line>| {
+        let lanes = |budget: Duration, per_caller: usize, own: Option<Shared>| {
             Arc::new(LaneLines {
                 budget,
                 per_caller,
@@ -153,13 +185,16 @@ impl Gate {
         Self {
             inner: Arc::new(Inner {
                 proxy_hops: config.proxy_hops,
-                replica: Line::new(count(pool_size)),
+                replica: Shared::new(count(pool_size)),
                 general: lanes(config.budget, count(config.per_caller), None),
                 spend: lanes(
                     config.budget.saturating_mul(SPEND_FACTOR),
                     SPEND_PER_CALLER,
-                    Some(Line::new(SPEND_PER_REPLICA)),
+                    Some(Shared::new(SPEND_PER_REPLICA)),
                 ),
+                outside: Shared::new(OUTSIDE_PER_REPLICA),
+                proven: Proven::default(),
+                bodies: Bodies::default(),
             }),
             lanes: Arc::from([]),
         }
@@ -175,15 +210,28 @@ impl Gate {
         }
     }
 
-    /// The lane a request waits in: the server's own ([`lane`]), or the first matching rule
-    /// registered on this gate.
-    pub fn lane_for(&self, method: &Method, path: &str, mcp_name: Option<&str>) -> Option<Lane> {
-        lane(method, path, mcp_name).or_else(|| {
-            self.lanes
-                .iter()
-                .find(|rule| rule.matches(method, path))
-                .map(|rule| rule.lane)
-        })
+    /// The lane a request waits in and the most bytes of its body to read: the server's own
+    /// ([`lane`], [`body_limit`]), or the first matching rule registered on this gate.
+    fn rule_for(
+        &self,
+        method: &Method,
+        path: &str,
+        mcp_name: Option<&str>,
+    ) -> Option<(Lane, usize)> {
+        lane(method, path, mcp_name)
+            .map(|lane| (lane, body_limit(path)))
+            .or_else(|| {
+                self.lanes
+                    .iter()
+                    .find(|rule| rule.matches(method, path))
+                    .map(|rule| (rule.lane, rule.body_limit))
+            })
+    }
+
+    /// Whether the token with this hash names its own caller now, having authenticated here of
+    /// late ([`token_proven`]).
+    pub fn knows(&self, token: &str) -> bool {
+        self.inner.proven.holds(token, now())
     }
 
     /// How many callers the gate keeps a line for: those with a call in flight or waiting, in
@@ -203,63 +251,197 @@ impl Gate {
 
     /// Takes the slots a call of `lane` from `caller`, arrived at `arrived`, needs, waiting its
     /// turn for each; or the refusal, once it is clear the call can't be served within the lane's
-    /// budget.
+    /// budget. `token` is the hash of the token it presented, proven or not.
     async fn admit(
         &self,
         lane: Lane,
         caller: CallerKey,
+        token: Option<String>,
         arrived: Instant,
     ) -> Result<Admitted, Refused> {
         let lines = match lane {
             Lane::General => &self.inner.general,
             Lane::Spend => &self.inner.spend,
         };
-        let deadline = arrived + lines.budget;
-        let held = lines.held.get();
+        let wait = Wait::Until {
+            deadline: arrived + lines.budget,
+            held: lines.held.get(),
+        };
+        let stranger = caller.is_stranger();
         let (joined, caller_line) = Joined::new(lines, caller);
         let own = match caller_line {
-            Some(line) => Some(line.enter(deadline, held).await.map_err(Refused::Caller)?),
+            Some(line) => Some(line.enter(wait).await.map_err(Refused::Caller)?),
             None => None,
         };
-        let lane_slot = match &lines.own {
-            Some(line) => Some(line.enter(deadline, held).await.map_err(Refused::Replica)?),
-            None => None,
-        };
-        let slot = self
+        let slots = self
             .inner
-            .replica
-            .enter(deadline, held)
+            .take(lines, stranger, wait)
             .await
             .map_err(Refused::Replica)?;
         Ok(Admitted {
-            lines: Arc::clone(lines),
-            started: now(),
-            _slots: [Some(slot), lane_slot, own],
+            call: Arc::new(Call {
+                gate: Arc::clone(&self.inner),
+                lines: Arc::clone(lines),
+                stranger,
+                token,
+                slots: Mutex::new(Some(slots)),
+                returning: tokio::sync::Mutex::default(),
+            }),
+            _own: own,
             _joined: joined,
         })
     }
 }
 
-/// A call's slots, held until it has answered.
-struct Admitted {
-    /// The lane, whose estimate the call's hold time joins.
-    lines: Arc<LaneLines>,
-    /// When it took the replica's slot.
+impl Inner {
+    /// Takes the slots a call in the lane of `lines` shares with other callers' calls, waiting its
+    /// turn for each: a `stranger`'s shares first, so that it holds nothing a caller who has
+    /// authenticated waits for until it has them.
+    async fn take(&self, lines: &LaneLines, stranger: bool, wait: Wait) -> Result<Slots, u32> {
+        let shares = if stranger {
+            [
+                match &lines.own {
+                    Some(own) => Some(own.strangers.enter(wait).await?),
+                    None => None,
+                },
+                Some(self.replica.strangers.enter(wait).await?),
+            ]
+        } else {
+            [None, None]
+        };
+        let lane = match &lines.own {
+            Some(own) => Some(own.everyone.enter(wait).await?),
+            None => None,
+        };
+        let replica = self.replica.everyone.enter(wait).await?;
+        Ok(Slots {
+            started: now(),
+            _held: (replica, lane, shares),
+        })
+    }
+}
+
+/// The slots a call shares with other callers' calls, given back together.
+#[derive(Debug)]
+struct Slots {
+    /// When it took the replica's.
     started: Instant,
-    /// The replica's slot, the lane's own if it has one, and the caller's, given back in that
-    /// order.
-    _slots: [Option<OwnedSemaphorePermit>; 3],
+    /// The replica's, the lane's own if it has one, and the strangers' shares of each if the
+    /// caller is one.
+    _held: (
+        OwnedSemaphorePermit,
+        Option<OwnedSemaphorePermit>,
+        [Option<OwnedSemaphorePermit>; 2],
+    ),
+}
+
+/// An admitted call, whose slots go back when it ends, however it ends.
+struct Admitted {
+    /// The call, which its handler reaches through [`CALL`].
+    call: Arc<Call>,
+    /// The caller's own slot, if its calls had saturated them.
+    _own: Option<OwnedSemaphorePermit>,
     /// The call's place among its caller's calls, which lets the caller's line go once the last
     /// one ends.
     _joined: Joined,
 }
 
-impl Admitted {
-    /// The call answered: its hold time joins the lane's estimate, and its slots go back.
-    fn finish(self) {
-        self.lines
-            .held
-            .add(now().saturating_duration_since(self.started));
+/// A call the gate has admitted, while its handler runs.
+#[derive(Debug)]
+struct Call {
+    gate: Arc<Inner>,
+    /// Its lane, whose estimate each time it holds a slot joins.
+    lines: Arc<LaneLines>,
+    /// Whether its caller had yet to authenticate when it came.
+    stranger: bool,
+    /// The hash of the bearer token it presented, if it did.
+    token: Option<String>,
+    /// The slots it shares with other callers' calls: none while it waits on another service.
+    slots: Mutex<Option<Slots>>,
+    /// Held while it waits its turn to come back from another service.
+    returning: tokio::sync::Mutex<()>,
+}
+
+tokio::task_local! {
+    /// The call the running task's request is, once the gate has admitted it. Requests the gate
+    /// lets pass have none, nor do background tasks.
+    static CALL: Arc<Call>;
+}
+
+impl Call {
+    /// Gives the shared slots back, adding how long they were held to the lane's estimate.
+    fn give_back(&self) {
+        let slots = self.slots().take();
+        if let Some(slots) = slots {
+            self.lines
+                .held
+                .add(now().saturating_duration_since(slots.started));
+        }
+    }
+
+    /// Waits its turn for the shared slots again, unless it has them already: of several calls a
+    /// request has out at once, the first back takes them for all, and a second that waited for
+    /// more could be waiting for its own request to end.
+    async fn come_back(&self) {
+        let _returning = self.returning.lock().await;
+        if self.slots().is_some() {
+            return;
+        }
+        // Waiting its turn, it is never refused.
+        if let Ok(slots) = self.gate.take(&self.lines, self.stranger, Wait::Turn).await {
+            *self.slots() = Some(slots);
+        }
+    }
+
+    fn slots(&self) -> MutexGuard<'_, Option<Slots>> {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The replica's requests have as many calls to other services in flight as they may
+/// ([`OUTSIDE_PER_REPLICA`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Full;
+
+/// Runs `work`, which calls another service, without holding a database slot: if this is a request
+/// the gate admitted, its slots (but for its caller's own, so the caller's limit still bounds how
+/// many it has out) go back while `work` runs, and it waits its turn for them again before this
+/// returns. That wait is never refused, since what the call was for is already done; at most
+/// [`OUTSIDE_PER_REPLICA`] calls are out or waiting to come back. Past that, `work` never runs.
+/// Anywhere else, such as in a background task, this only runs `work`.
+pub(crate) async fn step_outside<T>(work: impl Future<Output = T>) -> Result<T, Full> {
+    let Ok(call) = CALL.try_with(Arc::clone) else {
+        return Ok(work.await);
+    };
+    let _place = call.gate.outside.try_enter(call.stranger).ok_or(Full)?;
+    call.give_back();
+    let answer = work.await;
+    call.come_back().await;
+    Ok(answer)
+}
+
+/// The bearer token the running request presented is good, by the check that decides it: from here
+/// on it names its own caller on this replica, for [`tidegate_domain::load::PROVEN_FOR`] since it
+/// was last seen to be. [`crate::http::extract::Credential`] calls it for a session, and the
+/// server's own handlers for the rest; a deployment's handler that has a tenant check an API key
+/// may call it once the tenant has. Nothing else may: that a call succeeded doesn't say its token
+/// was looked at.
+pub fn token_proven() {
+    with_token(|proven, token| proven.add(token, now()));
+}
+
+/// The bearer token the running request presented is refused: it stops naming a caller.
+pub fn token_refused() {
+    with_token(Proven::forget);
+}
+
+/// Calls `tell` with the running request's token, if it is one the gate admitted that has one.
+fn with_token(tell: impl FnOnce(&Proven, &str)) {
+    // Outside a gated request there is nothing to tell.
+    if let Ok(call) = CALL.try_with(Arc::clone)
+        && let Some(token) = &call.token
+    {
+        tell(&call.gate.proven, token);
     }
 }
 
@@ -270,29 +452,35 @@ enum Refused {
     Caller(u32),
     /// The replica's couldn't: a 503.
     Replica(u32),
+    /// The replica had no memory for its body, or needed it for another's: a 503.
+    Memory(u32),
 }
 
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
-        match self {
-            Self::Caller(seconds) => ApiError::<Never>::TooManyRequests(TooManyRequests {
-                retry_after: seconds,
-            })
-            .into_response(),
-            Self::Replica(seconds) => {
-                let mut response =
-                    ApiError::<Never>::NotAdmitted(Refusal::Unavailable(Unavailable::new(
-                        "Tidegate has too many calls in flight to serve this one in time.",
-                        Some(BUSY.to_owned()),
-                        Some(seconds),
-                    )))
-                    .into_response();
-                response.extensions_mut().insert(ErrorCause(format!(
-                    "the load gate refused the call: the replica's slots couldn't serve it within its budget, retry after {seconds} s"
-                )));
-                response
+        let (seconds, why) = match self {
+            Self::Caller(seconds) => {
+                return ApiError::<Never>::TooManyRequests(TooManyRequests {
+                    retry_after: seconds,
+                })
+                .into_response();
             }
-        }
+            Self::Replica(seconds) => (
+                seconds,
+                "the replica's slots couldn't serve it within its budget",
+            ),
+            Self::Memory(seconds) => (seconds, "the replica's memory for request bodies is full"),
+        };
+        let mut response = ApiError::<Never>::NotAdmitted(Refusal::Unavailable(Unavailable::new(
+            "Tidegate has too many calls in flight to serve this one in time.",
+            Some(BUSY.to_owned()),
+            Some(seconds),
+        )))
+        .into_response();
+        response.extensions_mut().insert(ErrorCause(format!(
+            "the load gate refused the call: {why}, retry after {seconds} s"
+        )));
+        response
     }
 }
 
@@ -356,6 +544,49 @@ impl Drop for Joined {
     }
 }
 
+/// Slots the replica's callers share, with the strangers' share of them, which a stranger takes
+/// first.
+#[derive(Debug)]
+struct Shared {
+    everyone: Line,
+    strangers: Line,
+}
+
+impl Shared {
+    fn new(size: usize) -> Self {
+        Self {
+            everyone: Line::new(size),
+            strangers: Line::new(strangers_share(size)),
+        }
+    }
+
+    /// A slot (and a share, for a stranger) if one is free now.
+    fn try_enter(
+        &self,
+        stranger: bool,
+    ) -> Option<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)> {
+        let share = if stranger {
+            Some(self.strangers.try_enter()?)
+        } else {
+            None
+        };
+        Some((self.everyone.try_enter()?, share))
+    }
+}
+
+/// How long a call waits in a line.
+#[derive(Clone, Copy, Debug)]
+enum Wait {
+    /// Until `deadline` at most, and not at all if the calls ahead clearly can't be served in time
+    /// for it to be, with `held`, how long a call holds its slot, of late.
+    Until {
+        deadline: Instant,
+        held: Option<Duration>,
+    },
+    /// Until its turn comes.
+    Turn,
+}
+
 /// A line for a number of slots: a call takes a free slot, or waits behind the calls that came
 /// before it (tokio's semaphore serves its waiters in order).
 #[derive(Debug)]
@@ -379,20 +610,25 @@ impl Line {
         }
     }
 
-    /// A slot, now if one is free, or once the calls ahead have had theirs; or, refused, the
-    /// seconds to wait before trying again: at once, if the calls ahead clearly can't be served
-    /// in time for this one to be (with `held`, how long a call holds its slot, of late), or at
-    /// `deadline`.
-    async fn enter(
-        &self,
-        deadline: Instant,
-        held: Option<Duration>,
-    ) -> Result<OwnedSemaphorePermit, u32> {
-        if let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() {
+    /// A slot, if one is free now and no one waits for it.
+    fn try_enter(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.slots).try_acquire_owned().ok()
+    }
+
+    /// A slot, now if one is free, or once the calls ahead have had theirs; or, refused as `wait`
+    /// says, the seconds to wait before trying again.
+    async fn enter(&self, wait: Wait) -> Result<OwnedSemaphorePermit, u32> {
+        if let Some(slot) = self.try_enter() {
             return Ok(slot);
         }
         let ahead = self.waiting.fetch_add(1, Ordering::Relaxed);
         let _waiting = Waiting(&self.waiting);
+        let turn = Arc::clone(&self.slots).acquire_owned();
+        let (deadline, held) = match wait {
+            // The semaphore is never closed, so this never refuses.
+            Wait::Turn => return turn.await.map_err(|_closed| 1),
+            Wait::Until { deadline, held } => (deadline, held),
+        };
         let left = deadline.saturating_duration_since(now());
         // The calls queued before this one, when it is refused: at once, those it found; at its
         // deadline, those still waiting but itself.
@@ -400,7 +636,7 @@ impl Line {
         if hopeless(ahead, self.size, held, left) {
             return Err(refusal(ahead));
         }
-        match tokio::time::timeout_at(deadline, Arc::clone(&self.slots).acquire_owned()).await {
+        match tokio::time::timeout_at(deadline, turn).await {
             Ok(Ok(slot)) => Ok(slot),
             // The semaphore is never closed, so only the deadline refuses.
             Ok(Err(_)) | Err(_) => Err(refusal(
@@ -459,11 +695,12 @@ impl Estimate {
 /// The middleware: a request to a route that uses the database waits in its lane
 /// ([`lane`]) for its slots, which it holds until it has answered; any other passes untouched.
 /// Its body is read whole first, before it waits, so a client that sends one slowly holds no
-/// slot while it does; the budget runs from when its headers arrived.
+/// slot while it does; the budget runs from when its headers arrived. A large body may be cut off to
+/// make room for others until the call has its slots, and is then held until the response is made.
 pub async fn gate(State(gate): State<Gate>, request: Request, next: Next) -> Response {
     let arrived = now();
     let headers = request.headers();
-    let Some(lane) = gate.lane_for(
+    let Some((lane, limit)) = gate.rule_for(
         request.method(),
         request.uri().path(),
         text(headers, MCP_NAME),
@@ -473,44 +710,54 @@ pub async fn gate(State(gate): State<Gate>, request: Request, next: Next) -> Res
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(address)| address.ip().to_canonical());
-    let (caller, bearer) = caller_and_bearer(headers, peer, gate.inner.proxy_hops);
-    let (mut parts, body) = request.into_parts();
-    let body = match Bytes::from_request(Request::new(body), &()).await {
-        Ok(body) => body,
-        Err(rejection) => return body_rejection(&rejection).into_response(),
+        .map(|ConnectInfo(address)| address.ip());
+    let bearer = text(headers, AUTHORIZATION.as_str()).and_then(parse_bearer);
+    let token = bearer.as_ref().map(|bearer| bearer.hash().to_owned());
+    let caller = caller(
+        token
+            .as_deref()
+            .filter(|hash| gate.inner.proven.holds(hash, arrived)),
+        headers
+            .get_all(FORWARDED_FOR)
+            .iter()
+            .filter_map(|value| value.to_str().ok()),
+        peer,
+        gate.inner.proxy_hops,
+    );
+    let (parts, body) = request.into_parts();
+    let bodies = &gate.inner.bodies;
+    let (body, place) = match bodies
+        .read(body, caller.is_stranger(), limit, arrived)
+        .await
+    {
+        Ok(read) => read,
+        Err(unread) => return unread.into_response(),
     };
-    parts.extensions.insert(PreParsedBearer(bearer));
-    match gate.admit(lane, caller, arrived).await {
+    let mut request = Request::from_parts(parts, Body::from(body));
+    // The credential extractor takes it from here, rather than hash the token again.
+    request.extensions_mut().insert(PreParsedBearer(
+        bearer.and_then(BearerToken::into_api_bearer),
+    ));
+    // Its length is checked, against its own route's limit.
+    DefaultBodyLimit::disable().apply(&mut request);
+    let admission = gate.admit(lane, caller, token, arrived);
+    let (admitted, _held) = match place {
+        None => (admission.await, None),
+        Some(place) => match place.until_served(admission).await {
+            Ok((admitted, held)) => (admitted, Some(held)),
+            Err(unread) => return unread.into_response(),
+        },
+    };
+    match admitted {
         Ok(admitted) => {
-            let response = next.run(Request::from_parts(parts, Body::from(body))).await;
-            admitted.finish();
+            let response = CALL
+                .scope(Arc::clone(&admitted.call), next.run(request))
+                .await;
+            admitted.call.give_back();
             response
         }
         Err(refused) => refused.into_response(),
     }
-}
-
-/// Who sent the request, as the gate tells callers apart, alongside any pre-parsed REST API
-/// bearer credential so [`crate::http::extract::Credential`] doesn't hash the token a second time.
-fn caller_and_bearer(
-    headers: &HeaderMap,
-    peer: Option<IpAddr>,
-    proxy_hops: u32,
-) -> (CallerKey, Option<ApiBearer>) {
-    if let Some(parsed) = text(headers, AUTHORIZATION.as_str()).and_then(parse_bearer) {
-        let caller = CallerKey::Token(parsed.hash().to_owned());
-        return (caller, parsed.into_api_bearer());
-    }
-    let forwarded = headers
-        .get_all(FORWARDED_FOR)
-        .iter()
-        .filter_map(|value| value.to_str().ok());
-    let caller = match client_address(forwarded, peer, proxy_hops) {
-        Some(address) => CallerKey::Address(address),
-        None => CallerKey::Unknown,
-    };
-    (caller, None)
 }
 
 /// A header's value, as text, if it is.
@@ -523,11 +770,11 @@ fn count(slots: u32) -> usize {
     usize::try_from(slots).unwrap_or(usize::MAX).max(1)
 }
 
-/// The monotonic time, for deadlines and how long a slot was held.
-fn now() -> Instant {
+/// The monotonic time, for deadlines and how long something took.
+pub(crate) fn now() -> Instant {
     #[expect(
         clippy::disallowed_methods,
-        reason = "the load gate measures durations, as the request log's timer does"
+        reason = "it measures durations, as the request log's timer does"
     )]
     Instant::now()
 }
