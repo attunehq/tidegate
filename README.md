@@ -132,8 +132,9 @@ To run your own deployment:
    entrypoint command) refuses to start if the schema is older than expected.
 5. **Create the organization** with `create-organization "<name>" <admin email>`, which prints its
    ID (`org_default`). A self-hosted Tidegate holds one organization (your company, using apps to
-   separate individual services). That admin signs in with Google using that email and invites
-   everyone else from **Settings > People**.
+   separate individual services). That admin signs in with Google using that email, which must be a
+   Gmail address or a Google Workspace account, and invites everyone else from **Settings >
+   People**.
 
 To try the container stack locally with Postgres and migrations, run `docker compose up --build`
 (see [Develop](#develop)).
@@ -141,7 +142,8 @@ To try the container stack locally with Postgres and migrations, run `docker com
 Users sign in with Google via Tidegate's OpenID Connect client (`crates/server/src/google.rs`),
 using your deployment's Google OAuth client with redirect URI `<PUBLIC_ORIGIN>/auth/callback`. The
 OAuth consent screen controls which Google accounts can attempt sign-in; Tidegate itself only
-admits people added to an organization by email. Once signed in, users can optionally link a GitHub
+admits people added to an organization by email, using a Gmail or Google Workspace account for that
+address. Once signed in, users can optionally link a GitHub
 account under **Settings > Your account** to sign in with GitHub via your deployment's GitHub OAuth
 App (callback URL `<PUBLIC_ORIGIN>/auth/github/callback`, no OAuth scopes required). Leaving
 `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` unset disables GitHub sign-in and hides the button.

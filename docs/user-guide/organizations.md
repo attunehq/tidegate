@@ -31,6 +31,9 @@ vouch for this account's address, so Tidegate can't use it. Use your work Google
 Gmail address." Trying to link such an account shows the same error, leaving you signed in with
 nothing linked.
 
+A self-hosted Tidegate shows a page titled "Google can't confirm your email" instead, and lets
+someone who is already signed in link such an account.
+
 An account created via Google takes your Google email address as its email, and updates its
 display name from your most recent sign-in.
 

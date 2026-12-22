@@ -378,6 +378,7 @@ past migration 6 is restoring a pre-migration snapshot, losing all subsequent re
 | Google: `Error 403: org_internal`                                    | User isn't in the Google Workspace owning the Internal OAuth consent screen                                           | Expected if restricted; otherwise switch consent screen to External (Tidegate still only admits invited emails)                                                                                                                                                                                                                     |
 | Tidegate `Not signed in`: "Google's answer couldn't be used"         | Token exchange with Google failed; check `/auth/callback` logs (`A sign-in failed`, `cause`)                          | `the token endpoint answered 401`: `GOOGLE_CLIENT_SECRET` is wrong or deleted; add a new secret, deploy, restart, then delete the old one. `the token endpoint could not be reached`: replicas lack egress to `https://oauth2.googleapis.com`. Otherwise file a bug with the log line                                               |
 | Tidegate `Not in Tidegate yet`                                       | The organization hasn't added this email                                                                              | Have an admin add them on **Settings > People** ([Add a person](#add-a-person-or-make-the-organization))                                                                                                                                                                                                                            |
+| Tidegate `Google can't confirm your email`                           | An unlinked personal Google account with a non-Gmail address, which Google verified only once                         | Sign in with a Gmail or Google Workspace account for the address, or have an admin add their GitHub username on **Settings > People**. The page is the same whether or not the address was added                                                                                                                                    |
 | Tidegate `Sign-in expired`                                           | Sign-in took > 10 minutes, browser dropped the cookie, or flow started on a different origin                          | Retry sign-in from `PUBLIC_ORIGIN`                                                                                                                                                                                                                                                                                                  |
 | GitHub: "The `redirect_uri` is not associated with this application" | OAuth App callback URL isn't `<PUBLIC_ORIGIN>/auth/github/callback`                                                   | Update callback URL in GitHub (**Settings > Developer settings > OAuth Apps**)                                                                                                                                                                                                                                                      |
 | GitHub: `404` on `github.com/login/oauth/authorize`                  | `GITHUB_CLIENT_ID` doesn't match an existing OAuth App                                                                | Verify `GITHUB_CLIENT_ID` against GitHub                                                                                                                                                                                                                                                                                            |
@@ -411,7 +412,10 @@ the outbox every 5 seconds (DESIGN.md, "Alerts"). Check these steps in order:
    address plus opted-in members who have signed in at least once. Users who have never signed in
    are never emailed. Admins default to on unless the org has a confirmed alert address; members
    default to off (**Settings > Your account**). If `Budget alerts fired` logs `mails: 0`, nobody
-   was eligible.
+   was eligible. If an email on file isn't a plain address (possible only for one stored before
+   schema 24), alerts skip it and log `An organization's alert address on file isn't an address, so
+   its admins were mailed` or `A member's email on file isn't an address, so budget alerts skipped
+   them`; see [Emails on file](deploy.md#emails-on-file-schema-24).
 4. **Did SMTP delivery succeed?** Check [Mail in the outbox](#mail-in-the-outbox) for attempts and
    `last_error`. Logs show `Mail sent`, `Sending mail failed; it will be tried again`, or
    `Sending mail failed, and it won't be tried again` (with `mail`, `kind`, `tenant`, and `error`; never
@@ -1039,7 +1043,8 @@ Revoked keys are permanently deleted and cannot be restored. To issue a replacem
 Admins invite users on **Settings > People** by email (Google sign-in) or, if configured, by
 GitHub username (bound to their numeric GitHub ID so username changes don't break access). Create
 the organization once with its initial admin using `create-organization` (prints its ID,
-`org_default`):
+`org_default`). An email must be a Gmail address or belong to a Google Workspace account, because
+Tidegate matches a Google account to an email only when Google can confirm who holds it:
 
 ```sh
 tidegate create-organization "<name>" <admin email>
@@ -1078,7 +1083,7 @@ Without `--yes`, it dry-runs and prints what it would do.
 Because Tidegate prevents removing the last admin, this is only needed if every admin is locked
 out of their sign-in provider. This is the one recovery step performed in SQL and is not recorded
 in audit history. With authorization from the organization's owner, grant admin access to a
-lowercase Google email in a read-write `psql` session:
+lowercase Gmail or Google Workspace email in a read-write `psql` session:
 
 ```sh
 psql "$DATABASE_URL" -c "
