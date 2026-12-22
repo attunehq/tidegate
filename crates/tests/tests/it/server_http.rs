@@ -2,8 +2,10 @@
 //! real router. Each request here stops before a handler's body: the credential, path, query, or
 //! body is refused first, which is what is under test.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
 
 use axum::body::Body;
 use axum::response::IntoResponse;
@@ -12,6 +14,7 @@ use tidegate_domain::ids::{BudgetId, BudgetName, LabelKey, LabelValue, MeterId};
 use tidegate_domain::maps::Split;
 use tidegate_domain::model::{BudgetUnit, Window};
 use tidegate_server::http::error::{ApiError, panicked};
+use tidegate_server::http::extract::first_repeated;
 use tidegate_server::log::ErrorCause;
 use tidegate_store::tenants::StoreError;
 
@@ -157,36 +160,44 @@ async fn a_bad_query_parameter_is_400_naming_it() {
     );
 }
 
-/// How long the server takes to refuse a query string of `bytes` bytes, all of distinct names:
-/// the least of several, so that another process taking the processor doesn't count.
-async fn refusing_a_query_of(bytes: usize) -> Duration {
-    let query: Vec<_> = (0..bytes / 5).map(|n| format!("{n:04x}")).collect();
-    let uri = format!("/tenants/org_a/history?{}", query.join("&"));
-    let (app, _) = app();
-    let authorization = format!("Bearer {SOME_KEY}");
-    let headers = [("authorization", authorization.as_str())];
-    let mut least = Duration::MAX;
-    for _ in 0..5 {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the test measures how long the answer took"
-        )]
-        let started = Instant::now();
-        let answer = send(&app, "GET", &uri, &headers, "").await;
-        least = least.min(started.elapsed());
-        answer.envelope(400, "BadRequest");
-    }
-    least
+/// A parameter's name that counts how many times it is compared with another.
+#[derive(Clone, Copy, Debug)]
+struct Name<'a> {
+    name: usize,
+    comparisons: &'a Cell<usize>,
 }
 
-#[tokio::test]
-async fn a_query_of_many_names_takes_time_in_proportion_to_its_length() {
-    let (short, long) = (
-        refusing_a_query_of(6_000).await,
-        refusing_a_query_of(60_000).await,
-    );
-    // Ten times as long. Comparing every name with every other would take a hundred times as long.
-    assert!(long < 35 * short, "{short:?} to {long:?}");
+impl PartialEq for Name<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.comparisons.set(self.comparisons.get() + 1);
+        self.name == other.name
+    }
+}
+
+impl Eq for Name<'_> {}
+
+impl Hash for Name<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+    }
+}
+
+#[test]
+fn a_repeated_name_is_found_among_many_without_comparing_each_with_every_other() {
+    let comparisons = Cell::new(0);
+    let names = |range: Range<usize>| {
+        range.map(|name| Name {
+            name,
+            comparisons: &comparisons,
+        })
+    };
+    assert_eq!(first_repeated(names(0..10_000)), None);
+    let repeated = first_repeated(names(0..10_000).chain(names(7..8))).unwrap();
+    assert_eq!(repeated.name, 7);
+    // Names are compared only when their hashes share a few bits. Comparing each with every other
+    // would take 100 million.
+    let compared = comparisons.get();
+    assert!(compared < 20_000, "{compared} comparisons");
 }
 
 #[tokio::test]

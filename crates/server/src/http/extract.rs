@@ -17,6 +17,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::hash::Hash;
 
 use axum::RequestPartsExt;
 use axum::body::Bytes;
@@ -182,16 +183,25 @@ impl<T: DeserializeOwned + Send> FromRequestParts<AppState> for QueryParams<T> {
 /// `T` from a query string, refusing a parameter given more than once.
 fn decode_query<T: DeserializeOwned>(query: &str) -> Result<T, Rejection> {
     let pairs = url::form_urlencoded::parse(query.as_bytes());
+    if let Some(name) = first_repeated(pairs.map(|(name, _)| name)) {
+        return Err(ApiError::BadRequest(BadRequest::new(format!(
+            "query.{name}: given more than once"
+        ))));
+    }
+    decode_strings("query", pairs)
+}
+
+/// The first of `names` that an earlier one equals, in time linear in how many there are: a query
+/// string may be long, and is read before anyone knows who sent it.
+pub fn first_repeated<T: Eq + Hash>(names: impl IntoIterator<Item = T>) -> Option<T> {
     let mut seen = HashSet::new();
-    for (name, _) in pairs {
+    for name in names {
         if seen.contains(&name) {
-            return Err(ApiError::BadRequest(BadRequest::new(format!(
-                "query.{name}: given more than once"
-            ))));
+            return Some(name);
         }
         seen.insert(name);
     }
-    decode_strings("query", pairs)
+    None
 }
 
 /// `T` from named strings, borrowing each entry without constructing an intermediate
