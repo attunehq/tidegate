@@ -16,7 +16,7 @@ tidegate-server = { path = "crates/server" }
 
 # The GitHub App's crypto: its webhooks' HMAC and the RS256 JSON Web Token it calls GitHub
 # with, on the aws-lc-rs that rustls already builds, so no second crypto library comes in.
-aws-lc-rs = "1.19.0"
+aws-lc-rs = "1.20.0"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "tokio"] }
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
@@ -39,12 +39,12 @@ serde_path_to_error = "0.1.20"
 sha2 = "0.11.3"
 snafu = "0.9.2"
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "macros", "json"] }
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
 tower = { version = "0.5.3", features = ["util"] }
 # In tests only: counting the statements a call sends, from the event sqlx emits for each.
-tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 tower-http = { version = "0.6.11", default-features = false, features = ["catch-panic"] }
-trybuild = "1.0.127"
+trybuild = "1.0.128"
 url = "2.5.9"
 # utoipa, not schemars: one derive serves both the OpenAPI document and the MCP tools' input
 # schemas. utoipa 6 emits OpenAPI 3.1 schemas, which are JSON Schema 2020-12, so a tool's input

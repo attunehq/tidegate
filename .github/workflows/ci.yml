@@ -37,7 +37,7 @@ jobs:
     # of its own on this server.
     services:
       postgres:
-        image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+        image: postgres:17@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a
         env:
           POSTGRES_USER: tidegate
           POSTGRES_PASSWORD: tidegate
@@ -77,7 +77,7 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-nextest
       - run: pnpm install --frozen-lockfile
@@ -137,7 +137,7 @@ jobs:
           key: ${{ secrets.TIDEGATE_KEY }}
           minutes: 5
           if-unavailable: allow
-      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ secrets.ENTERPRISE_FOLLOW_ROLE }}
           aws-region: ${{ vars.ENTERPRISE_FOLLOW_AWS_REGION }}
@@ -156,7 +156,7 @@ jobs:
             echo "END_OF_PEM"
           } >> "$GITHUB_OUTPUT"
       # A token for that repository alone. A repository dispatch needs contents write.
-      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         id: app
         with:
           client-id: ${{ steps.key.outputs.client-id }}

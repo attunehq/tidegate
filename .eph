@@ -30,7 +30,7 @@ DATABASE_URL=postgres://tidegate:tidegate@127.0.0.1:${postgres.port}/tidegate
 # Mailpit: an SMTP server that keeps every mail it is sent, to read in its web page, so budget
 # alerts and alert addresses' confirmations work in development without mailing anyone.
 [mailpit]
-image=axllent/mailpit:v1.27.0
+image=axllent/mailpit:v1.35.1
 port.smtp=1025
 port.ui=8025
 role=dep
