@@ -19,6 +19,7 @@ pub mod app;
 pub mod budget;
 pub mod consent;
 pub mod github;
+pub mod groups;
 pub mod history;
 pub mod key;
 pub mod member;

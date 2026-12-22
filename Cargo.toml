@@ -21,6 +21,11 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "http
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 eyre = "0.6.14"
+# Reading a query's rows as they arrive: sqlx's rows are a stream, and this is what it reads its own
+# with.
+futures-util = { version = "0.3.34", default-features = false }
+# In tests only: an HTTP/2 client that chooses how much of each answer it makes room for.
+h2 = "0.4.21"
 hdrhistogram = { version = "7.6.0", default-features = false }
 http = "1.6.0"
 # In tests only: a request body that arrives as the test sends it.
@@ -33,11 +38,13 @@ jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "pool", "builder", "hostname", "tokio1-rustls", "aws-lc-rs", "webpki-roots"] }
 rand = "0.10.5"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "form"] }
-serde = { version = "1.0.230", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 serde_path_to_error = "0.1.20"
 sha2 = "0.11.3"
 snafu = "0.9.2"
+# On Linux only: the socket options tokio doesn't set.
+socket2 = { version = "0.6.5", features = ["all"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "macros", "json"] }
 tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
 tower = { version = "0.5.3", features = ["util"] }

@@ -2,6 +2,7 @@
 //! make every call here and belongs to no app. Each test has its own database and sets its clock.
 
 use serde_json::{Value, json};
+use sqlx::postgres::PgPoolOptions;
 use tidegate_domain::access::{Caller, Refused};
 use tidegate_domain::errors::{
     AlreadySettled, AppHasKeys, AppHasSpend, AppNotFound, BudgetConflict, BudgetError,
@@ -9,7 +10,8 @@ use tidegate_domain::errors::{
     MeterConflict, MeterHasSpend, MeterNotFound, MetersMismatch, PriceConflict, PriceNotFound,
     RemoveAppError, RemoveMeterError, RemovePriceError, RenameBudgetError, ReservationConflict,
     ReservationNotFound, ReserveError, RevokeKeyError, SetBudgetLimitError, SetBudgetStatusError,
-    SetPriceError, SettleError, UnknownApp, UnknownMeter, UnpricedMeter,
+    SetPriceError, SettleError, SpendError, SpendReportTooLarge, UnknownApp, UnknownMeter,
+    UnpricedMeter,
 };
 use tidegate_domain::maps::Split;
 use tidegate_domain::model::{
@@ -17,13 +19,16 @@ use tidegate_domain::model::{
     Reservation, Settlement, SpendReport, Window,
 };
 use tidegate_domain::num::{MAX_SAFE, Timestamp};
+use tidegate_domain::rules::spend::MAX_REPORT_BYTES;
+use tidegate_store::clock::Clock;
 use tidegate_store::ledger::RecordError;
 use tidegate_store::organizations::request_count;
-use tidegate_store::tenants::Called;
+use tidegate_store::tenants::{Called, Tenants};
 
 use crate::store_ledger_fixture::{
-    DAY, HOUR, Org, admin, allowed, assert_matches, at, charges_off_their_lines, create_key,
-    decode, hash_of, json_of, list_prices, october, refusal, spend_off_its_charges,
+    DAY, HOUR, LABEL_KEYS_BYTES, LABEL_KEYS_OF_ITS_OWN, Org, admin, allowed, assert_matches, at,
+    charges_off_their_lines, create_key, decode, hash_of, json_of, list_prices, make_reservations,
+    october, refusal, spend_off_its_charges,
 };
 
 /// A day-long window, in a budget definition's JSON.
@@ -288,7 +293,13 @@ impl Books {
 
     /// A spend report, for a query as a caller would send it.
     async fn report(&self, query: Value) -> SpendReport {
-        allowed(self.org.tenant().spend(&self.manager, &decode(query)).await)
+        allowed(
+            self.org
+                .tenant()
+                .spend(&self.manager, &decode(query), MAX_REPORT_BYTES)
+                .await,
+        )
+        .unwrap()
     }
 
     /// Runs `statement` straight on the database, with the tenant's id as `$1`, to put rows
@@ -3992,4 +4003,87 @@ async fn removes_a_meters_budgets_whatever_their_status() {
         books.change_tags().await[..3],
         ["MeterRemoved", "BudgetRemoved", "BudgetRemoved"]
     );
+}
+
+#[tokio::test]
+async fn a_report_too_large_to_answer_is_refused_and_a_narrower_one_answered() {
+    const JOBS: usize = 500;
+    let books = books().await;
+    // Each reservation is made a millisecond after the one before, with a label `job` of its own.
+    make_reservations(
+        &books.org.database.pool,
+        &books.org.id,
+        "tokens",
+        october(),
+        JOBS,
+        "jsonb_build_object('job', to_char(n, 'FM000'))",
+    )
+    .await;
+    let end = october() + i64::try_from(JOBS).unwrap();
+    let report = async |to: i64, group_by: Value, most: usize| {
+        let query = decode(json!({ "boundaries": [october(), to], "groupBy": group_by }));
+        let tenant = books.org.tenant();
+        allowed(tenant.spend(&books.manager, &query, most).await)
+    };
+    let by_job = || json!([{ "_tag": "Label", "key": "job" }]);
+    let whole = report(end, by_job(), MAX_REPORT_BYTES).await.unwrap();
+    assert_eq!(whole.rows.len(), JOBS);
+    // What it takes: its JSON, 64 bytes for each job, 256 for the label key, and at most 20 more.
+    let takes = serde_json::to_vec(&whole).unwrap().len() + 64 * JOBS + 256;
+    assert_eq!(report(end, by_job(), takes + 20).await, Ok(whole));
+
+    // The rows come first, then the label key: too large by either.
+    for most in [takes / 2, takes - 1] {
+        assert_eq!(
+            report(end, by_job(), most).await,
+            Err(SpendError::SpendReportTooLarge(SpendReportTooLarge {
+                max_bytes: most
+            }))
+        );
+    }
+    let narrower = report(end - 1, by_job(), takes - 1).await.unwrap();
+    assert_eq!(narrower.rows.len(), JOBS - 1);
+    assert_eq!(narrower.label_keys.len(), 1);
+}
+
+#[tokio::test]
+async fn a_refused_report_closes_its_connection_instead_of_reading_the_rest_of_its_rows() {
+    let books = books().await;
+    let most = 64 * 1024;
+    make_reservations(
+        &books.org.database.pool,
+        &books.org.id,
+        "tokens",
+        october(),
+        most / LABEL_KEYS_BYTES + 1,
+        LABEL_KEYS_OF_ITS_OWN,
+    )
+    .await;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&books.org.database.url())
+        .await
+        .unwrap();
+    let backend = async || {
+        sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = backend().await;
+    let tenants = Tenants::new(pool.clone(), Clock::new(books.org.clock.clone()));
+    let query = json!({ "boundaries": [october(), october() + DAY] });
+
+    let refused = tenants
+        .get(books.org.id.clone())
+        .spend(&books.manager, &decode(query), most)
+        .await;
+
+    assert_eq!(
+        allowed(refused),
+        Err(SpendError::SpendReportTooLarge(SpendReportTooLarge {
+            max_bytes: most
+        }))
+    );
+    assert_ne!(backend().await, before);
 }

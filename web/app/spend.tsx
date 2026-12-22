@@ -25,7 +25,7 @@ import {
 } from "../components/page.tsx";
 import { fieldLabel, Input } from "../components/ui/field.tsx";
 import { type Choice, Select } from "../components/ui/select.tsx";
-import { run } from "../lib/api.ts";
+import { ApiError, run } from "../lib/api.ts";
 import { client } from "../lib/client.ts";
 import { cn } from "../lib/cn.ts";
 import { cents, compact, dollarsShort, moment, quantity } from "../lib/format.ts";
@@ -168,7 +168,17 @@ export default function SpendPage() {
     placeholderData: keepPreviousData,
   });
 
-  const facetsOffered = offeredFacets(report.data?.spend.labelKeys ?? [], groupBy);
+  // A report too large to answer says nothing of the labels to group by instead. They come from the
+  // same spend added up together, which is one row a meter.
+  const together = SpendQuery.make({ boundaries: [span.from, span.to], filter, groupBy: [] });
+  const labels = useQuery({
+    queryKey: [...queryKeys.spend(tenant.id), "labels", together],
+    queryFn: () =>
+      run(client.tenant.spend({ params, payload: together })).then(({ labelKeys }) => labelKeys),
+    enabled: tooLarge(report.error),
+  });
+
+  const facetsOffered = offeredFacets(report.data?.spend.labelKeys ?? labels.data ?? [], groupBy);
   const regroup = (next: ReadonlyArray<SpendGroupBy | undefined>) => {
     const group = groupParam(next.filter((facet) => facet !== undefined));
     void navigate({ search: (previous) => ({ ...previous, group }) });
@@ -522,6 +532,10 @@ function Control({
       {children(id)}
     </div>
   );
+}
+
+function tooLarge(error: Error | null): boolean {
+  return error instanceof ApiError && error.error._tag === "SpendReportTooLarge";
 }
 
 /** The facets to offer to group by: each one, with the report's label keys and those grouped by now. */

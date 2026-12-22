@@ -12,7 +12,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::extract::rejection::BytesRejection;
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, PRAGMA};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, PRAGMA, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
@@ -31,6 +31,7 @@ use tidegate_store::accounts::{AccountsError, AgentTokens, CodeRequest, GrantReq
 
 use crate::AppState;
 use crate::http::error::ApiError;
+use crate::load;
 
 /// `GET /.well-known/oauth-authorization-server`: the authorization server's metadata.
 pub async fn authorization_server_metadata(State(state): State<AppState>) -> Response {
@@ -53,8 +54,8 @@ pub async fn preflight() -> Response {
     with_cors(StatusCode::NO_CONTENT.into_response())
 }
 
-/// `POST /oauth/register`: registers a public client. 201 with its metadata, or 400 with an
-/// RFC 7591 error.
+/// `POST /oauth/register`: registers a public client. 201 with its metadata, 400 with an RFC 7591
+/// error, or 429 with `Retry-After` when too many are registering ([`load::register`]).
 ///
 /// The body is read as JSON whatever its content type says, as RFC 7591 clients don't all send
 /// one.
@@ -70,6 +71,13 @@ pub async fn register(
         Ok(registration) => registration,
         Err(error) => return registration_error(&error),
     };
+    if let Err(retry_after) = load::register() {
+        let mut response = registration_error(&RegistrationError::TooMany { retry_after });
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from(retry_after));
+        return response;
+    }
     let client = match state
         .accounts
         .register_client(&registration.name, &registration.redirect_uris)

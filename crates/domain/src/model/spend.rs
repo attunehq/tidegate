@@ -1,6 +1,7 @@
 //! Spend reports: what reservations spent, by period, group, and meter.
 
 use std::fmt;
+use std::sync::Arc;
 
 use serde::de;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -10,6 +11,7 @@ use utoipa::{PartialSchema, ToSchema};
 
 use crate::ids::{AppId, EnvironmentId, LabelKey, MeterId, Vendor};
 use crate::maps::{FilterValues, LabelFilter, MAX_LABELS, bounded_seq};
+use crate::model::groups::SpendGroup;
 use crate::model::present;
 use crate::num::Timestamp;
 use crate::value::InvalidValue;
@@ -286,11 +288,13 @@ pub struct SpendRow {
     /// The group: its value of each facet the query groups by, in the query's order. Null for
     /// reservations without one: a key without an app, or no such label. Empty for a report
     /// that doesn't group.
-    pub group: Vec<Option<String>>,
+    #[schema(value_type = Vec<Option<String>>)]
+    pub group: SpendGroup,
     /// The period, by its place among the query's: 0 is the first.
     pub period: u32,
     /// The meter.
-    pub meter: MeterId,
+    #[schema(value_type = MeterId)]
+    pub meter: Arc<MeterId>,
     /// The quantity, capped at 2^53 − 1.
     pub quantity: u64,
     /// What the priced part of `quantity` cost, capped at 2^53 − 1.

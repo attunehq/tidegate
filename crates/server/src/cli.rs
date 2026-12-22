@@ -39,6 +39,7 @@ use tidegate_store::pool::{self, ConnectError};
 use tidegate_store::retention::{self, Mode, RetentionError};
 use tokio::net::TcpListener;
 
+use crate::clearing::clearing_task;
 use crate::deployment::{Additions, BoxError, Deployment, Task};
 use crate::github::{self, GitHubExchangeError};
 use crate::log::{ErrorCause, Log, fields, lifecycle};
@@ -514,6 +515,10 @@ impl<S: Future<Output = ()> + Send> Server<S> {
         tasks.push(Task::new(
             "the retention purge",
             purge_task(state.clone(), deployment.retention()),
+        ));
+        tasks.push(Task::new(
+            "the clearing of expired sign-ins",
+            clearing_task(state.clone()),
         ));
         tasks.push(Task::new(
             "the outboxes' cleaner",

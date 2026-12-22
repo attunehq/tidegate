@@ -69,22 +69,40 @@ its parent row.
 Click **Break down…** on any table row to drill down a level: it filters to just that row (just
 like **Only this**) and groups by the dimension you choose. You can drill down as deeply as you
 need (for instance, from "summarizer" by `member`, then from "ada" by meter). Active filters appear
-under **Only**, and your browser's Back button steps back out.
+next to **Filter**, and your browser's Back button steps back out.
 
 ## Filtering
 
-Use **Only** to filter the view to specific apps, environments, vendors, meters, or label values.
-Selections within the same dimension match any selected value (OR), while selections across
-different dimensions must all match (AND). Click **Only this** on any table row to add that group
-to your active filters.
+Use **Filter** to limit the view to specific apps, environments, vendors, or meters. To filter by a
+label's value, group by that label and click **Only this** on the value's row in the table. **Only
+this** works for any other group too. Selections within the same dimension match any selected value
+(OR), while selections across different dimensions must all match (AND).
 
 The date range, grouping, and filters are all stored in the URL, so you can bookmark or share any
 view. Clicking an app on **Settings > Apps** opens its pre-filtered Spend view.
 
+## Very large reports
+
+A report can be up to 32 MiB, which is roughly 200,000 rows. Each row is one group's spend on one
+meter in one day, week, or month, so three months by day for 600 customers on three meters is about
+162,000 rows. If a report would be larger, the page shows "This report is too large to show. Choose
+a shorter range, longer periods, a filter, or a different grouping." This happens when you group by a
+label with many values, either one that differs on every reservation, such as a request ID, or one
+with thousands of values, such as a customer, over many days. To make the report smaller:
+
+- Choose a shorter date range, or longer periods (months instead of days).
+- Use **Filter** to keep only one app, environment, vendor, or meter.
+- Group by a label with fewer values, or by one dimension instead of two.
+
+The API returns the same refusal as `422` with `_tag` `SpendReportTooLarge` and the limit in bytes as
+`maxBytes`. An agent's `spend_report` tool has a lower limit, 2 MiB or roughly 14,000 rows, and
+returns the refusal as an error. No rows are ever left out: Tidegate returns the whole report or
+refuses it.
+
 ## Spend and budgets
 
 [Budgets](budgets.md) track current-window spend against configured caps. The Spend page lets you
-explore all spend across any date range, whether or not a budget covers it, without limits.
+explore all spend across any date range, whether or not a budget covers it.
 
 Agents can query the same breakdowns using the `spend_report` tool (bucketed by UTC days, weeks,
 or months). Because agents read tabular rows rather than charts, they can group by multiple

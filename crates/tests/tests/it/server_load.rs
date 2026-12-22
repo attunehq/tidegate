@@ -8,6 +8,8 @@
 //! and `server_mcp_store`'s.
 
 use std::future::{Future as _, pending, poll_fn};
+use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,16 +18,19 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::routing::{get, post};
+use h2::RecvStream;
+use h2::client::SendRequest;
 use http_body_util::channel::{Channel, Sender};
 use http_body_util::{BodyExt as _, Full};
 use tidegate_domain::config::LoadConfig;
 use tidegate_domain::credentials::sha256_hex;
 use tidegate_domain::load::{
-    BODIES_PER_REPLICA, BODY_DEADLINE, BODY_LIMIT, Lane, PROVEN_FOR, PROVEN_TOKENS, SMALL_BODY,
-    lane,
+    ANSWER_BUFFERED, ANSWER_DEADLINE, ANSWER_PART, ANSWER_PAUSE, ANSWERS_PER_REPLICA,
+    BODIES_PER_REPLICA, BODY_DEADLINE, BODY_LIMIT, Lane, PROVEN_FOR, PROVEN_TOKENS, SMALL_ANSWER,
+    SMALL_BODY, lane,
 };
 use tidegate_domain::paths::ServerPath;
 use tidegate_server::deployment::Routes;
@@ -35,9 +40,10 @@ use tidegate_server::{router_with, routes, serve};
 use tidegate_store::pool::{self, DatabaseConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tower::ServiceExt as _;
 
 use crate::server_support::{Answer, send, state, state_with};
 
@@ -105,6 +111,31 @@ async fn failing(State(calls): State<Calls>, headers: HeaderMap) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
+/// How many of [`large`]'s answers a replica holds at once.
+const LARGE_HELD: usize = 4;
+
+/// How long [`large`]'s answer is.
+const LARGE: usize = ANSWERS_PER_REPLICA / LARGE_HELD;
+
+/// A call with a large answer, no two bytes near each other alike.
+async fn large() -> Vec<u8> {
+    let mut answer = (0..=250).collect::<Vec<u8>>().repeat(LARGE / 251 + 1);
+    answer.truncate(LARGE);
+    answer
+}
+
+/// A call whose answer is a connection's at once, unless the connection carries others too.
+async fn small() -> Vec<u8> {
+    let mut answer = large().await;
+    answer.truncate(SMALL_ANSWER - 1);
+    answer
+}
+
+/// A call whose answer is larger than a replica holds.
+async fn too_large() -> Vec<u8> {
+    vec![0; ANSWERS_PER_REPLICA + 1]
+}
+
 /// The routes, behind a gate for a pool of `pool_size` with `per_caller` slots each and a
 /// five-second budget, behind one proxy. `/tenants/known/spend` proves its caller's token, in
 /// the spend lane, so that proving one doesn't tell the general lane how long a call takes.
@@ -131,6 +162,10 @@ fn gated(pool_size: u32, per_caller: u32) -> (Router, Gate, Calls) {
         .route("/tenants/org_a/apps", get(second))
         .route("/tenants/org_a/keys", get(failing))
         .route("/tenants/org_a/spend", post(held))
+        .route("/tenants/org_large/spend", post(large))
+        .route("/tenants/org_large/budgets", get(large))
+        .route("/tenants/org_large/members", get(too_large))
+        .route("/tenants/org_large/meters", get(small))
         .route("/mcp", post(held))
         .route("/ready", get(held))
         .with_state(calls.clone())
@@ -848,6 +883,131 @@ async fn a_body_past_its_limit_is_413_at_once_and_the_connection_closes() {
     assert_eq!(calls.entered(), Vec::<String>::new());
 }
 
+/// `app`, served as the server serves its own, at the address it listens on.
+async fn listening(app: Router) -> (SocketAddr, JoinHandle<()>) {
+    let (state, _) = state();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stopping = Stopping {
+        drain: Duration::ZERO,
+        timeout: Duration::ZERO,
+    };
+    let served = tokio::spawn(async move {
+        serve(listener, app, &state, Vec::new(), stopping, pending())
+            .await
+            .unwrap();
+    });
+    (address, served)
+}
+
+#[tokio::test]
+async fn a_request_is_told_its_clients_address() {
+    let whose =
+        |ConnectInfo(address): ConnectInfo<SocketAddr>| std::future::ready(address.to_string());
+    let (address, served) = listening(Router::new().route("/whose", get(whose))).await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    let request = b"GET /whose HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n";
+    client.write_all(request).await.unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).await.unwrap();
+    let own = client.local_addr().unwrap();
+    assert!(answer.ends_with(&format!("\r\n\r\n{own}")), "{answer}");
+    served.abort();
+}
+
+/// A client that sent `request`, whose system takes little of an answer it doesn't read.
+async fn unread(address: SocketAddr, request: &str) -> TcpStream {
+    let client = tokio::net::TcpSocket::new_v4().unwrap();
+    client.set_recv_buffer_size(4096).unwrap();
+    let mut client = client.connect(address).await.unwrap();
+    client.write_all(request.as_bytes()).await.unwrap();
+    client
+}
+
+/// The state of the server's end of `client`'s connection, as Linux numbers it, while it holds one.
+#[cfg(target_os = "linux")]
+fn server_end(client: &TcpStream) -> Option<String> {
+    let port = |address: SocketAddr| format!(":{:04X}", address.port());
+    let (server, client) = (client.peer_addr(), client.local_addr());
+    let (server, client) = (port(server.unwrap()), port(client.unwrap()));
+    let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+    table.lines().find_map(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        let (local, remote) = (fields.next()?, fields.next()?);
+        (local.ends_with(&server) && remote.ends_with(&client))
+            .then(|| fields.next().unwrap().to_owned())
+    })
+}
+
+/// Only Linux can be told to, and only by its own clock, so this takes as long as a client has.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_connection_whose_client_takes_nothing_is_dropped_at_the_deadline_closed_or_not() {
+    // Neither waits in the gate. The first is written whole, so the server closes its connection.
+    let app = Router::new()
+        .route("/small", get(|| std::future::ready(vec![0; 16 * 1024])))
+        .route(
+            "/large",
+            get(|| std::future::ready(vec![0; 4 * 1024 * 1024])),
+        );
+    let (address, served) = listening(app).await;
+    let head = "HTTP/1.1\r\nhost: tidegate\r\n";
+    let closed = unread(
+        address,
+        &format!("GET /small {head}connection: close\r\n\r\n"),
+    )
+    .await;
+    let open = unread(address, &format!("GET /large {head}\r\n")).await;
+    let ends = || [&closed, &open].map(server_end);
+
+    tokio::time::sleep(ANSWER_DEADLINE / 2).await;
+    // FIN_WAIT1, closed with some of its answer left; and ESTABLISHED.
+    assert_eq!(ends(), [Some("04".to_owned()), Some("01".to_owned())]);
+    // Linux checks as it asks the client whether it has room yet, ever less often.
+    tokio::time::sleep(ANSWER_DEADLINE).await;
+    assert_eq!(ends(), [None, None]);
+    served.abort();
+}
+
+/// Only Linux can be told how much to take.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_connection_whose_client_doesnt_read_is_given_little_of_its_answer() {
+    const PART: usize = 16 * 1024;
+    let given = Arc::new(AtomicUsize::new(0));
+    let giving = Arc::clone(&given);
+    let endless = move || {
+        let giving = Arc::clone(&giving);
+        let (mut parts, body) = Channel::<Bytes>::new(1);
+        tokio::spawn(async move {
+            while parts
+                .send_data(Bytes::from_static(&[0; PART]))
+                .await
+                .is_ok()
+            {
+                giving.fetch_add(PART, Ordering::SeqCst);
+            }
+        });
+        std::future::ready(Body::new(body))
+    };
+    let (address, served) = listening(Router::new().route("/endless", get(endless))).await;
+    let request = "GET /endless HTTP/1.1\r\nhost: tidegate\r\n\r\n";
+    let _client = unread(address, request).await;
+    // Until it is given no more.
+    let mut before = 0;
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let now = given.load(Ordering::SeqCst);
+        if now > 0 && now == before {
+            break;
+        }
+        before = now;
+    }
+    // What Linux takes, hyper's buffer, and the client's own.
+    assert!(before < 1024 * 1024, "it was given {before} bytes");
+    served.abort();
+}
+
 #[tokio::test]
 async fn a_connection_is_read_a_little_at_a_time_however_fast_its_client_sends() {
     const SENT: usize = 4 * 1024 * 1024;
@@ -863,17 +1023,7 @@ async fn a_connection_is_read_a_little_at_a_time_however_fast_its_client_sends()
     let app = Router::new()
         .route("/largest-part", post(largest_part))
         .layer(DefaultBodyLimit::disable());
-    let (state, _) = state();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let stopping = Stopping {
-        drain: Duration::ZERO,
-        timeout: Duration::ZERO,
-    };
-    let served =
-        tokio::spawn(
-            async move { serve(listener, app, &state, Vec::new(), stopping, pending()).await },
-        );
+    let (address, served) = listening(app).await;
     let answer = reqwest::Client::builder()
         .build()
         .unwrap()
@@ -1112,4 +1262,485 @@ async fn router_with_gates_slack_callback_and_merged_deployment_lanes_without_op
     release.add_permits(1);
     assert_eq!(blocker.await.unwrap().status, StatusCode::NO_CONTENT);
     accept_task.abort();
+}
+
+/// An answer a client has begun to read, or never does.
+struct Reading {
+    body: Body,
+    read: Vec<u8>,
+}
+
+/// `caller`'s answer to `method path`, which is large, none of it read.
+async fn asked(app: &Router, method: &str, path: &str, caller: char) -> Reading {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", key(caller))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let length = LARGE.to_string();
+    assert_eq!(response.headers()["content-length"], length.as_str());
+    Reading {
+        body: response.into_body(),
+        read: Vec::new(),
+    }
+}
+
+/// `caller`'s large answer in the general lane.
+async fn large_answer(app: &Router, caller: char) -> Reading {
+    asked(app, "GET", "/tenants/org_large/budgets", caller).await
+}
+
+impl Reading {
+    /// Reads the next part, unless it has read them all: whether there was one, or the failure that
+    /// closes its connection.
+    async fn part(&mut self) -> Result<bool, axum::Error> {
+        let Some(frame) = self.body.frame().await else {
+            return Ok(false);
+        };
+        let part = frame?.into_data().unwrap();
+        assert!(part.len() <= ANSWER_PART);
+        self.read.extend_from_slice(&part);
+        Ok(true)
+    }
+
+    /// Reads the rest, and says whether the whole answer came.
+    async fn whole(mut self) -> bool {
+        while self.read.len() < LARGE {
+            match self.part().await {
+                Ok(true) => {}
+                Ok(false) => panic!("it ended at {} bytes, as if whole", self.read.len()),
+                Err(_) => return false,
+            }
+        }
+        assert!(!self.part().await.unwrap());
+        self.read == large().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_is_served_while_more_than_a_replica_makes_at_once_sit_unread() {
+    let (app, gate, _) = gated(3, 1);
+    known(&app, "abc").await;
+    let started = now();
+    let report = |caller: char| asked(&app, "POST", "/tenants/org_large/spend", caller);
+    let unread = [report('a').await, report('b').await];
+    assert_eq!(gate.callers(), 0, "neither keeps a slot");
+
+    // Another caller's, and the first's own next.
+    assert!(report('c').await.whole().await);
+    assert!(report('a').await.whole().await);
+
+    assert_eq!(now(), started);
+    for answer in unread {
+        assert!(answer.whole().await, "there was room for all four");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unread_answers_past_the_memory_are_cut_off_the_longest_unread_first() {
+    let (app, _, _) = gated(3, 1);
+    known(&app, "a").await;
+    let mut unread = Vec::new();
+    for _ in 0..LARGE_HELD + 3 {
+        unread.push(large_answer(&app, 'a').await);
+    }
+    // A client that goes away gives its place to another.
+    unread.pop();
+    unread.push(large_answer(&app, 'a').await);
+
+    let mut whole = Vec::new();
+    for answer in unread {
+        whole.push(answer.whole().await);
+    }
+
+    assert_eq!(whole, [false, false, false, true, true, true, true]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_reads_its_answer_gets_all_of_it_however_many_others_dont_read_theirs() {
+    let (app, _, _) = gated(3, 1);
+    known(&app, "a").await;
+    let mut reading = large_answer(&app, 'a').await;
+    let mut unread = Vec::new();
+    // Enough, between its first part and its last, to take the memory several times over.
+    let mut parts = 0;
+    while reading.part().await.unwrap() {
+        parts += 1;
+        tokio::time::advance(Duration::from_millis(1)).await;
+        if parts % 16 == 0 {
+            unread.push(large_answer(&app, 'a').await);
+        }
+    }
+
+    assert!(unread.len() > 3 * LARGE_HELD, "{}", unread.len());
+    assert!(reading.read == large().await);
+    assert!(!unread.remove(0).whole().await);
+}
+
+/// Has more large answers made than a replica holds, each once the one before it has waited too long
+/// for a client that is reading, and reads none.
+async fn fill_with_unread(app: &Router) -> Vec<Reading> {
+    let mut unread = Vec::new();
+    for _ in 0..=LARGE_HELD {
+        unread.push(large_answer(app, 'a').await);
+        tokio::time::sleep(ANSWER_PAUSE).await;
+    }
+    unread
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_came_back_for_more_gets_all_of_its_answer_however_slowly_it_reads() {
+    let (app, _, _) = gated(3, 1);
+    known(&app, "a").await;
+    let mut slow = large_answer(&app, 'a').await;
+    assert!(slow.part().await.unwrap());
+
+    let mut unread = Vec::new();
+    for _ in 0..8 {
+        // Longer than any of the others has waited, once they come.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(slow.part().await.unwrap());
+        tokio::time::advance(Duration::from_secs(3)).await;
+        unread.push(fill_with_unread(&app).await);
+    }
+
+    assert!(slow.whole().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_read_quickly_gets_all_of_its_answer_once_it_slows_down() {
+    let (app, _, _) = gated(3, 1);
+    known(&app, "a").await;
+    let mut slowing = large_answer(&app, 'a').await;
+    // More than its system takes by itself. The next part it is given shows that it came for it.
+    for _ in 0..=ANSWER_BUFFERED / ANSWER_PART {
+        assert!(slowing.part().await.unwrap());
+    }
+
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let _unread = fill_with_unread(&app).await;
+
+    assert!(slowing.whole().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_keeps_taking_its_answer_gets_all_of_it_beside_ones_that_pause() {
+    let (app, _, _) = gated(3, 1);
+    known(&app, "a").await;
+    let mut pausing = Vec::new();
+    for _ in 1..LARGE_HELD {
+        pausing.push(large_answer(&app, 'a').await);
+    }
+    let mut taking = large_answer(&app, 'a').await;
+    for _ in 0..2 {
+        for answer in &mut pausing {
+            assert!(answer.part().await.unwrap());
+        }
+        for _ in 0..3 {
+            assert!(taking.part().await.unwrap());
+            tokio::time::advance(ANSWER_PAUSE / 2).await;
+        }
+    }
+
+    let _new = large_answer(&app, 'a').await;
+
+    assert!(taking.whole().await);
+    assert!(!pausing.remove(0).whole().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn among_clients_that_never_pause_the_slowest_makes_room_whatever_each_waits_for_a_part() {
+    let (app, _, _) = gated(3, 1);
+    known(&app, "a").await;
+    let mut slow = Vec::new();
+    for _ in 1..LARGE_HELD {
+        slow.push(large_answer(&app, 'a').await);
+    }
+    let mut fast = large_answer(&app, 'a').await;
+    // The fast one takes much at once, so it waits longer for its next part than the slow ones,
+    // which take a little often.
+    for _ in 0..10 {
+        for _ in 0..SMALL_ANSWER / ANSWER_PART {
+            assert!(fast.part().await.unwrap());
+        }
+        for _ in 0..4 {
+            tokio::time::advance(ANSWER_PAUSE / 5).await;
+            for answer in &mut slow {
+                assert!(answer.part().await.unwrap());
+            }
+        }
+    }
+
+    let _new = large_answer(&app, 'a').await;
+
+    assert!(fast.whole().await);
+    assert!(!slow.remove(0).whole().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn among_clients_that_all_read_the_longest_waiting_makes_room_for_a_new_answer() {
+    let (app, _, _) = gated(3, 1);
+    known(&app, "a").await;
+    let mut reading = Vec::new();
+    for _ in 0..LARGE_HELD {
+        reading.push(large_answer(&app, 'a').await);
+    }
+    for _ in 0..2 {
+        for answer in &mut reading {
+            assert!(answer.part().await.unwrap());
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+
+    let new = large_answer(&app, 'a').await;
+
+    let mut whole = vec![new.whole().await];
+    for answer in reading {
+        whole.push(answer.whole().await);
+    }
+    assert_eq!(whole, [true, false, true, true, true]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_has_so_long_to_read_each_part_of_its_answer() {
+    let (app, _, _) = gated(3, 1);
+    known(&app, "a").await;
+    let mut slow = large_answer(&app, 'a').await;
+    let mut stopped = large_answer(&app, 'a').await;
+    assert!(stopped.part().await.unwrap());
+    // The second is polled as its connection polls it, waiting to give it the next part.
+    let next = stopped.body.frame().await.unwrap().unwrap();
+    let waiting = tokio::spawn(async move { stopped.part().await });
+
+    for _ in 0..3 {
+        assert!(slow.part().await.unwrap());
+        tokio::time::advance(ANSWER_DEADLINE.saturating_sub(Duration::from_millis(1))).await;
+    }
+
+    let cut_off = tokio::time::timeout(ANSWER_DEADLINE, waiting).await;
+    assert!(cut_off.expect("it is cut off").unwrap().is_err());
+    drop(next);
+    assert!(slow.whole().await);
+}
+
+#[tokio::test]
+async fn an_answer_cut_off_closes_its_connection_short_of_the_length_it_declared() {
+    let (app, _, _) = gated(3, 1);
+    known(&app, "a").await;
+    let (address, served) = listening(app.clone()).await;
+    let request = "GET /tenants/org_large/budgets HTTP/1.1\r\nhost: x\r\n\r\n";
+    let mut connection = unread(address, request).await;
+    let mut head = [0; 1024];
+    connection.read_exact(&mut head).await.unwrap();
+    let head = String::from_utf8_lossy(&head);
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(
+        head.contains(&format!("\r\ncontent-length: {LARGE}\r\n")),
+        "{head}"
+    );
+
+    // One that is read, over a connection like it, comes whole.
+    let client = reqwest::Client::builder().build().unwrap();
+    let whole = client
+        .get(format!("http://{address}/tenants/org_large/budgets"))
+        .send()
+        .await
+        .unwrap();
+    assert!(whole.bytes().await.unwrap() == large().await);
+    let _others = fill_with_unread(&app).await;
+
+    let mut rest = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(5), connection.read_to_end(&mut rest))
+        .await
+        .expect("its connection is closed");
+    // Linux resets it, so that it gives back what it held for it, rather than wait to send it.
+    if cfg!(target_os = "linux") {
+        assert_eq!(ended.unwrap_err().kind(), ErrorKind::ConnectionReset);
+    } else {
+        ended.unwrap();
+    }
+    assert!(rest.len() < LARGE - 1024, "{} bytes came", rest.len());
+    served.abort();
+}
+
+/// An HTTP/2 connection to `address`, whose client makes room for the first `room` bytes of each
+/// answer, and for more of them all once it is told to.
+async fn shared(address: SocketAddr, room: usize) -> (SendRequest<Bytes>, oneshot::Sender<()>) {
+    let stream = TcpStream::connect(address).await.unwrap();
+    let (requests, mut connection) = h2::client::Builder::new()
+        .initial_window_size(u32::try_from(room).unwrap())
+        .handshake(stream)
+        .await
+        .unwrap();
+    let (make_room, told) = oneshot::channel();
+    tokio::spawn(async move {
+        tokio::select! {
+            ended = &mut connection => return ended,
+            told = told => told.unwrap(),
+        }
+        let room = u32::try_from(2 * SMALL_ANSWER).unwrap();
+        connection.set_initial_window_size(room).unwrap();
+        connection.await
+    });
+    (requests, make_room)
+}
+
+/// Asks for the answer at `path`, and is told that it succeeded and that it is `bytes` long.
+async fn ask_shared(requests: &SendRequest<Bytes>, path: &str, bytes: usize) -> RecvStream {
+    let request = Request::builder()
+        .uri(format!("http://tidegate/tenants/org_large/{path}"))
+        .body(())
+        .unwrap();
+    let mut requests = requests.clone().ready().await.unwrap();
+    let (response, _) = requests.send_request(request, true).unwrap();
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let length = bytes.to_string();
+    assert_eq!(response.headers()["content-length"], length.as_str());
+    response.into_body()
+}
+
+/// Asks for [`small`]'s answer.
+async fn ask_small(requests: &SendRequest<Bytes>) -> RecvStream {
+    ask_shared(requests, "meters", SMALL_ANSWER - 1).await
+}
+
+/// Its next part, once there is room for as much again.
+async fn part_shared(answer: &mut RecvStream) -> Option<Result<Bytes, h2::Error>> {
+    let part = answer.data().await?;
+    if let Ok(part) = &part {
+        let room = answer.flow_control();
+        room.release_capacity(part.len()).unwrap();
+    }
+    Some(part)
+}
+
+/// All of `answer`, or why it ended short.
+async fn read_shared(mut answer: RecvStream) -> Result<Vec<u8>, h2::Error> {
+    let mut read = Vec::new();
+    while let Some(part) = part_shared(&mut answer).await {
+        read.extend_from_slice(&part?);
+    }
+    Ok(read)
+}
+
+#[tokio::test]
+async fn an_http_2_client_busy_with_one_answer_gets_all_of_another_that_waits_behind_it() {
+    // Whether the clients that hold the rest of the memory have come back for more, and how long
+    // since. Whichever it is, it is longer than since the first one took any.
+    for (came_back, since) in [
+        (false, ANSWER_PAUSE * 2),
+        (true, ANSWER_PAUSE * 2),
+        (true, ANSWER_PAUSE / 2),
+    ] {
+        let (app, _, _) = gated(3, 1);
+        known(&app, "a").await;
+        let (address, served) = listening(app.clone()).await;
+        let (requests, _make_room) = shared(address, ANSWER_PART).await;
+        let waiting = ask_small(&requests).await;
+        let mut taking = ask_shared(&requests, "budgets", LARGE).await;
+        let busy = tokio::spawn(async move {
+            while let Some(Ok(_)) = part_shared(&mut taking).await {
+                tokio::time::sleep(ANSWER_PAUSE / 25).await;
+            }
+        });
+        let mut others = Vec::new();
+        for _ in 2..LARGE_HELD {
+            others.push(large_answer(&app, 'a').await);
+        }
+        for left in [ANSWER_PAUSE * 2, since] {
+            for answer in &mut others {
+                if came_back {
+                    assert!(answer.part().await.unwrap());
+                }
+            }
+            tokio::time::sleep(left).await;
+        }
+
+        let _new = [large_answer(&app, 'a').await, large_answer(&app, 'a').await];
+
+        assert!(!busy.is_finished());
+        assert!(read_shared(waiting).await.unwrap() == small().await);
+        assert!(!others.remove(0).whole().await);
+        busy.abort();
+        served.abort();
+    }
+}
+
+#[tokio::test]
+async fn an_http_2_client_loses_a_large_answer_it_leaves_however_busy_it_is_with_another() {
+    let (app, _, _) = gated(3, 1);
+    known(&app, "a").await;
+    let (address, served) = listening(app.clone()).await;
+    let (requests, _make_room) = shared(address, ANSWER_PART).await;
+    let mut left = Vec::new();
+    for _ in 2..LARGE_HELD {
+        left.push(ask_shared(&requests, "budgets", LARGE).await);
+    }
+    let mut taking = ask_shared(&requests, "budgets", LARGE).await;
+    let busy = tokio::spawn(async move {
+        while let Some(Ok(_)) = part_shared(&mut taking).await {
+            tokio::time::sleep(ANSWER_PAUSE / 25).await;
+        }
+    });
+    tokio::time::sleep(ANSWER_PAUSE * 2).await;
+    let mut prompt = large_answer(&app, 'a').await;
+    assert!(prompt.part().await.unwrap());
+    tokio::time::sleep(ANSWER_PAUSE / 5).await;
+
+    let _new = large_answer(&app, 'a').await;
+
+    assert!(!busy.is_finished());
+    assert!(prompt.whole().await);
+    assert!(read_shared(left.remove(0)).await.unwrap_err().is_reset());
+    busy.abort();
+    served.abort();
+}
+
+#[tokio::test]
+async fn an_http_2_client_that_makes_no_room_for_an_answer_loses_it_however_small_it_is() {
+    /// What each time cuts it off.
+    enum Because {
+        TheMemoryIsNeeded,
+        ItIsTooLate,
+    }
+    for because in [Because::TheMemoryIsNeeded, Because::ItIsTooLate] {
+        let (app, _, _) = gated(3, 1);
+        known(&app, "a").await;
+        let (address, served) = listening(app.clone()).await;
+        let (requests, make_room) = shared(address, 0).await;
+        let unread = ask_small(&requests).await;
+
+        match because {
+            Because::TheMemoryIsNeeded => drop(fill_with_unread(&app).await),
+            Because::ItIsTooLate => {
+                tokio::time::pause();
+                tokio::time::advance(ANSWER_DEADLINE + Duration::from_secs(1)).await;
+                settle().await;
+                tokio::time::resume();
+            }
+        }
+        make_room.send(()).unwrap();
+
+        assert!(read_shared(unread).await.unwrap_err().is_reset());
+        // Its connection goes on, and an answer that is read comes whole.
+        let read = read_shared(ask_small(&requests).await).await;
+        assert!(read.unwrap() == small().await);
+        served.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_larger_than_a_replica_holds_is_500_and_cuts_no_other_off() {
+    let (app, _, _) = gated(3, 1);
+    known(&app, "a").await;
+    let unread = large_answer(&app, 'a').await;
+
+    let refused = call(&app, "GET", "/tenants/org_large/members", 'a', "members");
+
+    answered(refused).await.envelope(500, "Internal");
+    assert!(unread.whole().await);
 }

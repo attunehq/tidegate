@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE oauth_clients SET unused_since = $1 WHERE id IN (\n               SELECT id FROM oauth_clients c\n               WHERE unused_since IS NULL\n                 AND NOT EXISTS (SELECT 1 FROM oauth_codes WHERE client_id = c.id)\n                 AND NOT EXISTS (SELECT 1 FROM oauth_grants WHERE client_id = c.id)\n               ORDER BY unused_since, created_at LIMIT $2 FOR UPDATE OF c SKIP LOCKED\n             )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b8f934ffc5f81564b539b520ef84e34a380d39f293cb12e334ab314a29b4a3d6"
+}

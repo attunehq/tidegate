@@ -13,8 +13,10 @@ use axum::body::Body;
 use serde_json::{Value, json};
 use tidegate_domain::credentials::sha256_hex;
 use tidegate_domain::google::IdentityProvider;
+use tidegate_domain::ids::TenantId;
 use tidegate_domain::model::SignInProvider;
 use tidegate_domain::policy::{Joining, ProviderAccount, SignInPolicy, Unmatched};
+use tidegate_domain::rules::spend::MAX_REPORT_BYTES;
 use tidegate_domain::site::Origin;
 use tidegate_server::deployment::BoxFuture;
 use tidegate_server::log::Log;
@@ -30,8 +32,8 @@ use tidegate_store::pool::{self, DatabaseConfig};
 use crate::server_support::{Answer, Lines, send, state_with};
 use crate::store_admission::{SAM, TestPolicy};
 use crate::store_ledger_fixture::{
-    DAY, HOUR, TestClock, admin_id, assert_matches, at, decode, member_id, new_organization,
-    october,
+    DAY, HOUR, LABEL_KEYS_BYTES, LABEL_KEYS_OF_ITS_OWN, TestClock, admin_id, assert_matches, at,
+    decode, make_reservations, member_id, new_organization, october,
 };
 use crate::support::{TestDatabase, largest_spend_filter, own_price};
 
@@ -1978,4 +1980,40 @@ async fn adding_a_person_mails_them_and_says_so_and_logs_never_name_them() {
     assert_eq!(logged[0]["message"], "Mail sent");
     let everything = lines.all().iter().map(Value::to_string).collect::<String>();
     assert!(!everything.contains("sam@example.test"), "{everything}");
+}
+
+#[tokio::test]
+async fn a_spend_report_too_large_to_answer_is_refused_as_one_to_narrow() {
+    let api = Api::new().await;
+    let tenant = TenantId::parse(&api.tenant).unwrap();
+    ok(&api
+        .post(
+            "/meters",
+            &api.admin,
+            json!({ "id": "tokens", "vendor": "acme", "vendorMeter": "tokens" }),
+        )
+        .await);
+    make_reservations(
+        &api.database.pool,
+        &tenant,
+        "tokens",
+        october(),
+        MAX_REPORT_BYTES / LABEL_KEYS_BYTES + 1,
+        LABEL_KEYS_OF_ITS_OWN,
+    )
+    .await;
+
+    let refused = api
+        .post(
+            "/spend",
+            &api.member,
+            json!({ "boundaries": [october(), october() + HOUR] }),
+        )
+        .await;
+
+    assert_eq!(
+        refused.envelope(422, "SpendReportTooLarge"),
+        "this report would take more than 32 MiB; shorten its range, use longer periods, filter it, or group it by fewer labels"
+    );
+    assert_eq!(refused.json()["maxBytes"], MAX_REPORT_BYTES);
 }

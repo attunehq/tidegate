@@ -7,15 +7,17 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use futures_util::TryStreamExt as _;
 use snafu::ResultExt;
 use sqlx::types::Json;
 use sqlx::{Postgres, QueryBuilder, Row};
 use tidegate_domain::access::{Grant, Read};
 use tidegate_domain::ids::{AppId, EnvironmentId, LabelKey, LabelValue, MeterId, Vendor};
+use tidegate_domain::model::groups::Group;
 use tidegate_domain::model::{SpendFilter, SpendGroupBy, SpendQuery, SpendReport};
 use tidegate_domain::num::Timestamp;
 use tidegate_domain::rules::prices::Schedules;
-use tidegate_domain::rules::spend::{Group, SpendTotals, spend_parts};
+use tidegate_domain::rules::spend::{SpendTotals, spend_parts};
 
 use super::rows::{PriceRow, invalid, json, total};
 use super::{Ledger, LedgerError, QuerySnafu};
@@ -30,6 +32,11 @@ impl Ledger<'_> {
     /// reads every reservation in its range, which for a busy organization's month takes seconds
     /// of the database's time. It runs in a read's transaction, which the timeout lasts until.
     ///
+    /// Its rows and label keys are read one at a time, never gathered first, and only until the
+    /// report would take more than `most` bytes ([`SpendTotals`]). It then fails with
+    /// [`LedgerError::SpendReportTooLarge`], so that its connection is closed, which ends the
+    /// statement, rather than read to the end of the rows still arriving on it.
+    ///
     /// Each reservation counts at its settled quantity, or its estimate until it settles, in the
     /// period it was made in, priced at its meter's price then. The range is cut at every
     /// boundary and wherever any meter's price starts inside it, and each part's spend is priced
@@ -40,6 +47,7 @@ impl Ledger<'_> {
         &mut self,
         _grant: &Grant<Read>,
         query: &SpendQuery,
+        most: usize,
         timeout: Duration,
     ) -> Result<SpendReport, LedgerError> {
         let (schedules, kept_since) = self.spend_prices(timeout).await?;
@@ -129,16 +137,11 @@ impl Ledger<'_> {
         push_reservation_filter(&mut sql, &query.filter);
         push_line_filter(&mut sql, &query.filter);
         sql.push(" GROUP BY p.part, grp, l.meter_id, step");
-        let rows = sql
-            .build()
-            .fetch_all(&mut *self.conn)
-            .await
-            .context(QuerySnafu {
-                doing: "adding up spend",
-            })?;
-
-        let mut totals = SpendTotals::new(&schedules);
-        for row in rows {
+        let mut totals = SpendTotals::new(&schedules, most);
+        let mut rows = sql.build().fetch(&mut *self.conn);
+        while let Some(row) = rows.try_next().await.context(QuerySnafu {
+            doing: "adding up spend",
+        })? {
             let read = |error| LedgerError::Query {
                 doing: "reading a spend row",
                 source: error,
@@ -156,14 +159,16 @@ impl Ledger<'_> {
                     what: "a spend row's part",
                     message: format!("there is no part {part}"),
                 })?;
-            totals.add(
+            let added = totals.add(
                 part,
-                json::<Group>("a spend row's group", group)?,
+                &json::<Group>("a spend row's group", group)?,
                 MeterId::parse(&meter).map_err(invalid("a spend row's meter"))?,
                 usize::try_from(step).map_err(invalid("a spend row's step"))?,
                 total("a spend row's quantity", &quantity)?,
             );
+            added.map_err(|refusal| LedgerError::SpendReportTooLarge { refusal })?;
         }
+        drop(rows);
 
         // The label keys of the range's reservations the filter counts, in a scan of their own:
         // adding them up in the spend's pass would group by every distinct labels object, which
@@ -188,23 +193,20 @@ impl Ledger<'_> {
             sql.push(")");
         }
         sql.push(" ORDER BY 1");
-        let keys: Vec<String> = sql
-            .build_query_scalar()
-            .fetch_all(&mut *self.conn)
-            .await
-            .context(QuerySnafu {
-                doing: "listing spend's label keys",
-            })?;
-        let label_keys = keys
-            .iter()
-            .map(|key| LabelKey::parse(key).map_err(invalid("a reservation's label key")))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut keys = sql.build_query_scalar::<String>().fetch(&mut *self.conn);
+        while let Some(key) = keys.try_next().await.context(QuerySnafu {
+            doing: "listing spend's label keys",
+        })? {
+            let key = LabelKey::parse(&key).map_err(invalid("a reservation's label key"))?;
+            totals
+                .add_label_key(key)
+                .map_err(|refusal| LedgerError::SpendReportTooLarge { refusal })?;
+        }
+        drop(keys);
 
-        Ok(SpendReport {
-            rows: totals.rows(),
-            label_keys,
-            kept_since,
-        })
+        totals
+            .report(kept_since)
+            .map_err(|refusal| LedgerError::SpendReportTooLarge { refusal })
     }
 
     /// Every price in effect and where the tenant's kept spend starts, for a spend report, in

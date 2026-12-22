@@ -149,7 +149,10 @@ Inspect [active sessions](#what-postgres-is-doing) to see running queries and ch
   buggy caller in a tight loop stands out as one app/environment far above baseline; have its owner
   stop it.
 - **Heavy spend reports:** `POST /tenants/<org>/spend` scans raw reservations per bucket (called
-  by the Budgets and Spend pages). Look for slow `/spend` and `/budgets` requests in the logs.
+  by the Budgets and Spend pages). Look for slow `/spend` and `/budgets` requests in the logs. A
+  report over 32 MiB (2 MiB from an agent) returns `422 SpendReportTooLarge` after
+  the database has done most of the work, so a caller repeating one still costs CPU. Have its owner
+  shorten the range, add a filter, or group by a label with fewer values.
 - **Ad-hoc operator queries:** appear in `pg_stat_activity` under their `application_name`
   (`PGAPPNAME`).
 
@@ -278,15 +281,33 @@ the request is rejected immediately without executing ([deploy.md](deploy.md#loa
   hour get `503` while other requests with working keys don't, the half of the slots that client IPs
   share is full. The logged `cause` says `the replica's memory for request bodies is full` when the
   limit reached was that memory instead. That `503` usually goes to an upload that stalled or was
-  slow, or to a caller with many requests queued, which Tidegate cut off to make room. Almost every reservation and settlement is small
-  enough (up to 8 KiB) not to need that room.
+  slow, or to a caller with many requests queued, which Tidegate cut off to make room. Almost every
+  reservation and settlement is small enough (up to 8 KiB) not to need that room.
 - **`503 Unavailable` (`code: "database_unavailable"`):** a dropped DB connection or pool timeout.
   A brief burst right after a Postgres restart or failover is normal as idle connections recycle
   and clears within a second. If it persists, see [Database unreachable](#database-unreachable).
 
+A client whose connection closes partway through a large response, such as a spend report, usually
+stopped reading it, paused, or read it slowly. Tidegate cuts off a response when its client takes
+nothing for 60 seconds, or sooner when the replica needs the memory for other responses
+([deploy.md](deploy.md#load) has the order). The request is still logged with its original status,
+since the response was complete when it was cut off.
+
 A sign-in or integration that fails with `this replica has too many calls to other services in
 flight` in the logged `cause` reached the limit on requests waiting for Google, GitHub, or Slack,
 which usually means one of them is responding slowly.
+
+A `429` from `POST /oauth/register` is a rate limit on connecting new agents, not load. Its body has
+`error: "temporarily_unavailable"`. Each replica accepts one registration a second from an IP
+address (bursts of 30) and 20 a second in total (bursts of 100). Agents already connected are
+unaffected. If people on different networks get it at the same time, check that
+`TRUSTED_PROXY_HOPS` matches your proxies, since otherwise they all share the proxy's address.
+
+Someone reconnecting an agent may see `This agent isn't registered with Tidegate` in the browser.
+Tidegate deletes the registration of an agent that has had no access for a day once another agent
+registers, or sooner if very many agents have registered ([deploy.md](deploy.md#processes)). They
+clear the agent's saved sign-in and connect it again, which registers it again
+([Reconnecting an agent](user-guide/agents.md#reconnecting-an-agent)).
 
 Count load rejections by status, path, and cause:
 

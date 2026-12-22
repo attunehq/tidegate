@@ -5,14 +5,20 @@
 //! register, consent, code, tokens, refresh, and the MCP endpoint taking the token.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use tidegate_domain::credentials::pkce_challenge;
+use tidegate_domain::config::LoadConfig;
+use tidegate_domain::credentials::{MAX_UNUSED_CLIENTS, pkce_challenge};
 use tidegate_domain::ids::{PersonId, TenantId};
+use tidegate_domain::load::{REGISTRATIONS_PER_ADDRESS, REGISTRATIONS_PER_REPLICA, Rate};
+use tidegate_server::clearing::clear_once;
+use tidegate_server::{AppState, router};
 use tidegate_store::accounts::CodeRequest;
 use url::Url;
 
@@ -856,4 +862,174 @@ async fn takes_the_consent_api_only_from_a_signed_in_person() {
     anonymous.envelope(401, "Unauthorized");
     key.envelope(403, "Forbidden");
     decided_with_key.envelope(403, "Forbidden");
+}
+
+/// The server behind one proxy, whose header it takes each caller's address from.
+fn behind_a_proxy(fixture: &Fixture) -> AppState {
+    let config = LoadConfig {
+        proxy_hops: 1,
+        ..LoadConfig::for_pool(10)
+    };
+    fixture.state.clone().with_load(&config)
+}
+
+/// Registers an agent with `app`, as a proxy forwards it from `address`.
+async fn register_from(app: &Router, address: &str) -> Answer {
+    send(
+        app,
+        "POST",
+        "/oauth/register",
+        &[
+            ("content-type", "application/json"),
+            ("x-forwarded-for", address),
+        ],
+        json!({ "redirect_uris": ["http://localhost/cb"] }).to_string(),
+    )
+    .await
+}
+
+/// How many agents are registered.
+async fn clients(fixture: &Fixture) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM oauth_clients")
+        .fetch_one(&fixture.database.pool)
+        .await
+        .unwrap()
+}
+
+fn now() -> Instant {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the tests bound how many turns came back while they ran"
+    )]
+    Instant::now()
+}
+
+/// Asserts that of `answers`, which took `elapsed` to come, `rate` allowed its burst and at most as
+/// many more as came back meanwhile, and that each refusal says when to try again. Answers how many
+/// it allowed.
+#[track_caller]
+fn assert_limited(answers: &[Answer], rate: Rate, elapsed: Duration) -> i64 {
+    let (allowed, refused): (Vec<_>, Vec<_>) = answers
+        .iter()
+        .partition(|answer| answer.status == StatusCode::CREATED);
+    let burst = usize::try_from(rate.burst).unwrap();
+    let back = usize::try_from(elapsed.as_nanos() / rate.every.as_nanos()).unwrap();
+    assert!(
+        (burst..=burst + back).contains(&allowed.len()),
+        "{} allowed, of a burst of {burst} and {back} more",
+        allowed.len()
+    );
+    assert!(!refused.is_empty(), "none was refused in {elapsed:?}");
+    for answer in refused {
+        let why = assert_oauth_error(answer, 429, "temporarily_unavailable");
+        assert_eq!(
+            why,
+            "Too many agents are registering. Try again in 1 second."
+        );
+        assert_eq!(answer.header("retry-after"), "1");
+    }
+    i64::try_from(allowed.len()).unwrap()
+}
+
+#[tokio::test]
+async fn registers_so_many_agents_from_one_address_at_once_storing_nothing_for_the_rest() {
+    let fixture = Fixture::new().await;
+    let app = router(behind_a_proxy(&fixture));
+    let started = now();
+    let mut answers = Vec::new();
+    // Addresses in one /64, which are one caller's.
+    for n in 0..2 * REGISTRATIONS_PER_ADDRESS.burst {
+        answers.push(register_from(&app, &format!("2001:db8::{n:x}")).await);
+    }
+
+    let allowed = assert_limited(&answers, REGISTRATIONS_PER_ADDRESS, started.elapsed());
+
+    assert_eq!(clients(&fixture).await, allowed);
+    // Another address still may.
+    let other = register_from(&app, "2001:db8:0:1::1").await;
+    assert_eq!(other.status, StatusCode::CREATED, "{other:?}");
+    // One that isn't valid is told what is wrong with it, and counts for nothing.
+    let invalid = send(
+        &app,
+        "POST",
+        "/oauth/register",
+        &[("x-forwarded-for", "2001:db8::1")],
+        "{}",
+    )
+    .await;
+    assert_oauth_error(&invalid, 400, "invalid_client_metadata");
+}
+
+#[tokio::test]
+async fn registers_so_many_agents_from_every_address_together() {
+    let fixture = Fixture::new().await;
+    let app = router(behind_a_proxy(&fixture));
+    let started = now();
+    let mut answers = Vec::new();
+    for n in 0..2 * REGISTRATIONS_PER_REPLICA.burst {
+        answers.push(register_from(&app, &format!("192.0.2.{n}")).await);
+    }
+
+    let allowed = assert_limited(&answers, REGISTRATIONS_PER_REPLICA, started.elapsed());
+
+    assert_eq!(clients(&fixture).await, allowed);
+}
+
+#[tokio::test]
+async fn an_address_is_forgotten_once_it_may_register_as_many_at_once_as_any_other() {
+    let fixture = Fixture::new().await;
+    let state = behind_a_proxy(&fixture);
+    let gate = state.load.clone();
+    let app = router(state);
+    for n in 0..10 {
+        register_from(&app, &format!("192.0.2.{n}")).await;
+    }
+    register_from(&app, "192.0.2.9").await;
+    assert!(gate.registering() > 1);
+
+    // Every address's turns come back, though not one that registers now's.
+    tokio::time::pause();
+    tokio::time::advance(REGISTRATIONS_PER_ADDRESS.every * 2).await;
+    tokio::time::resume();
+    register_from(&app, "192.0.2.10").await;
+
+    assert_eq!(gate.registering(), 1);
+}
+
+#[tokio::test]
+async fn registering_leaves_the_clearing_to_its_task_which_logs_what_it_cleared() {
+    let fixture = Fixture::new().await;
+    // One more than are kept, before this one registers.
+    sqlx::query(
+        "INSERT INTO oauth_clients SELECT 'old-' || n, 'Agent', '[]', n
+         FROM generate_series(1, $1) n",
+    )
+    .bind(MAX_UNUSED_CLIENTS + 1)
+    .execute(&fixture.database.pool)
+    .await
+    .unwrap();
+    let registered = register_from(&fixture.app, "192.0.2.1").await;
+    assert_eq!(registered.status, StatusCode::CREATED, "{registered:?}");
+    assert_eq!(clients(&fixture).await, MAX_UNUSED_CLIENTS + 2);
+
+    clear_once(&fixture.state).await;
+    // Again, with nothing to clear or say.
+    clear_once(&fixture.state).await;
+
+    assert_eq!(clients(&fixture).await, MAX_UNUSED_CLIENTS);
+    let lines: Vec<Value> = fixture
+        .lines
+        .all()
+        .into_iter()
+        .filter(|line| line["message"] != "request")
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(
+        lines[0]["message"],
+        "Cleared expired sign-ins and unused agents"
+    );
+    assert_eq!(
+        (&lines[0]["clients"], &lines[0]["sessions"]),
+        (&json!(2), &json!(0))
+    );
 }

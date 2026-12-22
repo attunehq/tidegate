@@ -81,6 +81,8 @@ export function describe(error: CallError): string {
       return "Couldn't reach GitHub. Try again in a moment.";
     case "AlertsNeedDailyWindows":
       return `Budget ${error.budget} resets more often than once a day, so alerts aren't supported.`;
+    case "SpendReportTooLarge":
+      return "This report is too large to show. Choose a shorter range, longer periods, a filter, or a different grouping.";
     case "MailOff":
       return "Email isn't enabled on this server.";
     case "SlackOff":

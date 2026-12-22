@@ -34,7 +34,7 @@ sizing. See [DESIGN.md](../DESIGN.md#server) for the architecture behind it.
 
 | Command                                    | Runs as                                | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | ------------------------------------------ | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `serve`                                    | Deployment (2+ replicas)               | Serves HTTP on `PORT` across all interfaces, and runs the reconciliation job, budget alerts job, email/Slack senders, and hourly retention purge. Stateless; scales to any number of replicas.                                                                                                                                                                                                                                                          |
+| `serve`                                    | Deployment (2+ replicas)               | Serves HTTP on `PORT` across all interfaces, and runs the reconciliation job, budget alerts job, email/Slack senders, deletion of expired sign-ins and unused agents, and hourly retention purge. Stateless; scales to any number of replicas.                                                                                                                                                                                                          |
 | `migrate`                                  | Job or pre-deploy step on each release | Migrates the Postgres schema to this build's version, syncs default meters and list prices (failing without modifying the database if a build drops a previously written entry), applies any missing default meter revisions to every organization, and exits `0`. Safe to re-run and safe to run concurrently.                                                                                                                                         |
 | `create-organization <name> <admin email>` | Manual, once                           | Creates the single organization (`org_default`) with the default meters and its first admin (who signs in via Google with that email), printing its ID to stdout. Refuses and changes nothing if the organization already exists. Needs only `DATABASE_URL`. Pass `@<github-username>` instead of an email to create an admin who signs in via GitHub (queries GitHub's API and requires the full server environment including GitHub OAuth variables). |
 | `show-organization`                        | Manual                                 | Prints the organization as tab-separated field/value lines: ID, name, admin emails, member count, and requests this UTC calendar month (granted and denied reservations). Needs only `DATABASE_URL`.                                                                                                                                                                                                                                                    |
@@ -44,7 +44,7 @@ sizing. See [DESIGN.md](../DESIGN.md#server) for the architecture behind it.
 | `erase-person [--yes] <email>`             | Manual, for user erasure requests      | Scrubs a user who is not in the organization: replaces their name, email, and Google account with placeholders, ends sessions, unlinks sign-in providers, and redacts their name/email from the organization's history. Rejects active members (naming the organization). Irreversible; dry-runs unless `--yes` is passed. Needs only `DATABASE_URL`.                                                                                                   |
 
 `serve` refuses to start (exiting non-zero) if the database schema is older than required (this
-build requires schema version 25). Always run `migrate` before rolling the Deployment. Every
+build requires schema version 26). Always run `migrate` before rolling the Deployment. Every
 migration keeps the schema backward-compatible with the immediately preceding release so old
 replicas can keep serving during a rolling update, with two historical exceptions (migrations 5
 and 6); see [Migration notes](#migration-notes) for upgrade details across schema versions.
@@ -73,6 +73,13 @@ and 6); see [Migration notes](#migration-notes) for upgrade details across schem
   (archived, deleted, or app removed), Tidegate marks the channel broken, drops its queued posts,
   and stops posting there until an admin reconnects it. If both email and Slack are disabled, the
   alert job does not run.
+- **Expired sign-ins and unused agents:** runs every minute on every replica. It deletes expired
+  sessions, account links in progress, and agents' codes and grants. It also deletes the
+  registration of an agent that no one approved, or that has since been disconnected or expired,
+  once it has been that way for a day and another agent has registered. Only the 10,000 most
+  recently unused registrations are kept, even within that day. Batches are 1,000 rows, and replicas
+  skip rows another replica is deleting. A pass that deletes anything logs
+  `Cleared expired sign-ins and unused agents` with the count of each kind.
 
 ## Environment
 
@@ -231,7 +238,8 @@ least 30s for the 25s defaults). No `preStop` hook is needed.
 Each replica gates database-backed requests through a per-replica FIFO queue bounded by
 `DATABASE_POOL_SIZE` concurrent slots. A single caller can hold at most `LOAD_PER_CALLER` slots at
 once. Heavy spend reports are further capped at 1 per caller and 2 per replica, with a 3× query
-timeout (`15s` default) and 3× load budget.
+timeout (`15s` default) and 3× load budget. A report is limited to 32 MiB (2 MiB through the
+`spend_report` MCP tool). A larger one returns `422 SpendReportTooLarge`.
 
 A caller is identified by its bearer token once the replica has seen that token authenticate in the
 last hour. Every other request is identified by client IP (or `/64` for IPv6): unauthenticated
@@ -261,6 +269,29 @@ served yet, so the `503` usually goes to a client that stalled or one with many 
 Bodies up to 8 KiB, which includes almost every reservation and settlement, don't count and are
 always read.
 
+A request gives its slot back as soon as its response is ready, and the response waits for its client
+to read it. These limits are fixed too:
+
+| Limit                                    | Value      | Past it                                             |
+| ---------------------------------------- | ---------- | --------------------------------------------------- |
+| Unread responses held at once            | 96 MiB     | Cuts off other responses to make room for a new one |
+| Time for a client to take the next 8 KiB | 60 seconds | Cuts off that response                              |
+
+To make room, Tidegate first cuts off responses whose client has taken nothing for 250 ms and never
+came back for more once its system had buffered the start. Then it cuts off the others, starting
+with the slowest to be read. A client that pauses while it reads, or reads more slowly than the
+others, can therefore lose its response when the memory is full.
+
+Over HTTP/1.1, responses up to 64 KiB don't count, and cutting off a response closes its connection.
+Over HTTP/2, responses of every size count, and only the response that is cut off ends. It ends
+before the length it declared, so clients see an error, not a complete response. On Linux, a
+connection is also dropped, whatever the size of the response, if its client's system accepts
+nothing for 60 seconds while there is something to send it.
+
+Tidegate doesn't limit the number of connections itself, and each one takes some memory of its own.
+The process's open-file limit caps them. Past it, new connections wait, including those to `/health`
+and `/ready`.
+
 Requests waiting on Google, GitHub, or Slack (sign-ins and connecting an integration) release their
 slot while they wait. A replica allows 64 of these at once, 32 of them from callers identified by
 IP. Past that, the sign-in or connection fails as if the other service were unreachable.
@@ -274,6 +305,12 @@ under the load balancer's IP. Tidegate reads the Nth entry from the right (writt
 outermost trusted proxy) and ignores anything further left. Internal cluster requests without
 those proxy headers fall back to the direct peer IP.
 
+Registering an agent (`POST /oauth/register`) needs no credential, so it also has a rate limit. Each
+replica accepts one registration a second from an IP address, with bursts of 30, and 20 a second in
+total, with bursts of 100. Past either, it returns `429` with `Retry-After`. If
+`TRUSTED_PROXY_HOPS` is `0` behind a load balancer, everyone's agents share the limit for one
+address.
+
 If a query fails due to a dropped connection (e.g., Postgres restart, failover, idle close, or
 pool acquisition timeout), Tidegate returns `503 Unavailable` (`code: "database_unavailable"`,
 `Retry-After: 1`) and replaces the broken connection rather than paying a ping round trip on every
@@ -284,14 +321,20 @@ request.
 Based on load-testing the container image pinned to 1 CPU against co-located Postgres:
 
 - **Memory:** ~1.3 MiB working set (~8 MiB RSS) at idle, under 6 MiB (~12 MiB RSS) at 3,600 req/s,
-  plus ~2 MiB for the preloaded web assets. Headroom accommodates large `/spend` responses held in
-  memory while serializing, and up to 64 MiB of request bodies ([Load](#load)). One GitHub webhook
-  of 25 MiB, the largest GitHub sends, takes a replica to ~31 MiB. With 1,000 of them arriving at
-  once it peaked at 140–180 MiB, and with 3,000 large requests at once at 170–430 MiB, up to half of
-  that in the kernel's socket buffers. Recommended: **64 MiB request, 512 MiB limit**. A 256 MiB
-  limit is enough for everything except large bursts of large requests. If you run the binary outside the image on a glibc system, set
+  plus ~2 MiB for the preloaded web assets. Headroom accommodates up to 64 MiB of request bodies, two
+  spend reports being made at once, and up to 96 MiB of unread responses ([Load](#load)).
+  - One GitHub webhook of 25 MiB, the largest GitHub sends, takes a replica to ~31 MiB. With 1,000
+    of them arriving at once it peaked at 140–180 MiB, and with 3,000 large requests at once at
+    170–430 MiB, up to half of that in the kernel's socket buffers.
+  - A spend report of 27 MB, close to the largest, takes a replica to ~41 MiB, and two at once to
+    ~90 MiB. With reports being made continuously, by the API and MCP, while unread ones filled their
+    96 MiB, it peaked at 155–190 MiB.
+
+  Recommended: **64 MiB request, 512 MiB limit**. A 256 MiB limit is enough for everything except
+  large bursts of large requests. If you run the binary outside the image on a glibc system, set
   `MALLOC_MMAP_THRESHOLD_=131072` as the image does. Without it, glibc keeps much of the memory that
-  large webhooks used, and the replica can outgrow the recommended limit.
+  large webhooks and spend reports used, and the replica can outgrow the recommended limit.
+
 - **CPU:** ~0.2 ms per reservation and 0.1–0.3 ms per read, so one core handles several thousand
   requests/sec across orgs. Recommended: **100m request, no limit (or ≥ 1 core)**. Avoid tight CPU
   throttling: a throttled replica holds Postgres row locks longer, stalling other reservations on
@@ -374,10 +417,10 @@ Rolling back across migration 6 is not supported, even briefly; fix forward or r
 (which loses all subsequent data). If an old replica did serve against schema 6, all counter
 columns must be rebuilt from source rows just as migration 6 initializes them. Starting with
 migration 6, every build sets its Postgres application name to `tidegate-<schema_version>`
-(`tidegate-6` through `tidegate-25`), allowing future breaking migrations to detect incompatible
+(`tidegate-6` through `tidegate-26`), allowing future breaking migrations to detect incompatible
 replicas. After migration 6 rolls out, deployments return to standard rolling updates.
 
-### Rolling migrations (7–25)
+### Rolling migrations (7–26)
 
 - **Migration 7:** adds three nullable columns to `sessions` (sign-in provider, verified email,
   and hosted domain), ignored by older replicas.
@@ -447,6 +490,12 @@ replicas. After migration 6 rolls out, deployments return to standard rolling up
   `github_jobs.default_branch`, ignored by older replicas. An old replica that picks up a denied job
   during the rollout cancels its run without recording when, so the run may not be force-cancelled
   later, and marks a denied job's completion as handled without counting its minutes.
+- **Migration 26:** adds `oauth_clients.unused_since`, and four indexes on the agent registration,
+  code, and grant tables, used to delete unused registrations. Building them briefly blocks writes
+  to those tables (about half a second with 2 million registrations), so an agent connecting at that
+  moment waits. Old replicas ignore both. Until the rollout finishes, they keep deleting expired
+  rows during requests, and as an agent registers, every registration over a day old that isn't
+  connected.
 
 ### Emails on file (schema 24)
 

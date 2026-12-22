@@ -8,6 +8,7 @@ use tidegate_domain::model::{
     NewMember, PersonRole, Price, RecordedBudget,
 };
 use tidegate_domain::policy::Closed;
+use tidegate_domain::rules::spend::MAX_REPORT_BYTES;
 use tidegate_store::tenants::{Called, Tenant};
 
 use crate::store_ledger_fixture::{
@@ -137,7 +138,7 @@ async fn call(tenant: &Tenant<'_>, name: &str, caller: &Caller, n: usize) -> Res
         "read a budget" => refusal(tenant.budget(caller, &decode(json!("daily"))).await),
         "read spend" => refusal(
             tenant
-                .spend(caller, &decode(json!({ "boundaries": [0, october()] })))
+                .spend(caller, &decode(json!({ "boundaries": [0, october()] })), MAX_REPORT_BYTES)
                 .await,
         ),
         "define a meter" => refusal(tenant.define_meter(caller, &meter()).await),

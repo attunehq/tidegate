@@ -83,6 +83,13 @@ took 0.5–0.7 seconds each. Use spend
 reports for dashboards and periodic reporting, not on a per-request path. To check how much room a
 budget has left, read the budget's state instead, which takes under 2 ms.
 
+A report can be up to 32 MiB. A larger one returns `422` (`SpendReportTooLarge`); see
+[Very large reports](spend.md#very-large-reports). Read the response as it arrives, without pausing.
+Tidegate closes the connection of a client that stops reading for 60 seconds, or sooner if it needs
+the memory for other responses, starting with clients that pause or read slowly. Your HTTP client
+then reports an error, such as a reset connection or an incomplete response, and you can request the
+report again.
+
 ## Self-hosting
 
 On your own deployment, the database, not the Tidegate server, sets both latency and throughput.

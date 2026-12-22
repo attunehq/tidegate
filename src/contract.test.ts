@@ -322,6 +322,30 @@ function servesTheApp() {
     }
   });
 
+  it.live("refuses a spend report too large to answer", () =>
+    Effect.gen(function* () {
+      const tenant = yield* organization;
+      const member = yield* clientWith(yield* session("member"));
+      // Label keys that take more than a report may, 16 on each reservation, made in SQL.
+      yield* Effect.promise(() =>
+        pool.query(
+          `INSERT INTO reservations (tenant_id, id, environment, labels, reserved_at)
+           SELECT $1, n::text, 'production',
+                  (SELECT jsonb_object_agg(rpad(n || '-' || k, 64, 'x'), 'v')
+                   FROM generate_series(1, 16) k WHERE n > 0),
+                  1
+           FROM generate_series(1, 6554) n`,
+          [tenant],
+        ),
+      );
+      const query = SpendQuery.make({ boundaries: [0, 2], filter: {}, groupBy: [] });
+      const refused = yield* member.tenant
+        .spend({ params: { tenant }, payload: query })
+        .pipe(Effect.flip);
+      expect(refused).toMatchObject({ _tag: "SpendReportTooLarge", maxBytes: 32 * 1024 * 1024 });
+    }).pipe(Effect.provide(FetchHttpClient.layer)),
+  );
+
   it.live("runs a tenant's keys, meters, prices, budgets, and spend", () =>
     Effect.gen(function* () {
       const params = { tenant: yield* organization };

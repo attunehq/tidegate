@@ -426,3 +426,43 @@ pub async fn list_prices(
     }));
     write_defaults(pool, &meters, &listed, Timestamp::new(now).unwrap()).await
 }
+
+/// Makes `count` reservations of `tenant`'s, a millisecond apart from `first` on, each of 1 unit of
+/// `meter` and with the labels the SQL `labels` gives for its number, `n`, straight in the
+/// database: more than a test has time to make one by one.
+pub async fn make_reservations(
+    pool: &PgPool,
+    tenant: &TenantId,
+    meter: &str,
+    first: i64,
+    count: usize,
+    labels: &str,
+) {
+    // `labels` is the test's own constant.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "WITH made AS (
+           INSERT INTO reservations (tenant_id, id, environment, labels, reserved_at)
+           SELECT $1, 'made-' || n, 'production', {labels}, $3 + n - 1
+           FROM generate_series(1, $4) n
+           RETURNING tenant_id, id
+         )
+         INSERT INTO reservation_lines (tenant_id, reservation_id, meter_id, estimate)
+         SELECT tenant_id, id, $2, 1 FROM made"
+    )))
+    .bind(tenant.as_str())
+    .bind(meter)
+    .bind(first)
+    .bind(i64::try_from(count).unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Labels for [`make_reservations`]: 16 long keys of its own on each reservation, the most one
+/// carries, which take [`LABEL_KEYS_BYTES`] of a spend report at least.
+pub const LABEL_KEYS_OF_ITS_OWN: &str =
+    "(SELECT jsonb_object_agg(rpad(n || '-' || k || '-', 64, 'k'), 'v')
+   FROM generate_series(1, 16) k WHERE n > 0)";
+
+/// See [`LABEL_KEYS_OF_ITS_OWN`].
+pub const LABEL_KEYS_BYTES: usize = 16 * (64 + 256);

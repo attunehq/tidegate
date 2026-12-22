@@ -13,6 +13,7 @@ use crate::store_ledger_fixture::{
     spend_off_its_charges,
 };
 use crate::store_reconcile::{Pass, next_turn};
+use tidegate_domain::rules::spend::MAX_REPORT_BYTES;
 use tidegate_store::clock::Clock;
 
 /// A tenant at 09:00 on October 1, with meters `input`, `cache`, and `output`, priced from
@@ -267,9 +268,11 @@ async fn a_spend_report_prices_each_steps_spend_apart() {
                     "boundaries": [october(), october() + DAY],
                     "groupBy": [{ "_tag": "Meter" }],
                 })),
+                MAX_REPORT_BYTES,
             )
             .await,
-    );
+    )
+    .unwrap();
     let rows = report
         .rows
         .iter()
@@ -461,7 +464,7 @@ async fn a_spend_report_matches_the_domains_totals_across_tiers_cuts_vendors_and
         (october() + 9 * HOUR, vec![("cache", 600), ("output", 10)]),
     ];
     let compute_ref = |vendor_filter: Option<&str>, meter_filter: Option<&str>| {
-        let mut totals = SpendTotals::new(&schedules);
+        let mut totals = SpendTotals::new(&schedules, MAX_REPORT_BYTES);
         for (at, lines) in &records {
             let part = parts
                 .iter()
@@ -484,16 +487,18 @@ async fn a_spend_report_matches_the_domains_totals_across_tiers_cuts_vendors_and
                                 .map(|&(_, q)| Quantity::try_from(q.cast_signed()).unwrap())
                         })
                     });
-                totals.add(
-                    part,
-                    vec![Some(vendor_of(meter).to_owned()), Some(meter.to_owned())],
-                    MeterId::parse(meter).unwrap(),
-                    step,
-                    Total::from(qty),
-                );
+                totals
+                    .add(
+                        part,
+                        &[Some(vendor_of(meter).to_owned()), Some(meter.to_owned())],
+                        MeterId::parse(meter).unwrap(),
+                        step,
+                        Total::from(qty),
+                    )
+                    .unwrap();
             }
         }
-        totals.rows()
+        totals.report(None).unwrap().rows
     };
 
     // 1. The unfiltered query matches the reference exactly, with label keys sorted bytewise.
@@ -501,7 +506,12 @@ async fn a_spend_report_matches_the_domains_totals_across_tiers_cuts_vendors_and
         "boundaries": [october(), october() + 6 * HOUR, october() + DAY],
         "groupBy": [{ "_tag": "Vendor" }, { "_tag": "Meter" }],
     }));
-    let full_report = allowed(tenant.spend(&books.manager, &full_query).await);
+    let full_report = allowed(
+        tenant
+            .spend(&books.manager, &full_query, MAX_REPORT_BYTES)
+            .await,
+    )
+    .unwrap();
     assert_eq!(full_report.rows, compute_ref(None, None));
     assert_eq!(
         full_report
@@ -519,7 +529,12 @@ async fn a_spend_report_matches_the_domains_totals_across_tiers_cuts_vendors_and
         "groupBy": [{ "_tag": "Vendor" }, { "_tag": "Meter" }],
         "filter": { "vendors": ["beta"] },
     }));
-    let vendor_report = allowed(tenant.spend(&books.manager, &vendor_query).await);
+    let vendor_report = allowed(
+        tenant
+            .spend(&books.manager, &vendor_query, MAX_REPORT_BYTES)
+            .await,
+    )
+    .unwrap();
     assert_eq!(vendor_report.rows, compute_ref(Some("beta"), None));
     assert_eq!(
         vendor_report
@@ -536,7 +551,12 @@ async fn a_spend_report_matches_the_domains_totals_across_tiers_cuts_vendors_and
         "groupBy": [{ "_tag": "Vendor" }, { "_tag": "Meter" }],
         "filter": { "meters": ["output"] },
     }));
-    let meter_report = allowed(tenant.spend(&books.manager, &meter_query).await);
+    let meter_report = allowed(
+        tenant
+            .spend(&books.manager, &meter_query, MAX_REPORT_BYTES)
+            .await,
+    )
+    .unwrap();
     assert_eq!(meter_report.rows, compute_ref(None, Some("output")));
 
     // 4. Range covering only r1 (empty label set `{}`) returns empty `label_keys`.
@@ -544,7 +564,12 @@ async fn a_spend_report_matches_the_domains_totals_across_tiers_cuts_vendors_and
         "boundaries": [october(), october() + 3 * HOUR],
         "groupBy": [{ "_tag": "Meter" }],
     }));
-    let empty_labels_report = allowed(tenant.spend(&books.manager, &empty_labels_query).await);
+    let empty_labels_report = allowed(
+        tenant
+            .spend(&books.manager, &empty_labels_query, MAX_REPORT_BYTES)
+            .await,
+    )
+    .unwrap();
     assert_eq!(empty_labels_report.label_keys, Vec::<LabelKey>::new());
     assert_eq!(empty_labels_report.rows.len(), 3);
 }

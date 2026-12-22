@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use tidegate_domain::credentials::sha256_hex;
 use tidegate_domain::ids::{PersonId, TenantId};
+use tidegate_domain::rules::spend::MCP_REPORT_BYTES;
 use tidegate_domain::site::Origin;
 use tidegate_server::AppState;
 use tidegate_server::mcp::respond;
@@ -17,7 +18,10 @@ use tidegate_store::accounts::GrantRequest;
 use tidegate_store::pool::{self, DatabaseConfig};
 
 use crate::server_support::state_with;
-use crate::store_ledger_fixture::{admin_id, member_id, new_organization};
+use crate::store_ledger_fixture::{
+    LABEL_KEYS_BYTES, LABEL_KEYS_OF_ITS_OWN, admin_id, make_reservations, member_id,
+    new_organization,
+};
 use crate::support::{TestDatabase, own_price};
 
 /// A well-formed access token no agent holds.
@@ -1268,6 +1272,42 @@ async fn refuses_a_range_that_ends_before_it_starts_or_holds_too_many_periods() 
         json!({ "from": 0, "to": 400 * day, "granularity": "day" }),
     )
     .await;
+}
+
+#[tokio::test]
+async fn refuses_a_report_too_large_to_answer_saying_how_to_narrow_it() {
+    let mcp = Mcp::new().await;
+    sqlx::query(
+        "INSERT INTO meters (tenant_id, id, vendor, vendor_meter) VALUES ($1, 'm', 'a', 'm')",
+    )
+    .bind(mcp.tenant.as_str())
+    .execute(&mcp.database.pool)
+    .await
+    .unwrap();
+    make_reservations(
+        &mcp.database.pool,
+        &mcp.tenant,
+        "m",
+        1,
+        MCP_REPORT_BYTES / LABEL_KEYS_BYTES + 1,
+        LABEL_KEYS_OF_ITS_OWN,
+    )
+    .await;
+
+    let refused = fails(
+        &mcp,
+        "spend_report",
+        json!({ "from": 0, "to": 10_000, "granularity": "total" }),
+    )
+    .await;
+
+    assert_eq!(refused["_tag"], "SpendReportTooLarge");
+    // An agent's limit, which is lower than the API's.
+    let message = refused["message"].as_str().expect("a message");
+    assert!(
+        message.starts_with("this report would take more than 2 MiB; shorten its range"),
+        "{message}"
+    );
 }
 
 #[tokio::test]

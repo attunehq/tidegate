@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT g.id, c.name AS agent, t.id AS tenant_id, t.name AS tenant_name,\n               g.created_at, g.expires_at\n             FROM memberships m\n             JOIN oauth_grants g ON g.tenant_id = m.tenant_id AND g.person_id = m.person_id\n             JOIN oauth_clients c ON c.id = g.client_id\n             JOIN tenants t ON t.id = m.tenant_id\n             WHERE m.person_id = $1 AND g.expires_at > $2\n             ORDER BY g.created_at DESC, g.id",
+  "query": "SELECT g.id, c.name AS agent, t.id AS tenant_id, t.name AS tenant_name,\n               g.created_at, g.expires_at\n             FROM memberships m\n             JOIN oauth_grants g ON g.tenant_id = m.tenant_id AND g.person_id = m.person_id\n             JOIN oauth_clients c ON c.id = g.client_id\n             JOIN tenants t ON t.id = m.tenant_id\n             WHERE m.person_id = $1 AND g.expires_at > $2\n             ORDER BY g.created_at DESC, g.id LIMIT $3",
   "describe": {
     "columns": [
       {
@@ -73,6 +73,7 @@
     "parameters": {
       "Left": [
         "Text",
+        "Int8",
         "Int8"
       ]
     },
@@ -85,5 +86,5 @@
       false
     ]
   },
-  "hash": "58c0e1ef850df74e82d1f2bab27b2ddc848d32e2175088b1b2ec4288415f0309"
+  "hash": "93ce5330964c98d4c79bc24d470884cfee65aaa1be3d019d1fe224118be4ba55"
 }

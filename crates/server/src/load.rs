@@ -25,8 +25,11 @@
 //! Everything here is the replica's own, in memory: replicas don't share their lines, as each
 //! has its own pool.
 
+mod answers;
 mod bodies;
+mod memory;
 mod proven;
+mod registrations;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -52,10 +55,13 @@ use tidegate_domain::paths::ServerPath;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
+use crate::connection::Link;
 use crate::http::error::ApiError;
 use crate::http::extract::PreParsedBearer;
+use crate::load::answers::Answers;
 use crate::load::bodies::Bodies;
 use crate::load::proven::Proven;
+use crate::load::registrations::Registrations;
 use crate::log::ErrorCause;
 
 /// The header that names the tool an MCP `tools/call` runs.
@@ -144,6 +150,10 @@ struct Inner {
     proven: Proven,
     /// The memory the replica gives request bodies.
     bodies: Bodies,
+    /// The memory the replica gives answers their clients have yet to read.
+    answers: Answers,
+    /// How often agents register with the replica.
+    registrations: Registrations,
 }
 
 /// A lane's own lines, and what its calls take.
@@ -195,6 +205,8 @@ impl Gate {
                 outside: Shared::new(OUTSIDE_PER_REPLICA),
                 proven: Proven::default(),
                 bodies: Bodies::default(),
+                answers: Answers::default(),
+                registrations: Registrations::default(),
             }),
             lanes: Arc::from([]),
         }
@@ -249,13 +261,21 @@ impl Gate {
             .sum()
     }
 
+    /// How many addresses the gate keeps count of for having registered agents of late: each only
+    /// until it may register as many at once as one that never has.
+    pub fn registering(&self) -> usize {
+        self.inner.registrations.addresses()
+    }
+
     /// Takes the slots a call of `lane` from `caller`, arrived at `arrived`, needs, waiting its
     /// turn for each; or the refusal, once it is clear the call can't be served within the lane's
-    /// budget. `token` is the hash of the token it presented, proven or not.
+    /// budget. `address` is its client's address, whoever the caller is, and `token` the hash of the
+    /// token it presented, proven or not.
     async fn admit(
         &self,
         lane: Lane,
         caller: CallerKey,
+        address: CallerKey,
         token: Option<String>,
         arrived: Instant,
     ) -> Result<Admitted, Refused> {
@@ -283,6 +303,7 @@ impl Gate {
                 gate: Arc::clone(&self.inner),
                 lines: Arc::clone(lines),
                 stranger,
+                address,
                 token,
                 slots: Mutex::new(Some(slots)),
                 returning: tokio::sync::Mutex::default(),
@@ -354,6 +375,8 @@ struct Call {
     lines: Arc<LaneLines>,
     /// Whether its caller had yet to authenticate when it came.
     stranger: bool,
+    /// Its client's address, whoever its caller is.
+    address: CallerKey,
     /// The hash of the bearer token it presented, if it did.
     token: Option<String>,
     /// The slots it shares with other callers' calls: none while it waits on another service.
@@ -443,6 +466,15 @@ fn with_token(tell: impl FnOnce(&Proven, &str)) {
     {
         tell(&call.gate.proven, token);
     }
+}
+
+/// Counts the running request as an agent's registration, unless too many have come from its
+/// address, or to the replica, of late ([`tidegate_domain::load::REGISTRATIONS_PER_ADDRESS`],
+/// [`tidegate_domain::load::REGISTRATIONS_PER_REPLICA`]): then, the seconds to wait before trying
+/// again. A request the gate didn't admit is never counted.
+pub(crate) fn register() -> Result<(), u32> {
+    CALL.try_with(|call| call.gate.registrations.take(&call.address, now()))
+        .unwrap_or(Ok(()))
 }
 
 /// Why the gate refused a call, with the seconds to wait before trying again.
@@ -693,36 +725,51 @@ impl Estimate {
 }
 
 /// The middleware: a request to a route that uses the database waits in its lane
-/// ([`lane`]) for its slots, which it holds until it has answered; any other passes untouched.
-/// Its body is read whole first, before it waits, so a client that sends one slowly holds no
-/// slot while it does; the budget runs from when its headers arrived. A large body may be cut off to
-/// make room for others until the call has its slots, and is then held until the response is made.
+/// ([`lane`]) for its slots, which it holds until it has answered; any other passes untouched. Its
+/// answer then waits for its client to read it, in memory of its own ([`answers`]).
 pub async fn gate(State(gate): State<Gate>, request: Request, next: Next) -> Response {
-    let arrived = now();
-    let headers = request.headers();
     let Some((lane, limit)) = gate.rule_for(
         request.method(),
         request.uri().path(),
-        text(headers, MCP_NAME),
+        text(request.headers(), MCP_NAME),
     ) else {
         return next.run(request).await;
     };
+    let link = request.extensions().get::<Link>().cloned();
+    let response = in_turn(&gate, lane, limit, request, next).await;
+    gate.inner.answers.send(response, link).await
+}
+
+/// The answer to `request`, which waits in `lane` for its slots and holds them until it is made. Its
+/// body, of up to `limit` bytes, is read whole first, before it waits, so a client that sends one
+/// slowly holds no slot while it does; the budget runs from when its headers arrived. A large body
+/// may be cut off to make room for others until the call has its slots, and is then held until the
+/// answer is made.
+async fn in_turn(gate: &Gate, lane: Lane, limit: usize, request: Request, next: Next) -> Response {
+    let arrived = now();
+    let headers = request.headers();
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(address)| address.ip());
     let bearer = text(headers, AUTHORIZATION.as_str()).and_then(parse_bearer);
     let token = bearer.as_ref().map(|bearer| bearer.hash().to_owned());
-    let caller = caller(
+    let told_apart = |proven: Option<&str>| {
+        caller(
+            proven,
+            headers
+                .get_all(FORWARDED_FOR)
+                .iter()
+                .filter_map(|value| value.to_str().ok()),
+            peer,
+            gate.inner.proxy_hops,
+        )
+    };
+    let address = told_apart(None);
+    let caller = told_apart(
         token
             .as_deref()
             .filter(|hash| gate.inner.proven.holds(hash, arrived)),
-        headers
-            .get_all(FORWARDED_FOR)
-            .iter()
-            .filter_map(|value| value.to_str().ok()),
-        peer,
-        gate.inner.proxy_hops,
     );
     let (parts, body) = request.into_parts();
     let bodies = &gate.inner.bodies;
@@ -740,8 +787,8 @@ pub async fn gate(State(gate): State<Gate>, request: Request, next: Next) -> Res
     ));
     // Its length is checked, against its own route's limit.
     DefaultBodyLimit::disable().apply(&mut request);
-    let admission = gate.admit(lane, caller, token, arrived);
-    let (admitted, _held) = match place {
+    let admission = gate.admit(lane, caller, address, token, arrived);
+    let (admitted, held) = match place {
         None => (admission.await, None),
         Some(place) => match place.until_served(admission).await {
             Ok((admitted, held)) => (admitted, Some(held)),
@@ -754,6 +801,7 @@ pub async fn gate(State(gate): State<Gate>, request: Request, next: Next) -> Res
                 .scope(Arc::clone(&admitted.call), next.run(request))
                 .await;
             admitted.call.give_back();
+            drop((admitted, held));
             response
         }
         Err(refused) => refused.into_response(),

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM oauth_codes WHERE hash IN (\n               SELECT hash FROM oauth_codes WHERE expires_at <= $1\n               ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED\n             )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "917486446a225c397e96cbd307092349a5c048d4131caa04279432d1146071ee"
+}

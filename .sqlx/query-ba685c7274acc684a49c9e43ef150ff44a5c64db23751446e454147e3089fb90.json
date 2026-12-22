@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH member AS (\n               SELECT tenant_id, person_id FROM memberships\n               WHERE tenant_id = $3 AND person_id = $4 FOR KEY SHARE\n             ), dropped AS (\n               DELETE FROM oauth_codes WHERE hash IN (\n                 SELECT hash FROM oauth_codes WHERE hash IN (\n                   SELECT hash FROM member JOIN oauth_codes USING (tenant_id, person_id)\n                   ORDER BY expires_at DESC, hash OFFSET $8\n                 ) FOR UPDATE SKIP LOCKED\n               )\n             ), used AS (\n               UPDATE oauth_clients SET unused_since = NULL\n               WHERE id = $2 AND unused_since IS NOT NULL AND EXISTS (SELECT 1 FROM member)\n             )\n             INSERT INTO oauth_codes\n               (hash, client_id, tenant_id, person_id, redirect_uri, code_challenge, expires_at)\n             SELECT $1, $2, tenant_id, person_id, $5, $6, $7 FROM member\n             RETURNING hash",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "hash",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "oauth_codes",
+            "name": "hash"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ba685c7274acc684a49c9e43ef150ff44a5c64db23751446e454147e3089fb90"
+}
