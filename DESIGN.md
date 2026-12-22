@@ -934,11 +934,12 @@ directly, preventing one bursty caller or slow spend report from exhausting a re
   - A replica holds at most 64 MiB of bodies at once: 32 MiB from authenticated callers and 32 MiB
     from callers identified by IP. Neither half can use the other's. Bytes count from when they
     arrive, not when they are declared, until the response is ready.
-  - When a half is full, a new body makes room by cutting off the unfinished body in that half whose
-    request arrived first, which returns `503`. A client that sends its body without pausing
-    finishes in milliseconds, so an upload that is still arriving after many others is one that has
-    stalled or is slow. A body that has arrived in full is never cut off. If those alone leave no
-    room, the new body gets the `503`.
+  - When a half is full, a new body makes room by cutting off the oldest request in that half that
+    isn't being served yet, whether its body is still arriving or it is waiting for a slot. That
+    request returns `503`. Most requests are served within milliseconds, so one that is still
+    waiting after many others has a slow or stalled client, or a caller with many calls queued. A
+    request that has its slot keeps its body. If those alone leave no room, the new body gets the
+    `503`.
   - A body of up to 8 KiB, which includes any reservation or settlement with ASCII labels, doesn't
     count toward the memory. It is read however full the memory is, and takes no lock.
 
@@ -946,7 +947,7 @@ directly, preventing one bursty caller or slow spend report from exhausting a re
 
   No caller has a limit on its own share, and the cut doesn't look for the caller that holds the
   most. An IP doesn't identify one client reliably, so neither would share the memory any more
-  fairly, and a 25 MiB webhook would usually be the largest body arriving and so the first cut off.
+  fairly, and a 25 MiB webhook would usually be the largest body waiting and so the first cut off.
 
 - **Memory for large bodies:** Three things keep what a replica uses close to the bodies it counts
   when many large ones arrive at once. With all three, 1,000 deliveries of 25 MiB at once peak at
@@ -955,12 +956,10 @@ directly, preventing one bursty caller or slow spend report from exhausting a re
   grow with the number of connections.
   - The server reads at most 8 KiB from a connection at a time (`connection.rs`). hyper otherwise
     grows a connection's read buffer to about 400 KiB when its client sends quickly, and the gate
-    can't count those bytes. Without this, 200 deliveries at once ran a 256 MiB container out of
-    memory.
+    can't count those bytes, which would come to several times the ones it does.
   - A body's buffer grows as its bytes arrive instead of being allocated at its declared length.
   - The image sets `MALLOC_MMAP_THRESHOLD_`, so glibc returns large buffers to the system as they
-    are freed instead of keeping some for each thread. Without this, 1,000 deliveries at once ran a
-    256 MiB container out of memory.
+    are freed instead of keeping some for each thread.
 
 - **Outside calls:** Requests to other services (Google, GitHub, and Slack) go through `Outside`
   (`crates/server/src/outside.rs`), which owns the HTTP client and doesn't expose it. While a gated

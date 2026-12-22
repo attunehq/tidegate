@@ -2,10 +2,11 @@
 //! and a deadline, and all of them within the memory a replica gives them.
 //!
 //! A replica gives half of that memory to callers who have authenticated and half to strangers, so
-//! neither can use up the other's. When a half is full, room is made by cutting off the body that
-//! has been arriving longest. A client that sends its body as fast as it can is done in
-//! milliseconds, so what is cut off is a body whose client stopped sending, or sends slowly. A body
-//! that has arrived whole is being served, and is never cut off.
+//! neither can use up the other's. When a half is full, room is made by cutting off the body whose
+//! request came first among those not being served yet: still arriving, or arrived and waiting for
+//! a slot. Most requests get theirs in milliseconds, so what is cut off is a body whose client
+//! stopped sending or sends slowly, or whose caller has many calls waiting. A request being served
+//! keeps its body.
 
 use std::collections::BTreeMap;
 use std::future::poll_fn;
@@ -43,24 +44,24 @@ struct Half {
 
 #[derive(Debug, Default)]
 struct Held {
-    /// The bytes of the bodies that have arrived whole, each until its request is answered.
-    whole: usize,
-    /// The bytes of the bodies still arriving.
-    unfinished: usize,
-    /// The bodies still arriving, the one that began first at the front.
-    arriving: BTreeMap<Began, Unfinished>,
-    /// How many bodies have joined `arriving`, which tells apart those that began together.
+    /// The bytes of the bodies whose requests are being served, each until its is answered.
+    served: usize,
+    /// The bytes of `unserved`.
+    unserved_bytes: usize,
+    /// The bodies whose requests aren't served yet, the one that began first at the front.
+    unserved: BTreeMap<Began, Cuttable>,
+    /// How many bodies have joined `unserved`, which tells apart those that began together.
     joined: u64,
 }
 
 /// When a body's request arrived, and its number among those that have joined.
 type Began = (Instant, u64);
 
-/// A body still arriving, as its half counts it.
+/// A body whose request isn't served yet, as its half counts it.
 #[derive(Debug)]
-struct Unfinished {
+struct Cuttable {
     bytes: usize,
-    /// Dropped with this, which cuts the body off ([`Arriving::cut_off`]).
+    /// Dropped with this, which cuts the body off ([`Unserved::cut_off`]).
     _keep: oneshot::Sender<()>,
 }
 
@@ -113,14 +114,14 @@ impl Default for Bodies {
 impl Bodies {
     /// `body`, whole, if it is within `limit` and has all come within [`BODY_DEADLINE`] of
     /// `arrived`, when its request did; and its place in the memory, unless it is small
-    /// ([`SMALL_BODY`]), to keep until the request is answered.
+    /// ([`SMALL_BODY`]), which may still be cut off until the request is served.
     pub(super) async fn read(
         &self,
         body: Body,
         stranger: bool,
         limit: usize,
         arrived: Instant,
-    ) -> Result<(Bytes, Option<Whole>), Unread> {
+    ) -> Result<(Bytes, Option<Unserved>), Unread> {
         let declared = usize::try_from(body.size_hint().lower()).unwrap_or(usize::MAX);
         if declared > limit {
             return Err(Unread::TooLarge);
@@ -158,18 +159,18 @@ impl Half {
         declared: usize,
         limit: usize,
         arrived: Instant,
-    ) -> Result<(Bytes, Option<Whole>), Unread> {
+    ) -> Result<(Bytes, Option<Unserved>), Unread> {
         // Room for all of a small one. A larger one finds more as it comes, not by what it declares.
         let mut read = Vec::with_capacity(declared.min(SMALL_BODY));
         // None while it is small.
-        let mut arriving: Option<Arriving> = None;
+        let mut place: Option<Unserved> = None;
         loop {
             let next = poll_fn(|context| Pin::new(&mut body).poll_frame(context));
-            let frame = match &mut arriving {
+            let frame = match &mut place {
                 None => next.await,
-                Some(arriving) => tokio::select! {
+                Some(place) => tokio::select! {
                     biased;
-                    () = arriving.cut_off() => return Err(Unread::NoRoom),
+                    () = place.cut_off() => return Err(Unread::NoRoom),
                     frame = next => frame,
                 },
             };
@@ -183,36 +184,35 @@ impl Half {
             }
             let bytes = read.len() + data.len();
             if bytes > SMALL_BODY {
-                arriving
-                    .get_or_insert_with(|| Arriving::new(self, arrived))
+                place
+                    .get_or_insert_with(|| Unserved::new(self, arrived))
                     .hold(bytes)?;
             }
             read.extend_from_slice(&data);
         }
-        let whole = arriving.map(Arriving::finish).transpose()?;
-        Ok((read.into(), whole))
+        Ok((read.into(), place))
     }
 }
 
-/// A body still arriving, which holds what has come of it until it is dropped, finished, or cut
-/// off to make room for another.
+/// The place of a body whose request isn't served yet, which holds what has come of it until it is
+/// dropped, served, or cut off to make room for another.
 #[derive(Debug)]
-struct Arriving {
+pub(super) struct Unserved {
     half: Arc<Half>,
     began: Began,
     kept: oneshot::Receiver<()>,
 }
 
-impl Arriving {
-    /// A body whose request arrived at `arrived`, holding nothing yet.
+impl Unserved {
+    /// The place of a body whose request arrived at `arrived`, holding nothing yet.
     fn new(half: &Arc<Half>, arrived: Instant) -> Self {
         let (keep, kept) = oneshot::channel();
         let mut held = half.held();
         held.joined += 1;
         let began = (arrived, held.joined);
-        held.arriving.insert(
+        held.unserved.insert(
             began,
-            Unfinished {
+            Cuttable {
                 bytes: 0,
                 _keep: keep,
             },
@@ -233,20 +233,20 @@ impl Arriving {
         }
     }
 
-    /// Holds `bytes` in all, cutting off the bodies that have been arriving longest until there is
-    /// room, if there can be, beside those that have arrived whole. This may be one of them.
+    /// Holds `bytes` in all, cutting off the bodies that began first until there is room, if there
+    /// can be, beside those being served. This may be one of them.
     fn hold(&self, bytes: usize) -> Result<(), Unread> {
         let mut held = self.half.held();
-        if held.whole + bytes > self.half.size {
+        if held.served + bytes > self.half.size {
             return Err(Unread::NoRoom);
         }
-        let own = held.arriving.get_mut(&self.began).ok_or(Unread::NoRoom)?;
+        let own = held.unserved.get_mut(&self.began).ok_or(Unread::NoRoom)?;
         let before = std::mem::replace(&mut own.bytes, bytes);
-        held.unfinished = held.unfinished.saturating_sub(before) + bytes;
-        while held.whole + held.unfinished > self.half.size
-            && let Some((began, cut)) = held.arriving.pop_first()
+        held.unserved_bytes = held.unserved_bytes.saturating_sub(before) + bytes;
+        while held.served + held.unserved_bytes > self.half.size
+            && let Some((began, cut)) = held.unserved.pop_first()
         {
-            held.unfinished = held.unfinished.saturating_sub(cut.bytes);
+            held.unserved_bytes = held.unserved_bytes.saturating_sub(cut.bytes);
             if began == self.began {
                 return Err(Unread::NoRoom);
             }
@@ -254,38 +254,52 @@ impl Arriving {
         Ok(())
     }
 
-    /// Counts it among the bodies that have arrived whole, unless it has been cut off.
-    fn finish(self) -> Result<Whole, Unread> {
+    /// Runs `admission`, which waits for its request's slots, and once it has them keeps the body
+    /// until the request is answered; or stops waiting when the body is cut off.
+    pub(super) async fn until_served<T>(
+        mut self,
+        admission: impl Future<Output = T>,
+    ) -> Result<(T, Served), Unread> {
+        let admitted = tokio::select! {
+            biased;
+            () = self.cut_off() => return Err(Unread::NoRoom),
+            admitted = admission => admitted,
+        };
+        Ok((admitted, self.serve()?))
+    }
+
+    /// Counts it among the bodies being served, unless it has been cut off.
+    fn serve(self) -> Result<Served, Unread> {
         let mut held = self.half.held();
-        let own = held.arriving.remove(&self.began).ok_or(Unread::NoRoom)?;
-        held.unfinished = held.unfinished.saturating_sub(own.bytes);
-        held.whole += own.bytes;
-        Ok(Whole {
+        let own = held.unserved.remove(&self.began).ok_or(Unread::NoRoom)?;
+        held.unserved_bytes = held.unserved_bytes.saturating_sub(own.bytes);
+        held.served += own.bytes;
+        Ok(Served {
             half: Arc::clone(&self.half),
             bytes: own.bytes,
         })
     }
 }
 
-impl Drop for Arriving {
+impl Drop for Unserved {
     fn drop(&mut self) {
         let mut held = self.half.held();
-        if let Some(own) = held.arriving.remove(&self.began) {
-            held.unfinished = held.unfinished.saturating_sub(own.bytes);
+        if let Some(own) = held.unserved.remove(&self.began) {
+            held.unserved_bytes = held.unserved_bytes.saturating_sub(own.bytes);
         }
     }
 }
 
-/// The memory a body that has arrived whole holds, given back when this is dropped.
+/// The memory the body of a request being served holds, given back when this is dropped.
 #[derive(Debug)]
-pub(super) struct Whole {
+pub(super) struct Served {
     half: Arc<Half>,
     bytes: usize,
 }
 
-impl Drop for Whole {
+impl Drop for Served {
     fn drop(&mut self) {
         let mut held = self.half.held();
-        held.whole = held.whole.saturating_sub(self.bytes);
+        held.served = held.served.saturating_sub(self.bytes);
     }
 }

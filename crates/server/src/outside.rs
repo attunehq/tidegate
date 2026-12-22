@@ -69,7 +69,8 @@ impl Outside {
     ///
     /// In a request that waited in the load gate, this gives the replica's slot to another call
     /// until the answer is in, then waits its turn for one again, so a handler must hold no
-    /// connection or transaction across it, and make one at a time.
+    /// connection or transaction across it. Of several made at once, the first to be answered takes
+    /// the slot back, which the request then holds while it waits for the rest.
     pub async fn call(
         &self,
         build: impl FnOnce(&reqwest::Client) -> RequestBuilder,

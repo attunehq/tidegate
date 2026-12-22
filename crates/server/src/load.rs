@@ -285,6 +285,7 @@ impl Gate {
                 stranger,
                 token,
                 slots: Mutex::new(Some(slots)),
+                returning: tokio::sync::Mutex::default(),
             }),
             _own: own,
             _joined: joined,
@@ -357,6 +358,8 @@ struct Call {
     token: Option<String>,
     /// The slots it shares with other callers' calls: none while it waits on another service.
     slots: Mutex<Option<Slots>>,
+    /// Held while it waits its turn to come back from another service.
+    returning: tokio::sync::Mutex<()>,
 }
 
 tokio::task_local! {
@@ -373,6 +376,20 @@ impl Call {
             self.lines
                 .held
                 .add(now().saturating_duration_since(slots.started));
+        }
+    }
+
+    /// Waits its turn for the shared slots again, unless it has them already: of several calls a
+    /// request has out at once, the first back takes them for all, and a second that waited for
+    /// more could be waiting for its own request to end.
+    async fn come_back(&self) {
+        let _returning = self.returning.lock().await;
+        if self.slots().is_some() {
+            return;
+        }
+        // Waiting its turn, it is never refused.
+        if let Ok(slots) = self.gate.take(&self.lines, self.stranger, Wait::Turn).await {
+            *self.slots() = Some(slots);
         }
     }
 
@@ -399,10 +416,7 @@ pub(crate) async fn step_outside<T>(work: impl Future<Output = T>) -> Result<T, 
     let _place = call.gate.outside.try_enter(call.stranger).ok_or(Full)?;
     call.give_back();
     let answer = work.await;
-    // Waiting its turn, it is never refused.
-    if let Ok(slots) = call.gate.take(&call.lines, call.stranger, Wait::Turn).await {
-        *call.slots() = Some(slots);
-    }
+    call.come_back().await;
     Ok(answer)
 }
 
@@ -681,8 +695,8 @@ impl Estimate {
 /// The middleware: a request to a route that uses the database waits in its lane
 /// ([`lane`]) for its slots, which it holds until it has answered; any other passes untouched.
 /// Its body is read whole first, before it waits, so a client that sends one slowly holds no
-/// slot while it does; the budget runs from when its headers arrived. What it read is held until
-/// the response is made.
+/// slot while it does; the budget runs from when its headers arrived. A large body may be cut off to
+/// make room for others until the call has its slots, and is then held until the response is made.
 pub async fn gate(State(gate): State<Gate>, request: Request, next: Next) -> Response {
     let arrived = now();
     let headers = request.headers();
@@ -712,7 +726,7 @@ pub async fn gate(State(gate): State<Gate>, request: Request, next: Next) -> Res
     );
     let (parts, body) = request.into_parts();
     let bodies = &gate.inner.bodies;
-    let (body, _held) = match bodies
+    let (body, place) = match bodies
         .read(body, caller.is_stranger(), limit, arrived)
         .await
     {
@@ -726,7 +740,15 @@ pub async fn gate(State(gate): State<Gate>, request: Request, next: Next) -> Res
     ));
     // Its length is checked, against its own route's limit.
     DefaultBodyLimit::disable().apply(&mut request);
-    match gate.admit(lane, caller, token, arrived).await {
+    let admission = gate.admit(lane, caller, token, arrived);
+    let (admitted, _held) = match place {
+        None => (admission.await, None),
+        Some(place) => match place.until_served(admission).await {
+            Ok((admitted, held)) => (admitted, Some(held)),
+            Err(unread) => return unread.into_response(),
+        },
+    };
+    match admitted {
         Ok(admitted) => {
             let response = CALL
                 .scope(Arc::clone(&admitted.call), next.run(request))

@@ -278,7 +278,7 @@ the request is rejected immediately without executing ([deploy.md](deploy.md#loa
   hour get `503` while other requests with working keys don't, the half of the slots that client IPs
   share is full. The logged `cause` says `the replica's memory for request bodies is full` when the
   limit reached was that memory instead. That `503` usually goes to an upload that stalled or was
-  slow, which Tidegate cut off to make room. Almost every reservation and settlement is small
+  slow, or to a caller with many requests queued, which Tidegate cut off to make room. Almost every reservation and settlement is small
   enough (up to 8 KiB) not to need that room.
 - **`503 Unavailable` (`code: "database_unavailable"`):** a dropped DB connection or pool timeout.
   A brief burst right after a Postgres restart or failover is normal as idle connections recycle

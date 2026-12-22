@@ -252,9 +252,10 @@ Each replica also limits the request bodies it reads. These limits are fixed:
 | Bodies held at once, authenticated callers    | 32 MiB                                                                | `503 Unavailable` (`code: "busy"`) |
 | Bodies held at once, callers identified by IP | 32 MiB                                                                | `503 Unavailable` (`code: "busy"`) |
 
-When either 32 MiB is full, Tidegate makes room by cutting off the unfinished upload that has been
-arriving longest, so the `503` usually goes to a client that stalled. Bodies up to 8 KiB, which
-includes almost every reservation and settlement, don't count and are always read.
+When either 32 MiB is full, Tidegate makes room by cutting off the oldest request that isn't being
+served yet, so the `503` usually goes to a client that stalled or one with many requests queued.
+Bodies up to 8 KiB, which includes almost every reservation and settlement, don't count and are
+always read.
 
 Requests waiting on Google, GitHub, or Slack (sign-ins and connecting an integration) release their
 slot while they wait. A replica allows 64 of these at once, 32 of them from callers identified by
@@ -284,8 +285,7 @@ Based on load-testing the container image pinned to 1 CPU against co-located Pos
   of 25 MiB, the largest GitHub sends, takes a replica to ~31 MiB. With 1,000 of them arriving at
   once it peaked at 140–180 MiB, and with 3,000 large requests at once at 170–430 MiB, up to half of
   that in the kernel's socket buffers. Recommended: **64 MiB request, 512 MiB limit**. A 256 MiB
-  limit is enough for everything except those bursts: one of several runs with 3,000 requests at
-  once was OOM-killed there. If you run the binary outside the image on a glibc system, set
+  limit is enough for everything except large bursts of large requests. If you run the binary outside the image on a glibc system, set
   `MALLOC_MMAP_THRESHOLD_=131072` as the image does. Without it, glibc keeps much of the memory that
   large webhooks used, and the replica can outgrow the recommended limit.
 - **CPU:** ~0.2 ms per reservation and 0.1–0.3 ms per read, so one core handles several thousand

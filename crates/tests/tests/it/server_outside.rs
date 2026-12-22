@@ -88,7 +88,7 @@ async fn service() -> (Held, String) {
 /// Behind a gate for a pool of `pool_size`: `/tenants/x/away`, which calls the service,
 /// answering what it answered, or 502 when the replica has too many such calls out;
 /// `/tenants/x/held`, which holds its slot until the test lets it go; and `/tenants/x/known`,
-/// which proves its caller's token.
+/// which proves its caller's token. `/tenants/x/both` makes two calls to the service at once.
 struct Server {
     app: Router,
     service: Held,
@@ -99,6 +99,14 @@ impl Server {
     async fn new(pool_size: u32, per_caller: u32, budget: Duration) -> Self {
         let (service, origin) = service().await;
         let outside = Outside::new(reqwest::Client::builder().build().unwrap());
+        let both = {
+            let (outside, origin) = (outside.clone(), origin.clone());
+            async move || {
+                let call = || outside.call(|client| client.get(&origin));
+                let (one, other) = tokio::join!(call(), call());
+                assert_eq!(one.unwrap().status, other.unwrap().status);
+            }
+        };
         let away = async move || match outside.call(|client| client.get(&origin)).await {
             Ok(answer) => answer.status,
             Err(OutsideError::Full) => StatusCode::BAD_GATEWAY,
@@ -115,6 +123,7 @@ impl Server {
         );
         let app = Router::new()
             .route("/tenants/x/away", get(away))
+            .route("/tenants/x/both", get(both))
             .route("/tenants/x/held", get(hold))
             .route("/tenants/x/known", get(async || load::token_proven()))
             .with_state(held.clone())
@@ -187,6 +196,23 @@ async fn a_call_coming_back_waits_its_turn_past_its_budget_and_its_time_away_isn
     server.held.answer.give(1);
     assert_eq!(holding.await.unwrap().status, StatusCode::IM_A_TEAPOT);
     assert_eq!(away.await.unwrap().status, StatusCode::IM_A_TEAPOT);
+}
+
+#[tokio::test]
+async fn a_request_with_two_calls_out_at_once_takes_one_slot_back() {
+    let server = Server::new(1, 1, Duration::from_secs(30)).await;
+    server.known("ab").await;
+    let both = server.call("/tenants/x/both", 'a');
+    server.service.arrived.wait(2).await;
+    server.service.answer.give(2);
+    let both = tokio::time::timeout(Duration::from_secs(10), both).await;
+    let both = both.expect("it waited for no slot of its own").unwrap();
+    assert_eq!(both.status, StatusCode::OK);
+
+    // And gives it back once.
+    server.held.answer.give(1);
+    let after = server.call("/tenants/x/held", 'b').await.unwrap();
+    assert_eq!(after.status, StatusCode::IM_A_TEAPOT);
 }
 
 #[tokio::test]

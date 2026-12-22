@@ -686,7 +686,7 @@ async fn a_new_body_cuts_off_those_arriving_longest_until_there_is_room_whatever
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_body_that_has_all_come_is_never_cut_off_and_a_small_one_is_always_read() {
+async fn a_body_being_served_is_never_cut_off_and_a_small_one_is_always_read() {
     let (app, _, calls) = gated(100, 100);
     let whole = upload(&app, "192.0.2.1", 'x', HALF - SMALL_BODY * 3).await;
     let whole = whole.finish().await;
@@ -719,6 +719,35 @@ async fn a_body_that_has_all_come_is_never_cut_off_and_a_small_one_is_always_rea
     }
     let after = upload(&app, "192.0.2.7", 'x', HALF).await.finish().await;
     assert_eq!(after.await.unwrap().status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_whose_call_waits_for_a_slot_is_cut_off_to_make_room_for_another() {
+    let (app, _, calls) = gated(100, 1);
+    // One of its caller's is being served, and two more, which have all come, wait behind it.
+    let serving = upload(&app, "192.0.2.1", 'x', HALF / 4).await;
+    let serving = serving.finish().await;
+    let mut waiting = Vec::new();
+    for _ in 0..2 {
+        let next = upload(&app, "192.0.2.1", 'x', HALF / 4).await;
+        waiting.push(next.finish().await);
+    }
+    assert_eq!(calls.entered(), ["192.0.2.1"]);
+
+    // Another caller's needs the older one's room, and is served.
+    let other = upload(&app, "192.0.2.2", 'x', HALF / 2).await;
+    let other = other.finish().await;
+    assert_eq!(calls.entered(), ["192.0.2.1", "192.0.2.2"]);
+    let kept = waiting.pop().unwrap();
+    let cut = waiting.pop().unwrap();
+    assert!(cut.is_finished() && !kept.is_finished() && !serving.is_finished());
+    cut.await.unwrap().envelope(503, "Unavailable");
+
+    // The one cut off left its place in line, so the other is served next.
+    calls.release(3);
+    for answer in [serving, other, kept] {
+        assert_eq!(answer.await.unwrap().status, StatusCode::NO_CONTENT);
+    }
 }
 
 #[tokio::test(start_paused = true)]
