@@ -283,6 +283,7 @@ fn google_is_authoritative_for_gmail_addresses_and_workspace_accounts_alone() {
         // A Workspace names its primary domain, and may hold others.
         ("ada@example.net", Some("example.com"), true),
         ("ada@example.com", None, false),
+        ("ada@example.com", Some(""), false),
         ("ada@notgmail.com", None, false),
         ("ada@gmail.com.example.com", None, false),
     ] {

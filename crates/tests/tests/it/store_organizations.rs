@@ -225,10 +225,7 @@ async fn finds_a_person_by_their_id_or_their_email() {
 
     assert_eq!(accounts.person(&ada.id).await.unwrap(), Some(ada.clone()));
     assert_eq!(
-        accounts
-            .person_by_email(&email("ada@example.test"))
-            .await
-            .unwrap(),
+        accounts.person_by_email("ada@example.test").await.unwrap(),
         Some(ada)
     );
     assert_eq!(
@@ -239,10 +236,7 @@ async fn finds_a_person_by_their_id_or_their_email() {
         None
     );
     assert_eq!(
-        accounts
-            .person_by_email(&email("bob@example.test"))
-            .await
-            .unwrap(),
+        accounts.person_by_email("bob@example.test").await.unwrap(),
         None
     );
 }

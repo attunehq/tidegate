@@ -788,18 +788,15 @@ impl Accounts {
             .transpose()
     }
 
-    /// The person with this email, if there is one. An [`Email`] holds no capitals, as no stored
-    /// email does, so the match is exact.
-    pub async fn person_by_email(&self, email: &Email) -> Result<Option<Person>, AccountsError> {
-        let row = sqlx::query!(
-            "SELECT id, email, name FROM people WHERE email = $1",
-            email.as_str(),
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .context(QuerySnafu {
-            doing: "finding a person by their email",
-        })?;
+    /// The person with this email as it is on file, if there is one. No stored email holds capitals,
+    /// so give it in lower case. It may be older than [`Email`]'s rule.
+    pub async fn person_by_email(&self, email: &str) -> Result<Option<Person>, AccountsError> {
+        let row = sqlx::query!("SELECT id, email, name FROM people WHERE email = $1", email,)
+            .fetch_optional(&self.pool)
+            .await
+            .context(QuerySnafu {
+                doing: "finding a person by their email",
+            })?;
         row.map(|row| person_of(&row.id, &row.email, row.name))
             .transpose()
     }

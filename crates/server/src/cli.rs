@@ -1122,14 +1122,6 @@ pub async fn purge_spend(
 /// Why `erase-person` failed, or changed nothing.
 #[derive(Debug, Snafu)]
 pub enum EndingCommandError {
-    /// The email is malformed.
-    #[snafu(display("{email:?} is not an email address"))]
-    EndingEmailRefused {
-        /// What was given.
-        email: String,
-        /// The rule it broke.
-        source: InvalidValue,
-    },
     /// The pool couldn't be made.
     #[snafu(display("could not make the database pool"))]
     EndingPool {
@@ -1208,17 +1200,17 @@ fn counts_table(what: &str, counts: &[(&str, u64)]) -> String {
 }
 
 /// `erase-person`: erases the person with `email` (in any case), once `confirmed`, and logs it
-/// on stderr by their id alone. Without it, for an email no one has, or for a person still in an
+/// on stderr by their id alone. The email is looked up as it is on file, which may be older than
+/// today's rule: what it was sent and what names it are erased by it too. Without it, for an email no one has, or for a person still in an
 /// organization, changes nothing and fails, naming the organizations.
 pub async fn erase_person(
     database: &DatabaseConfig,
     email: &str,
     confirmed: bool,
 ) -> Result<ending::Erased, EndingCommandError> {
-    let parsed = Email::parse(&email.to_lowercase()).context(EndingEmailRefusedSnafu { email })?;
     let pool = ending_pool(database).await?;
     let person = accounts::Accounts::new(pool.clone(), Clock::system())
-        .person_by_email(&parsed)
+        .person_by_email(&email.to_lowercase())
         .await
         .context(EndingFindingSnafu)?;
     let Some(person) = person else {

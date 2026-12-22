@@ -749,6 +749,37 @@ async fn sets_the_organizations_retention_and_counts_then_purges_what_it_no_long
 }
 
 #[tokio::test]
+async fn erases_a_person_whose_email_on_file_is_older_than_the_rule_and_all_it_was_sent() {
+    let database = TestDatabase::new().await;
+    let config = database_config(&database);
+    for statement in [
+        "INSERT INTO people (id, email, created_at) VALUES ('user_old', 'b\u{f6}@example.test', 0)",
+        "INSERT INTO outbox (recipient, subject, body, kind, created_at, due_at)
+         VALUES ('b\u{f6}@example.test', 's', 'b', 'invitation', 0, 0)",
+    ] {
+        sqlx::query(statement)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+    }
+    assert!(Email::parse("b\u{f6}@example.test").is_err());
+
+    let erased = cli::erase_person(&config, "B\u{d6}@example.test", true)
+        .await
+        .unwrap();
+
+    assert_eq!(erased.mail, 1);
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM people WHERE email LIKE 'b%')
+              + (SELECT count(*) FROM outbox)",
+    )
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
 async fn erases_a_person_only_once_confirmed_and_only_outside_the_organization() {
     let database = TestDatabase::new().await;
     let config = database_config(&database);
