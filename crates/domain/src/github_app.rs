@@ -536,8 +536,8 @@ fn read_time(text: &str) -> Result<Timestamp, UnreadableDelivery> {
 }
 
 /// The account of an installation a GitHub App's API answers (`GET /app/installations/{id}`), or
-/// `None` for one no one can connect: suspended, when GitHub answers nothing about its account's
-/// members, or on an enterprise, which has no jobs of its own.
+/// `None` for one no one can connect: suspended, when GitHub delivers nothing and answers nothing
+/// about an organization's members, or on an enterprise, which has no jobs of its own.
 pub fn read_installation(body: &[u8]) -> Result<Option<GitHubAccount>, UnreadableDelivery> {
     #[derive(Deserialize)]
     struct Account {

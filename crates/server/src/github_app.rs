@@ -240,7 +240,8 @@ pub async fn standing(
 /// Checks that `person`'s GitHub account owns `installation`'s, and answers the account, for
 /// connecting it. Someone outside that account gets the answer an id of no installation gets,
 /// which says neither that it exists nor whose it is, and so does everyone while it is suspended,
-/// since GitHub doesn't then say who owns it. A member who isn't an owner is told to ask one.
+/// when GitHub delivers nothing and doesn't say who owns an organization. A member who isn't an
+/// owner is told to ask one.
 pub async fn check_owner(
     state: &AppState,
     app: &GitHubApp,

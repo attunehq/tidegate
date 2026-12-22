@@ -153,8 +153,9 @@ it:
 
 - If a job's queued event is lost, Tidegate still counts the job's minutes when its completion
   arrives, though no budget could stop the run.
-- If a job's completion is lost, a granted job stays counted at its estimate, and the minutes a
-  denied job used aren't counted. A denied run is still force-cancelled after 5 minutes.
+- If a job's completion is lost, a granted job stays counted at its estimate, or at what its
+  reservation was settled at, and the minutes a denied job used aren't counted. A denied run is still
+  force-cancelled after 5 minutes.
 - If all webhooks for a job are lost, it isn't recorded.
 
 Your Tidegate operator can redeliver missed webhooks from the GitHub App's settings.

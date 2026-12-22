@@ -1443,10 +1443,10 @@ spender key does is trusted to say how long a job ran or whether it stopped.
   owner gets `NotGitHubOwner` with the account's name. Anyone else gets the same
   `InstallationNotFound` that a nonexistent installation returns, so the answer doesn't tell them
   that the installation exists. Everyone gets it, owners included, while the installation is
-  suspended, because GitHub issues no token for it and the App can't check who owns the account.
-  So does everyone for an installation on a GitHub enterprise, which has no jobs of its own. Each
-  installation connects to at most one Tidegate organization; an organization can connect multiple
-  installations.
+  suspended: GitHub issues no token for it, so the App can't check who owns an organization, and a
+  suspended installation on a person's own account would deliver nothing anyway. So does everyone
+  for an installation on a GitHub enterprise, which has no jobs of its own. Each installation
+  connects to at most one Tidegate organization; an organization can connect multiple installations.
 - **Dedicated API key & settings:** Connecting creates a dedicated `spender` API key (storing only
   the hash of discarded random bytes) bound to the chosen app and environment in the same
   transaction as `github_installations` (with history). The worker reserves and settles as that key
