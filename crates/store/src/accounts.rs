@@ -277,8 +277,8 @@ impl Accounts {
     /// (§6.3). The person's name is refreshed from the account.
     ///
     /// Only an account that proves its email ([`ProviderAccount::proves_email`]) is matched by
-    /// it or made a person: any other could be held by someone who no longer has the address, or
-    /// never answered for it. Such an account signs in only the person it is linked to.
+    /// it or made a person: any other may belong to someone who no longer has the address. Such an
+    /// account signs in only the person it is linked to.
     ///
     /// GitHub is never linked by email: GitHub checks an address once, when it is added, so an
     /// address someone has since lost stays verified on their account. A GitHub account is a
