@@ -468,11 +468,12 @@ ORDER BY kind, id;
 
 It normally returns no rows. If it returns any:
 
-- **A person:** they keep their access, but get no budget alerts, and `erase-person` doesn't accept
-  their email. Correct it in a read-write `psql` session with
-  `UPDATE people SET email = '<email>' WHERE id = '<id>'`. If someone else already has the corrected
-  email, use a placeholder such as `unused-1@example.invalid`, then have an admin remove the
-  duplicate on **Settings > People**.
+- **A person:** they keep their access, but get no budget alerts. To erase one, run `erase-person`
+  with the email as it is on file. Don't correct it first, because the command finds emails and
+  history entries about them by that address. Otherwise, correct it in a read-write `psql` session
+  with `UPDATE people SET email = '<email>' WHERE id = '<id>'`. If someone else already has the
+  corrected email, use a placeholder such as `unused-1@example.invalid`, then have an admin remove
+  the duplicate on **Settings > People**.
 - **An alert address:** Tidegate treats it as unset, so budget alerts go to the organization's
   admins, and logs a warning each time. An admin can set a new address on **Settings > Alerts**.
 

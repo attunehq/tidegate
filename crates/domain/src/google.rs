@@ -136,7 +136,7 @@ pub struct GoogleAccount {
 /// The rule is Google's, as its guide to verifying an ID token gives it:
 /// <https://developers.google.com/identity/gsi/web/guides/verify-google-id-token>.
 pub fn is_authoritative(email: &str, hosted_domain: Option<&str>) -> bool {
-    email.ends_with("@gmail.com") || hosted_domain.is_some()
+    email.ends_with("@gmail.com") || hosted_domain.is_some_and(|domain| !domain.is_empty())
 }
 
 /// Why the provider's answer couldn't be used. Its `Display` is the reason the log records
