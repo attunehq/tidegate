@@ -100,12 +100,9 @@ pub async fn mail_invitation(
         })?;
     let inviter = Inviter {
         name: row.inviter_name,
-        email: row
-            .inviter_email
-            .and_then(|email| Email::parse(&email).ok())
-            .context(MissingRowSnafu {
-                what: "inviter with a valid email",
-            })?,
+        email: row.inviter_email.context(MissingRowSnafu {
+            what: "inviter of an invitation",
+        })?,
     };
     let letter = invitation_letter(&InvitationMail {
         organization: &organization,

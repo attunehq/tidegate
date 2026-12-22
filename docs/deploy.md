@@ -416,8 +416,10 @@ replicas. After migration 6 rolls out, deployments return to standard rolling up
 ### Emails on file (schema 24)
 
 Starting with schema 24, an email must be a plain lowercase ASCII address such as `ada@example.com`,
-with no display name, brackets, quotes, or accented characters. Earlier builds accepted some
-addresses that break this rule. Run this query before upgrading to find any on file:
+with no display name, brackets, quotes, or accented characters, and at most 64 characters before
+the `@`. Earlier builds accepted some addresses that break this rule. They stay on file and still
+appear as recorded, including in History, but Tidegate doesn't send budget alerts to them. Run this
+query before upgrading to find any:
 
 ```sql
 -- Emails on file that aren't plain addresses
@@ -427,18 +429,19 @@ WITH on_file (kind, id, email) AS (
   SELECT 'alert address', tenant_id, address FROM alert_addresses
 )
 SELECT kind, id, email FROM on_file
-WHERE length(email) > 254
-  OR email !~ $rule$^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$$rule$
+WHERE email NOT LIKE 'deleted-%@deleted.invalid' -- People erased with erase-person
+  AND (length(email) > 254
+    OR email !~ $rule$^(?=.{1,64}@)[a-z0-9!#$%&'*+/=?^_`{|}~-]+(\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$$rule$)
 ORDER BY kind, id;
 ```
 
 It normally returns no rows. If it returns any:
 
-- **A person:** until their email is fixed, the People page and `show-organization` fail for the
-  organization, and the person can't load their account. Correct it in a read-write `psql` session
-  with `UPDATE people SET email = '<email>' WHERE id = '<id>'`. If someone else already has the
-  corrected email, use a placeholder such as `unused-1@example.invalid`, then have an admin remove
-  the duplicate on **Settings > People**.
+- **A person:** they keep their access, but get no budget alerts, and `erase-person` doesn't accept
+  their email. Correct it in a read-write `psql` session with
+  `UPDATE people SET email = '<email>' WHERE id = '<id>'`. If someone else already has the corrected
+  email, use a placeholder such as `unused-1@example.invalid`, then have an admin remove the
+  duplicate on **Settings > People**.
 - **An alert address:** Tidegate treats it as unset, so budget alerts go to the organization's
   admins, and logs a warning each time. An admin can set a new address on **Settings > Alerts**.
 

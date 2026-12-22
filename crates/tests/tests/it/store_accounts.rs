@@ -376,7 +376,7 @@ mod signing_in {
         // Their own email is as it was.
         assert_eq!(
             accounts.account(&person).await.unwrap().person.email,
-            Email::parse("ada@example.test").unwrap()
+            "ada@example.test"
         );
     }
 
@@ -413,7 +413,7 @@ mod signing_in {
             Account {
                 person: AccountPerson {
                     id: person.clone(),
-                    email: Email::parse(email).unwrap(),
+                    email: email.to_owned(),
                     name: Some("Ada".to_owned()),
                     providers: vec![SignInProvider::Google],
                 },
@@ -638,7 +638,7 @@ mod signing_in {
             Account {
                 person: AccountPerson {
                     id: person.clone(),
-                    email: Email::parse(email).unwrap(),
+                    email: email.to_owned(),
                     name: None,
                     providers: vec![],
                 },
@@ -719,13 +719,35 @@ mod signing_in {
     }
 
     #[tokio::test]
+    async fn shows_an_email_on_file_as_it_was_recorded() {
+        let fixture = Fixture::new().await;
+        sqlx::query(
+            "INSERT INTO people (id, email, name, created_at)
+             VALUES ('user_ada', 'ü@example.test', NULL, 0)",
+        )
+        .execute(fixture.pool())
+        .await
+        .unwrap();
+        let ada = PersonId::parse("user_ada").unwrap();
+
+        let account = fixture.accounts.account(&ada).await.unwrap();
+        let person = fixture.accounts.person(&ada).await.unwrap().unwrap();
+
+        assert_eq!(account.person.email, "ü@example.test");
+        assert_eq!(person.email, "ü@example.test");
+    }
+
+    #[tokio::test]
     async fn refuses_a_row_that_breaks_a_value_rule() {
         // The tables hold no value rules of their own, so a row written by hand can break one;
         // reading it is a fault, not a value passed on.
         let fixture = Fixture::new().await;
-        sqlx::query(
+        sqlx::raw_sql(
             "INSERT INTO people (id, email, name, created_at)
-             VALUES ('user_ada', 'Not An Email', NULL, 0)",
+             VALUES ('user_ada', 'ada@example.test', NULL, 0);
+             INSERT INTO tenants (id, name, admins, last_change) VALUES ('org_a', '', 0, 0);
+             INSERT INTO memberships (tenant_id, person_id, role)
+             VALUES ('org_a', 'user_ada', 'member')",
         )
         .execute(fixture.pool())
         .await
@@ -740,7 +762,7 @@ mod signing_in {
             matches!(
                 &refused,
                 Err(AccountsError::InvalidRow {
-                    what: "a person's email",
+                    what: "an organization's name",
                     ..
                 })
             ),

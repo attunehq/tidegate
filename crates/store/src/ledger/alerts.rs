@@ -27,7 +27,7 @@ use tidegate_domain::model::{
 use tidegate_domain::num::{AlertPercent, Timestamp};
 use tidegate_domain::rules::alerts::{
     ALERT_COOLDOWN_MS, AddressOnFile, AlertMail, CONFIRMATION_CAP_MS, CONFIRMATION_LIFETIME_MS,
-    CONFIRMATION_RESEND_MS, CONFIRMATIONS_PER_ADDRESS, CONFIRMATIONS_PER_ORGANIZATION, Fired,
+    CONFIRMATION_RESEND_MS, CONFIRMATIONS_PER_MAILBOX, CONFIRMATIONS_PER_ORGANIZATION, Fired,
     Firing, Member, alert_letter, allows_alerts, check, confirmation_letter, recipients,
 };
 use tidegate_domain::rules::slack::alert_post;
@@ -167,7 +167,7 @@ impl Ledger<'_> {
     /// confirmation; it is recorded. The same address again, while unconfirmed, mails a new link,
     /// if the last was mailed over [`CONFIRMATION_RESEND_MS`] ago, and records nothing; the same
     /// address, confirmed, changes nothing. A change that would mail a link, when the address's
-    /// mailbox ([`Email::mailbox`]) or the organization has had its day's links ([`CONFIRMATIONS_PER_ADDRESS`],
+    /// mailbox ([`Email::mailbox`]) or the organization has had its day's links ([`CONFIRMATIONS_PER_MAILBOX`],
     /// [`CONFIRMATIONS_PER_ORGANIZATION`]), is refused and changes nothing. Two statements: the
     /// address, under its row's lock, then the mail, if any.
     pub async fn set_alert_address(
@@ -226,7 +226,7 @@ impl Ledger<'_> {
             CONFIRMATION_LIFETIME_MS,
             CONFIRMATION_RESEND_MS,
             CONFIRMATION_CAP_MS,
-            CONFIRMATIONS_PER_ADDRESS,
+            CONFIRMATIONS_PER_MAILBOX,
             CONFIRMATIONS_PER_ORGANIZATION,
             address.mailbox(),
         )
@@ -300,7 +300,8 @@ fn on_file(address: &str, confirmed: bool) -> Option<AddressOnFile> {
     Some(AddressOnFile { address, confirmed })
 }
 
-/// A member's alert setting, as the statements above read it.
+/// A member's alert setting, as the statements above read it. A member whose email isn't an address
+/// is mailed no alerts, as the alert job skips them.
 fn preference(
     role: &str,
     setting: Option<bool>,
@@ -310,17 +311,20 @@ fn preference(
     confirmed: bool,
     mail: bool,
 ) -> Result<AlertPreference, LedgerError> {
-    let member = Member {
-        email: Email::parse(email).map_err(invalid("a person's email"))?,
-        role: person_role(role)?,
-        setting,
-        signed_in,
-    };
+    let role = person_role(role)?;
     let address = address.and_then(|address| on_file(address, confirmed));
     let emailed = mail
-        && recipients(address.as_ref(), std::slice::from_ref(&member))
-            .iter()
-            .any(|recipient| recipient.email == member.email);
+        && Email::parse(email).is_ok_and(|email| {
+            let member = Member {
+                email,
+                role,
+                setting,
+                signed_in,
+            };
+            recipients(address.as_ref(), std::slice::from_ref(&member))
+                .iter()
+                .any(|recipient| recipient.email == member.email)
+        });
     Ok(AlertPreference { setting, emailed })
 }
 

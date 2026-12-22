@@ -802,7 +802,7 @@ fails a later FK check or gets swept up on retry and is unreadable with all keys
 
 **Erasing a person** applies only to someone who belongs to no organization (rejecting active
 members so organizations never end up with anonymous members or admins). In a single transaction, it
-replaces their `people` row with valid, non-colliding placeholders (`crates/domain/src/ending.rs`):
+replaces their `people` row with non-colliding placeholders (`crates/domain/src/ending.rs`):
 name `"Deleted person"`, email `deleted-<sha256-of-id-hex>@deleted.invalid`, and `google_subject`
 `deleted:<id>`, ensuring no future sign-in or email link can match the row while preserving the row
 ID for historical audit references. It deletes their sessions, `person_identities`,
@@ -1324,17 +1324,23 @@ to email (see [Model](#model)) and connected Slack channels (see [Slack](#slack)
   queues an invitation email (unless `"mail": false` is passed; custom deployments with acceptance
   flows use `Extension::mail_invitation` and optional `SignInPolicy::invitation_note`). Invitations
   carry no auth token, just `{PUBLIC_ORIGIN}/`, since joining requires signing in with an
-  authoritative account for that address. Daily caps (3 per mailbox globally, 50 per inviter
+  authoritative account for that address. Someone added at a non-Gmail address is told it must
+  belong to a Google Workspace account. Daily caps (3 per mailbox globally, 50 per inviter
   across all orgs, tracked via `outbox.requested_by`) prevent spam without blocking team onboarding:
   past either cap, the member is still added with `mailed: false` so the UI prompts the admin to
   notify them directly. Erasing an inviter deletes their queued/sent invitations.
 - **Addresses and mailboxes:** An `Email` (`crates/domain/src/ids.rs`) is a plain lowercase ASCII
-  address: a dot-atom, `@`, and a dotted domain, with no display name, brackets, quotes, or
-  comments. The SMTP mailer parses the stored recipient as a bare address, never as a mailbox with a
-  name, so an email goes to exactly the address on file. One mailbox can have many addresses, so
-  the daily caps count by `Email::mailbox`, which drops a `+tag` everywhere and, at Gmail, dots and
+  address: a dot-atom of at most 64 characters, `@`, and a dotted domain, with no display name,
+  brackets, quotes, or comments. The SMTP mailer parses the stored recipient as a bare address,
+  never as a mailbox with a name, so an email goes to exactly the address on file. One mailbox can
+  have many addresses, so the daily caps count by `Email::mailbox`, which drops a `+tag` everywhere and, at Gmail, dots and
   the `googlemail.com` domain. `enqueue` stores it in `outbox.mailbox`, so the rule exists only in
   Rust. The email itself still goes to the address as given.
+- **Emails on file:** `Email` is the rule for an address someone gives now, including the 64
+  characters SMTP allows before the `@`. An email already on file may be older than the rule, so
+  people, sessions, and history are read with their emails as plain strings, and one old row can't
+  fail a list for everyone. Code that emails someone on file parses the address first and skips one
+  that isn't an `Email`.
 
 ## Slack
 

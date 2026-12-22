@@ -1,5 +1,5 @@
 //! Invitation mail in the store (DESIGN.md, "Alerts", and "Deliberate absences"): adding a person
-//! mails them, once, within the day's caps on their address and on the admin who added them,
+//! mails them, once, within the day's caps on their mailbox and on the admin who added them,
 //! and erasing an admin deletes the invitations that name them.
 
 use serde_json::json;
@@ -135,6 +135,27 @@ async fn adding_a_person_mails_them_once_naming_the_admin_and_the_organization()
     );
     assert!(
         body.contains("\nhttps://tidegate.example.test/\n"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn an_admin_whose_email_on_file_is_no_longer_one_it_would_take_can_still_add_people() {
+    let org = Org::new(october() + 9 * HOUR).await;
+    let pool = &org.database.pool;
+    sqlx::query("UPDATE people SET email = 'ü@example.test' WHERE id = 'user_admin'")
+        .execute(pool)
+        .await
+        .unwrap();
+
+    assert!(add(&org, &org.id, "sam@example.test", true).await.mailed);
+
+    let body: String = sqlx::query_scalar("SELECT body FROM outbox")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(
+        body.starts_with("Ada Admin (ü@example.test) added sam@example.test"),
         "{body}"
     );
 }

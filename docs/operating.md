@@ -431,8 +431,12 @@ the outbox every 5 seconds (DESIGN.md, "Alerts"). Check these steps in order:
 | Alert fired, no outbox row                     | No eligible recipients at firing time                                            | Review steps 1 and 3                                                                                                               |
 
 Alert-address confirmation emails use the same outbox (`kind: alert_address_confirmation`).
-Resending sends a fresh 7-day link (max 1/minute, 5/day per address across all orgs, 10/day per
-org; exceeding limits returns `TooManyConfirmations` until the next day).
+Resending sends a fresh 7-day link, at most once a minute. Two daily limits also apply, and
+exceeding either returns `TooManyConfirmations` until the next day:
+
+- 5 per mailbox across all orgs. An address and its `+tag` variants share one mailbox, as do a Gmail
+  address's spellings with and without dots, so a new address can be over the limit already.
+- 10 per org.
 
 ### Slack posts aren't arriving
 

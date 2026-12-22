@@ -822,6 +822,22 @@ async fn an_alert_address_that_breaks_the_email_rule_reads_as_none_and_can_be_re
 }
 
 #[tokio::test]
+async fn a_member_whose_email_on_file_is_not_an_address_reads_their_setting_and_is_mailed_nothing()
+{
+    let watched = Watched::new(october() + 9 * HOUR).await;
+    watched.sign_in(&admin_id()).await;
+    let emailed = async || allowed(watched.tenant().alert_preference(&admin(), true).await).emailed;
+    assert!(emailed().await);
+
+    sqlx::query("UPDATE people SET email = 'ü@example.test' WHERE id = 'user_admin'")
+        .execute(watched.pool())
+        .await
+        .unwrap();
+
+    assert!(!emailed().await);
+}
+
+#[tokio::test]
 async fn an_alert_address_is_the_admins_to_set_and_remove_and_its_changes_are_recorded() {
     let watched = Watched::new(october() + 9 * HOUR).await;
     let address = Email::parse("alerts@example.test").unwrap();

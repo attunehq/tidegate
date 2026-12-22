@@ -327,6 +327,29 @@ async fn lists_each_member_with_their_email_name_and_role() {
 }
 
 #[tokio::test]
+async fn lists_and_changes_a_member_whose_email_on_file_is_no_longer_one_it_would_take() {
+    let access = access().await;
+    let tenant = access.org.tenant();
+    sqlx::query("UPDATE people SET email = 'ü@example.test' WHERE id = 'user_member'")
+        .execute(&access.org.database.pool)
+        .await
+        .unwrap();
+
+    let promoted = allowed(
+        tenant
+            .set_member_role(&admin(), &member_id(), PersonRole::Admin)
+            .await,
+    )
+    .unwrap();
+
+    assert_eq!(promoted.email, "ü@example.test");
+    assert_matches(
+        &allowed(tenant.members(&admin()).await),
+        &json!([{ "email": "admin@example.test" }, { "email": "ü@example.test" }]),
+    );
+}
+
+#[tokio::test]
 async fn adds_someone_who_has_never_signed_in_by_their_email_once() {
     let access = access().await;
     let tenant = access.org.tenant();

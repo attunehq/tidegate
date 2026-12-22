@@ -11,7 +11,8 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgPool};
-use tidegate_domain::ids::Email;
+use tidegate_domain::ending::erased_email;
+use tidegate_domain::ids::{Email, PersonId};
 use tidegate_domain::model::WindowLength;
 use tidegate_domain::num::Timestamp;
 use tidegate_domain::rules::windows::window_at;
@@ -739,6 +740,13 @@ async fn the_deployment_guide_finds_exactly_the_emails_on_file_that_break_the_em
             }
         }
     }
+
+    // Someone erased has an email that isn't an address, on purpose.
+    sqlx::query("INSERT INTO people (id, email, created_at) VALUES ('user_gone', $1, 0)")
+        .bind(erased_email(&PersonId::parse("user_gone").unwrap()))
+        .execute(&database.pool)
+        .await
+        .unwrap();
 
     let found: Vec<(String, String, String)> = sqlx::query_as(AssertSqlSafe(query))
         .fetch_all(&database.pool)

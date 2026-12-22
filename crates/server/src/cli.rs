@@ -889,7 +889,7 @@ pub struct OrganizationSummary {
     /// Its id and name.
     pub organization: Organization,
     /// Its admins' emails, in order.
-    pub admins: Vec<Email>,
+    pub admins: Vec<String>,
     /// How many people are in it, admins and members together.
     pub members: u64,
     /// How many requests it made this calendar month, in UTC: reservations granted and
@@ -986,12 +986,11 @@ pub async fn summarize(
 /// fields, its name and its value apart by a tab: its id, its name, its admins' emails apart by
 /// commas, how many people are in it, and how many requests it made this month.
 pub fn organization_table(summary: &OrganizationSummary) -> String {
-    let admins: Vec<&str> = summary.admins.iter().map(Email::as_str).collect();
     [
         table_row(&["field", "value"]),
         table_row(&["id", summary.organization.id.as_str()]),
         table_row(&["name", summary.organization.name.as_str()]),
-        table_row(&["admins", &admins.join(",")]),
+        table_row(&["admins", &summary.admins.join(",")]),
         table_row(&["people", &summary.members.to_string()]),
         table_row(&[
             "requests this month (UTC)",

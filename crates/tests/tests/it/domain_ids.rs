@@ -103,8 +103,8 @@ fn an_email_is_a_plain_ascii_address_in_lower_case() {
         &bad.iter().map(String::as_str).collect::<Vec<_>>(),
     );
 
-    let local = "a".repeat(254 - "@b.co".len());
-    let longest = format!("{local}@b.co");
+    let longest = format!("a@{}co", "a.".repeat(125));
+    assert_eq!(longest.len(), 254);
     let too_long = format!("a{longest}");
     check(Email::parse, &[longest.as_str()], &[too_long.as_str()]);
 }

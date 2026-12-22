@@ -21,8 +21,8 @@ use utoipa::openapi::schema::{ObjectBuilder, OneOfBuilder, Schema, Type};
 use utoipa::{PartialSchema, ToSchema};
 
 use crate::ids::{
-    AppId, BudgetId, BudgetName, Email, GitHubLogin, GrantId, KeyId, MeterId, PersonId,
-    ReservationId, SlackChannelId, SlackWorkspaceId,
+    AppId, BudgetId, BudgetName, GitHubLogin, GrantId, KeyId, MeterId, PersonId, ReservationId,
+    SlackChannelId, SlackWorkspaceId,
 };
 use crate::maps::Split;
 use crate::model::{BudgetUnit, SignInProvider, Window};
@@ -431,7 +431,7 @@ tagged_error! {
     MemberConflict, CONFLICT,
     {
         /// Their email address.
-        email ("email"): Email,
+        email ("email"): String,
     },
     |e| format!("{} is already a member, with another role", e.email)
 }
@@ -563,11 +563,11 @@ tagged_error! {
 
 tagged_error! {
     /// Setting the alert address would mail a confirmation, but too many were mailed in the last
-    /// day: five to this address, from every organization together, or ten from this
-    /// organization. Nothing changed; the address before, if any, stands. 429.
+    /// day: five to this mailbox (an address and its `+tag`s), from every organization together, or
+    /// ten from this organization. Nothing changed; the address before, if any, stands. 429.
     TooManyConfirmations, TOO_MANY_REQUESTS,
     {},
-    |_e| "Too many confirmation links were mailed lately, to this address or from this organization; try again tomorrow".to_owned()
+    |_e| "Too many confirmation links were mailed lately, to this mailbox or from this organization; try again tomorrow".to_owned()
 }
 
 tagged_error! {

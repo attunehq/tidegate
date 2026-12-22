@@ -99,8 +99,9 @@ pub enum AccountsError {
 pub struct Person {
     /// Their id.
     pub id: PersonId,
-    /// Their email, which an organization added them by.
-    pub email: Email,
+    /// Their email, which an organization added them by, as it is on file: one recorded under an
+    /// older rule still reads.
+    pub email: String,
     /// Their name, Google's, from their latest sign-in; `None` until their first.
     pub name: Option<String>,
 }
@@ -850,7 +851,7 @@ impl Accounts {
         providers.sort_unstable();
         let found = AccountPerson {
             id: parse_row(&row.id, PersonId::parse, "a person's id")?,
-            email: parse_row(&row.email, Email::parse, "a person's email")?,
+            email: row.email,
             name: row.name,
             providers,
         };
@@ -1540,7 +1541,7 @@ pub(crate) fn parse_row<T>(
     })
 }
 
-/// A person from their row's columns, each parsed by its value rule.
+/// A person from their row's columns.
 pub(crate) fn person_of(
     id: &str,
     email: &str,
@@ -1548,7 +1549,7 @@ pub(crate) fn person_of(
 ) -> Result<Person, AccountsError> {
     Ok(Person {
         id: parse_row(id, PersonId::parse, "a person's id")?,
-        email: parse_row(email, Email::parse, "a person's email")?,
+        email: email.to_owned(),
         name,
     })
 }

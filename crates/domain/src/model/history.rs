@@ -339,9 +339,10 @@ pub enum Change {
         /// What the history shows beside the actor. It names no one: where it holds
         /// `{subject}`, the subject is shown in its place.
         summary: Summary,
-        /// The email of the person the entry is about, if any.
+        /// The email of the person the entry is about, if any. A plain string: the history keeps
+        /// what it recorded, whatever the rules were then.
         #[schema(required = true)]
-        subject: Option<Email>,
+        subject: Option<String>,
         /// Whatever else the deployment keeps with the entry, for itself: an object, which names
         /// no one.
         #[schema(value_type = Object)]
@@ -461,7 +462,7 @@ impl DeploymentEntry {
         Change::Deployment {
             kind: self.kind,
             summary: self.summary,
-            subject: self.subject,
+            subject: self.subject.map(Email::into_string),
             details: self.details,
         }
     }

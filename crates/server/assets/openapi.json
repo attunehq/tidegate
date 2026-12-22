@@ -6602,8 +6602,8 @@
         ],
         "properties": {
           "email": {
-            "$ref": "#/components/schemas/Email",
-            "description": "Their email address."
+            "type": "string",
+            "description": "Their email address, as it is on file."
           },
           "id": {
             "$ref": "#/components/schemas/PersonId",
@@ -6732,7 +6732,7 @@
             "properties": {
               "mailed": {
                 "type": "boolean",
-                "description": "Whether Tidegate mailed them that they were added. False when the request said not to,\nwhen it sends no mail, when they were a member already, and when their address, or the\nadmin who added them, has had the day's invitation mail; then the admin tells them."
+                "description": "Whether Tidegate mailed them that they were added. False when the request said not to,\nwhen it sends no mail, when they were a member already, and when their mailbox, or the\nadmin who added them, has had the day's invitation mail; then the admin tells them."
               }
             }
           }
@@ -8287,15 +8287,11 @@
                 "description": "What kind of entry it is, as the deployment names it."
               },
               "subject": {
-                "oneOf": [
-                  {
-                    "$ref": "#/components/schemas/Email",
-                    "description": "The email of the person the entry is about, if any."
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The email of the person the entry is about, if any. A plain string: the history keeps\nwhat it recorded, whatever the rules were then."
               },
               "summary": {
                 "$ref": "#/components/schemas/Summary",
@@ -8708,7 +8704,7 @@
       "Email": {
         "type": "string",
         "maxLength": 254,
-        "pattern": "^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+        "pattern": "^(?=.{1,64}@)[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
       },
       "EnvironmentId": {
         "type": "string",
@@ -9498,8 +9494,8 @@
         ],
         "properties": {
           "email": {
-            "$ref": "#/components/schemas/Email",
-            "description": "Their email address."
+            "type": "string",
+            "description": "Their email address, as it is on file."
           },
           "name": {
             "type": [
@@ -9533,9 +9529,7 @@
             ]
           },
           "email": {
-            "type": "string",
-            "maxLength": 254,
-            "pattern": "^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+            "type": "string"
           },
           "message": {
             "type": "string"

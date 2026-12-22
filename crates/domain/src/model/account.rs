@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::ids::{Email, GrantId, OrganizationName, PersonId, TenantId};
+use crate::ids::{GrantId, OrganizationName, PersonId, TenantId};
 use crate::model::member::PersonRole;
 use crate::num::Timestamp;
 
@@ -21,8 +21,8 @@ pub struct Account {
 pub struct AccountPerson {
     /// Their id.
     pub id: PersonId,
-    /// Their email address.
-    pub email: Email,
+    /// Their email address, as it is on file.
+    pub email: String,
     /// Their name, from the provider they last signed in with, or null until they first sign in.
     pub name: Option<String>,
     /// The providers they sign in with, in this order: Google once they have signed in with it,

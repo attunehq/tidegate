@@ -8,6 +8,7 @@ import {
   Change,
   Email,
   MAX_LABELS,
+  Member,
   NewBudget,
   SpendQuery,
 } from "./model.ts";
@@ -31,9 +32,28 @@ describe("Email", () => {
   });
 
   it("is at most 254 characters", () => {
-    expect(isEmail(`${"a".repeat(249)}@b.co`)).toBe(true);
-    expect(isEmail(`${"a".repeat(250)}@b.co`)).toBe(false);
+    const labels = "a.".repeat(125);
+    expect(isEmail(`a@${labels}co`)).toBe(true);
+    expect(isEmail(`aa@${labels}co`)).toBe(false);
     expect(openapi.components.schemas.Email.maxLength).toBe(254);
+  });
+});
+
+describe("an email on file", () => {
+  // Recorded under an older rule than the one a new address keeps.
+  const email = "ü@example.com";
+
+  it("is read as it was recorded, in a list of people or the history", () => {
+    const member = { person: "user_1", email, name: null, role: "member" };
+    expect(Schema.decodeUnknownSync(Member)(member)).toEqual(member);
+    const change = {
+      _tag: "Deployment",
+      kind: "invitation.sent",
+      summary: "invited {subject}",
+      subject: email,
+      details: {},
+    };
+    expect(Schema.decodeUnknownSync(Change)(change)).toEqual(change);
   });
 });
 

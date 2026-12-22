@@ -323,14 +323,19 @@ checked_string! {
 }
 
 /// The rule for an email address as a pattern, which `check_email` keeps and `src/model.ts`
-/// repeats: a dot-atom, `@`, and a domain of letter-digit-hyphen labels with at least one dot.
+/// repeats: a dot-atom of at most 64 characters, `@`, and a domain of letter-digit-hyphen labels
+/// with at least one dot.
 const EMAIL_PATTERN: &str = concat!(
-    r"^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*",
+    r"^(?=.{1,64}@)[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*",
     r"@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
 );
 
 /// The most characters an email address may hold, as SMTP bounds a path (RFC 5321).
 const MAX_EMAIL_LENGTH: usize = 254;
+
+/// The most characters an email address may hold before its `@`, as SMTP bounds a local part (RFC
+/// 5321): mail servers and the mailer refuse a longer one.
+const MAX_LOCAL_LENGTH: usize = 64;
 
 /// Whether `c` may appear in the local part of an email address between its dots: RFC 5322's
 /// `atext`, without its capitals.
@@ -354,6 +359,7 @@ fn check_email(value: &str) -> Result<(), InvalidValue> {
         local
             .split('.')
             .all(|atom| !atom.is_empty() && atom.chars().all(is_atom_char))
+            && length(local) <= MAX_LOCAL_LENGTH
             && domain.contains('.')
             && domain.split('.').all(is_host_label)
     }) && length(value) <= MAX_EMAIL_LENGTH;
@@ -362,7 +368,8 @@ fn check_email(value: &str) -> Result<(), InvalidValue> {
     } else {
         Err(InvalidValue::new(format!(
             "{} is not an email address: use one in lower case, such as ada@example.com, with no \
-             name or brackets around it, at most {MAX_EMAIL_LENGTH} characters",
+             name or brackets around it, at most {MAX_EMAIL_LENGTH} characters, and at most \
+             {MAX_LOCAL_LENGTH} before the @",
             quote(value)
         )))
     }
@@ -373,6 +380,10 @@ checked_string! {
     /// ASCII address alone, with no name, brackets, quotes, or comments, so what is stored,
     /// shown, and mailed is one and the same. Only its form is checked: Google says whether a
     /// person holds it, when they sign in.
+    ///
+    /// It is the rule for an address someone gives now. One already on file, which may be older
+    /// than the rule, is read as a string, so it can't keep the rows around it from being read,
+    /// and is parsed only to mail it.
     Email,
     expecting: "an email address in lower case",
     check: check_email,

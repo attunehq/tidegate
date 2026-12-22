@@ -619,7 +619,7 @@ async fn shows_the_organization_with_its_admins_people_and_requests_this_month()
                 name: OrganizationName::parse("Beluga\tWhales").unwrap(),
                 purged_at: None,
             },
-            admins: vec![Email::parse("zoe@example.test").unwrap()],
+            admins: vec!["zoe@example.test".to_owned()],
             members: 2,
             requests_this_month: 3,
         }
@@ -643,6 +643,12 @@ async fn shows_what_the_database_holds_with_its_control_characters_escaped() {
     make(&config, "Beluga\u{9b}2K\u{202e}", "zoe@example.test", now())
         .await
         .unwrap();
+    // An email from before the rule for one, which a new address would break.
+    sqlx::query("UPDATE people SET email = $1")
+        .bind("x\u{1b}[31m@a.b")
+        .execute(&database.pool)
+        .await
+        .unwrap();
 
     let shown = cli::show_organization(&config, &organization, now())
         .await
@@ -650,7 +656,7 @@ async fn shows_what_the_database_holds_with_its_control_characters_escaped() {
 
     let table = cli::organization_table(&shown);
     assert!(
-        table.contains("name\tBeluga\\u{9b}2K\\u{202e}\n"),
+        table.contains("name\tBeluga\\u{9b}2K\\u{202e}\nadmins\tx\\u{1b}[31m@a.b\n"),
         "{table:?}"
     );
 }
