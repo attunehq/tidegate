@@ -320,6 +320,16 @@
               }
             }
           },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
+                }
+              }
+            }
+          },
           "413": {
             "description": "PayloadTooLarge",
             "content": {
@@ -433,6 +443,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Forbidden"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
                 }
               }
             }
@@ -726,6 +746,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ConfirmationNotFound"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
                 }
               }
             }
@@ -1131,6 +1161,16 @@
               }
             }
           },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
+                }
+              }
+            }
+          },
           "409": {
             "description": "MailOff",
             "content": {
@@ -1476,6 +1516,16 @@
               }
             }
           },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
+                }
+              }
+            }
+          },
           "413": {
             "description": "PayloadTooLarge",
             "content": {
@@ -1709,6 +1759,16 @@
                       "$ref": "#/components/schemas/NotAdmitted"
                     }
                   ]
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
                 }
               }
             }
@@ -2081,6 +2141,16 @@
               }
             }
           },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
+                }
+              }
+            }
+          },
           "409": {
             "description": "BudgetConflict or BudgetNameTaken",
             "content": {
@@ -2390,6 +2460,16 @@
               }
             }
           },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
+                }
+              }
+            }
+          },
           "413": {
             "description": "PayloadTooLarge",
             "content": {
@@ -2551,6 +2631,16 @@
               }
             }
           },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
+                }
+              }
+            }
+          },
           "413": {
             "description": "PayloadTooLarge",
             "content": {
@@ -2698,6 +2788,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BudgetNotFound"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
                 }
               }
             }
@@ -2859,6 +2959,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BudgetNotFound"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
                 }
               }
             }
@@ -3228,6 +3338,16 @@
               }
             }
           },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
+                }
+              }
+            }
+          },
           "409": {
             "description": "GitHubAppOff or GitHubNotLinked or InstallationConnected",
             "content": {
@@ -3415,6 +3535,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GitHubConnectionNotFound"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
                 }
               }
             }
@@ -3890,6 +4020,16 @@
               }
             }
           },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
+                }
+              }
+            }
+          },
           "413": {
             "description": "PayloadTooLarge",
             "content": {
@@ -4261,6 +4401,16 @@
               }
             }
           },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
+                }
+              }
+            }
+          },
           "409": {
             "description": "MemberConflict or MembershipNeedsAcceptance",
             "content": {
@@ -4573,6 +4723,16 @@
               }
             }
           },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
+                }
+              }
+            }
+          },
           "409": {
             "description": "LastAdmin",
             "content": {
@@ -4816,6 +4976,16 @@
                       "$ref": "#/components/schemas/NotAdmitted"
                     }
                   ]
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
                 }
               }
             }
@@ -5191,6 +5361,16 @@
               }
             }
           },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
+                }
+              }
+            }
+          },
           "409": {
             "description": "PriceConflict",
             "content": {
@@ -5476,6 +5656,16 @@
               }
             }
           },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
+                }
+              }
+            }
+          },
           "409": {
             "description": "ReservationConflict",
             "content": {
@@ -5752,6 +5942,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ReservationNotFound"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
                 }
               }
             }
@@ -6041,6 +6241,16 @@
               }
             }
           },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
+                }
+              }
+            }
+          },
           "413": {
             "description": "PayloadTooLarge",
             "content": {
@@ -6311,6 +6521,16 @@
               }
             }
           },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
+                }
+              }
+            }
+          },
           "409": {
             "description": "SlackOff",
             "content": {
@@ -6467,6 +6687,16 @@
                       "$ref": "#/components/schemas/NotAdmitted"
                     }
                   ]
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "RequestTimeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestTimeout"
                 }
               }
             }
@@ -10208,6 +10438,24 @@
         "type": "integer",
         "maximum": 9007199254740991,
         "minimum": 0
+      },
+      "RequestTimeout": {
+        "type": "object",
+        "required": [
+          "_tag",
+          "message"
+        ],
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": [
+              "RequestTimeout"
+            ]
+          },
+          "message": {
+            "type": "string"
+          }
+        }
       },
       "Reservation": {
         "type": "object",

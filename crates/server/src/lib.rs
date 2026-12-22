@@ -20,6 +20,7 @@ pub mod log;
 pub mod mail;
 pub mod mcp;
 pub mod oauth;
+pub mod outside;
 pub mod retention;
 pub mod shutdown;
 pub mod sign_in;
@@ -43,6 +44,7 @@ use tidegate_domain::config::LoadConfig;
 use tidegate_domain::github::GitHubProvider;
 use tidegate_domain::github_app::GitHubApp;
 use tidegate_domain::google::IdentityProvider;
+use tidegate_domain::load::BODY_LIMIT;
 use tidegate_domain::paths::ServerPath;
 use tidegate_domain::policy::{Closed, SignInPolicy};
 use tidegate_domain::site::Origin;
@@ -57,10 +59,10 @@ use tokio::net::TcpListener;
 use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::deployment::{Routes, Task};
-use crate::http::extract::BODY_LIMIT;
 use crate::load::Gate;
 use crate::log::{Log, duration_ms, fields};
 use crate::mail::Mailer;
+use crate::outside::Outside;
 use crate::shutdown::{Draining, Stopping};
 use crate::web::WebApp;
 
@@ -93,8 +95,8 @@ pub struct AppState {
     pub github_app: Option<Arc<GitHubApp>>,
     /// Wakes this replica's GitHub App worker when its webhook made a job due.
     pub github_jobs: Arc<tokio::sync::Notify>,
-    /// The client sign-in reaches the identity providers with.
-    pub http: reqwest::Client,
+    /// The way to the services Tidegate calls: the identity providers, GitHub's API, and Slack.
+    pub http: Outside,
     /// Who may sign in, and how an added person joins the organization: [`Closed`], unless the
     /// deployment gives its own ([`deployment::Deployment::sign_in_policy`]).
     pub sign_in_policy: Arc<dyn SignInPolicy>,
@@ -126,7 +128,7 @@ impl AppState {
         clock: Clock,
         origin: Origin,
         identity: IdentityProvider,
-        http: reqwest::Client,
+        http: Outside,
         web: Option<WebApp>,
     ) -> Self {
         let pool_size = pool.options().get_max_connections();
@@ -317,9 +319,9 @@ pub fn router_with(state: AppState, added: Routes) -> Router {
         // already added.
         .fallback(fallback)
         .method_not_allowed_fallback(http::error::method_not_allowed)
-        // Inside the body limit, which it reads a body by, and the panic handler, so a call that
-        // panics gives its slots back.
+        // Inside the panic handler, so a call that panics gives its slots back.
         .layer(axum::middleware::from_fn_with_state(gate, load::gate))
+        // For the routes the gate lets pass: it reads the others' bodies itself, by its own limits.
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         // Inside the log, so a panic is answered with a 500 that the log records.
         .layer(CatchPanicLayer::custom(http::error::panicked))

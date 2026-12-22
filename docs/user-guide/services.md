@@ -99,6 +99,9 @@ and log `message` for debugging. Don't parse `message`, as its wording may chang
   example, `body.labels: key "bad key": "bad key" is not a label key: ...`). Unknown fields,
   malformed label keys, and non-integer quantities are all rejected.
 - `415` (`UnsupportedMediaType`): missing or wrong `Content-Type: application/json` header.
+- `413` (`PayloadTooLarge`): the request body is over 64 KiB.
+- `408` (`RequestTimeout`): the request body took more than 10 seconds to arrive. Nothing took
+  effect, so you can safely retry it.
 - `401`: API key is missing, revoked, or belongs to another organization.
 - `403`: the key's role doesn't allow this operation.
 - `404`: settling a reservation ID that doesn't exist.

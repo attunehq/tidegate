@@ -1,14 +1,14 @@
-//! The load gate's pure half: which requests wait and in which lane, who their caller is, and the
-//! arithmetic of waiting.
+//! The load gate's pure half: which requests wait and in which lane, who their caller is, how much
+//! of a request is read, and the arithmetic of waiting.
 
 use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::http::Method;
-use tidegate_domain::credentials::hash_key;
+use tidegate_domain::credentials::{hash_key, parse_bearer};
 use tidegate_domain::load::{
-    CallerKey, Lane, caller, client_address, expected_wait, hopeless, lane, mcp_routing_header,
-    retry_after,
+    BODY_LIMIT, CallerKey, Lane, WEBHOOK_BODY_LIMIT, body_limit, caller, client_address,
+    expected_wait, hopeless, lane, mcp_routing_header, retry_after, strangers_share,
 };
 
 fn ip(text: &str) -> IpAddr {
@@ -120,34 +120,48 @@ fn mcp_routing_header_decodes_plain_ascii_and_base64_and_rejects_malformed() {
 }
 
 #[test]
-fn a_caller_is_its_tokens_hash_and_a_keys_is_the_keys_own_hash() {
+fn a_caller_is_its_proven_tokens_hash_or_else_its_address() {
+    // A key's caller is the key's own hash.
     let secret = format!("tg_{}", "a".repeat(43));
-    let key = caller(Some(&format!("Bearer {secret}")), [], None, 0);
-    assert_eq!(key, CallerKey::Token(hash_key(&secret).as_str().to_owned()));
-
-    let session = format!("tgs_{}", "b".repeat(43));
-    let agent = format!("tga_{}", "c".repeat(43));
-    let as_session = caller(Some(&format!("Bearer {session}")), [], None, 0);
-    let as_agent = caller(Some(&format!("bearer   {agent}")), [], None, 0);
-    assert!(matches!(&as_session, CallerKey::Token(hash) if !hash.contains("tgs_")));
-    assert!(matches!(as_agent, CallerKey::Token(_)));
-    assert_ne!(as_session, key);
-
-    // Anything else that isn't one of Tidegate's tokens is told apart by its address.
+    let bearer = parse_bearer(&format!("Bearer {secret}")).unwrap();
     let peer = Some(ip("192.0.2.7"));
-    for header in [
-        None,
-        Some("Bearer not-a-token"),
-        Some("Basic dXNlcjpwYXNz"),
-        Some(&*format!("Bearer tgr_{}", "d".repeat(43))),
-    ] {
-        assert_eq!(
-            caller(header, [], peer, 0),
-            CallerKey::Address(ip("192.0.2.7")),
-            "{header:?}"
-        );
-    }
+    let proven = caller(Some(bearer.hash()), ["203.0.113.9"], peer, 1);
+    assert_eq!(
+        proven,
+        CallerKey::Token(hash_key(&secret).as_str().to_owned())
+    );
+    assert!(!proven.is_stranger());
+
+    let unproven = caller(None, ["203.0.113.9"], peer, 1);
+    assert_eq!(unproven, CallerKey::Address(ip("203.0.113.9")));
+    assert!(unproven.is_stranger());
     assert_eq!(caller(None, [], None, 0), CallerKey::Unknown);
+    assert!(CallerKey::Unknown.is_stranger());
+}
+
+#[test]
+fn an_ipv6_caller_is_its_64_and_a_mapped_ipv4_one_is_its_ipv4_address() {
+    let at = |address: &str| caller(None, [address], None, 1);
+    assert_eq!(
+        at("2001:db8:1:2::1"),
+        at("2001:db8:1:2:ffff:ffff:ffff:ffff")
+    );
+    assert_ne!(at("2001:db8:1:2::1"), at("2001:db8:1:3::1"));
+    assert_eq!(at("::ffff:192.0.2.7"), at("192.0.2.7"));
+    assert_ne!(at("192.0.2.7"), at("192.0.2.8"));
+}
+
+#[test]
+fn strangers_share_half_of_what_a_replica_has_and_at_least_one() {
+    assert_eq!([1, 2, 3, 10].map(strangers_share), [1, 1, 1, 5]);
+}
+
+#[test]
+fn githubs_webhook_may_send_a_larger_body_than_any_other_route() {
+    assert_eq!(body_limit("/github/webhook"), WEBHOOK_BODY_LIMIT);
+    for path in ["/tenants/org_a/reservations", "/oauth/token", "/mcp"] {
+        assert_eq!(body_limit(path), BODY_LIMIT, "{path}");
+    }
 }
 
 #[test]

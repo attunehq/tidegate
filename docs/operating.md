@@ -189,6 +189,8 @@ Check the exact response Tidegate returned:
 | `422 {"_tag":"UnknownMeter","meter":...}`                                         | Meter ID isn't defined in this org; define it on **Settings > Meters** or fix the caller's meter ID.     |
 | `409 {"_tag":"ReservationConflict","id":...}`                                     | Caller reused a reservation ID with different quantities or labels (caller bug).                         |
 | `400 {"_tag":"BadRequest","message":...}` or `415 UnsupportedMediaType`           | Malformed request payload or missing JSON content type; `message` pinpoints the error (caller bug).      |
+| `413 {"_tag":"PayloadTooLarge",...}`                                              | Request body over 64 KiB (2 MiB for GitHub webhooks) (caller bug).                                       |
+| `408 {"_tag":"RequestTimeout",...}`                                               | The request body took over 10 seconds to arrive: a stalled client or a very slow network. Safe to retry. |
 | Any failure on a settlement                                                       | Vendor call succeeded, but actual cost wasn't recorded; reservation remains at its estimate.             |
 
 Every Tidegate error returns JSON with `_tag`, a plain-sentence `message`, and error-specific
@@ -258,9 +260,10 @@ restarted.
 
 Each replica queues database-backed requests FIFO against `DATABASE_POOL_SIZE` (default 10) slots,
 capping any single caller (API key, user session, agent, or client IP) at `LOAD_PER_CALLER` (4)
-and spend reports at 1 per caller / 2 per replica. If estimated queue + execution time exceeds
-`LOAD_BUDGET_MS` (5s default; 15s for spend reports), the request is rejected immediately without
-executing ([deploy.md](deploy.md#load)).
+and spend reports at 1 per caller / 2 per replica. A token that hasn't authenticated on the replica
+in the last hour counts as its client IP, and all client IPs together get at most half of the slots.
+If estimated queue + execution time exceeds `LOAD_BUDGET_MS` (5s default; 15s for spend reports),
+the request is rejected immediately without executing ([deploy.md](deploy.md#load)).
 
 - **`429 TooManyRequests`:** one caller saturated its own concurrency allowance while other
   callers remain unaffected. `Retry-After` indicates queue drain time. Have the caller reduce
@@ -269,10 +272,17 @@ executing ([deploy.md](deploy.md#load)).
 - **`503 Unavailable` (`code: "busy"`):** the replica's entire pool is saturated across callers,
   either from traffic growth or slow Postgres queries holding slots too long. Check
   [the database](#the-database-is-busy) and slow request logs first; if Postgres is healthy, add
-  replicas (keeping total pool connections within `max_connections`).
+  replicas (keeping total pool connections within `max_connections`). If only sign-ins, OAuth
+  requests, webhooks, and invalid tokens get `503` while services with working keys don't, the half
+  of the slots that client IPs share is full. The logged `cause` says `the replica holds as many
+  bodies as it may` when the limit reached was the memory for request bodies instead.
 - **`503 Unavailable` (`code: "database_unavailable"`):** a dropped DB connection or pool timeout.
   A brief burst right after a Postgres restart or failover is normal as idle connections recycle
   and clears within a second. If it persists, see [Database unreachable](#database-unreachable).
+
+A sign-in or integration that fails with `this replica has too many calls to other services in
+flight` in the logged `cause` reached the limit on requests waiting for Google, GitHub, or Slack,
+which usually means one of them is responding slowly.
 
 Count load rejections by status, path, and cause:
 

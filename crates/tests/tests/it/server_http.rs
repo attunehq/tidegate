@@ -282,8 +282,20 @@ async fn a_body_breaking_a_rule_is_400_with_the_path_to_the_value() {
 
 #[tokio::test]
 async fn a_body_past_the_limit_is_413() {
-    let huge = format!(r#"{{"id":"{}"}}"#, "a".repeat(3 * 1024 * 1024));
-    post(RESERVATIONS, Some("application/json"), huge)
+    let over = " ".repeat(64 * 1024 + 1);
+    for uri in [RESERVATIONS, "/oauth/token", "/mcp"] {
+        post(uri, Some("application/json"), over.clone())
+            .await
+            .envelope(413, "PayloadTooLarge");
+    }
+    // At the limit, it is read, and refused for what it says.
+    bad_reservation(&over[1..]).await;
+
+    // GitHub's webhook takes more: this server just isn't configured with an app to receive it.
+    let hook = "/github/webhook";
+    let within = post(hook, None, vec![b' '; 2 * 1024 * 1024]).await;
+    assert_eq!(within.status.as_u16(), 404);
+    post(hook, None, vec![b' '; 2 * 1024 * 1024 + 1])
         .await
         .envelope(413, "PayloadTooLarge");
 }

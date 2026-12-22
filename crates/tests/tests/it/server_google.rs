@@ -18,6 +18,7 @@ use tidegate_domain::google::{ExchangeFailure, GoogleAccount, IdentityProvider};
 use tidegate_domain::num::Timestamp;
 use tidegate_domain::site::Origin;
 use tidegate_server::google::{ExchangeError, exchange, http_client};
+use tidegate_server::outside::Outside;
 use tokio::net::TcpListener;
 
 /// 2026-12-01T00:00Z.
@@ -103,10 +104,7 @@ fn ada() -> Response {
     axum::Json(json!({ "id_token": id_token, "access_token": "ya29" })).into_response()
 }
 
-async fn run(
-    provider: &IdentityProvider,
-    http: &reqwest::Client,
-) -> Result<GoogleAccount, ExchangeError> {
+async fn run(provider: &IdentityProvider, http: &Outside) -> Result<GoogleAccount, ExchangeError> {
     exchange(http, provider, &origin(), "the-code", "the-verifier", now()).await
 }
 

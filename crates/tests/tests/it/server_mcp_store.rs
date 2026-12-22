@@ -8,13 +8,14 @@ use std::time::Duration;
 use axum::Router;
 use serde_json::{Value, json};
 use tidegate_domain::access::Caller;
-use tidegate_domain::credentials::{ACCESS_LIFETIME_MS, hash_key};
+use tidegate_domain::credentials::{ACCESS_LIFETIME_MS, hash_key, sha256_hex};
 use tidegate_domain::google::IdentityProvider;
 use tidegate_domain::ids::{PersonId, TenantId};
 use tidegate_domain::model::SignInProvider;
 use tidegate_domain::policy::ProviderAccount;
 use tidegate_domain::site::Origin;
 use tidegate_server::log::Log;
+use tidegate_server::outside::Outside;
 use tidegate_server::{AppState, router};
 use tidegate_store::accounts::{GrantRequest, SignIn};
 use tidegate_store::clock::Clock;
@@ -56,7 +57,7 @@ impl Server {
             Clock::new(clock.clone()),
             Origin::parse(ORIGIN).unwrap(),
             identity,
-            reqwest::Client::builder().build().unwrap(),
+            Outside::new(reqwest::Client::builder().build().unwrap()),
             None,
         )
         .with_log(Log::new(Lines::default(), Clock::system()));
@@ -310,6 +311,9 @@ async fn refuses_any_token_but_an_agents_and_an_agent_whose_person_left_the_orga
 async fn an_access_token_stops_working_when_it_expires() {
     let server = Server::new().await;
     let token = server.token(&member_id()).await;
+    // Working, it names its own caller to the load gate.
+    let known = || server.state.load.knows(&sha256_hex(&token));
+    assert!(!known());
     server.clock.advance(ACCESS_LIFETIME_MS - 1);
     assert_eq!(
         server
@@ -318,9 +322,11 @@ async fn an_access_token_stops_working_when_it_expires() {
             .status,
         200
     );
+    assert!(known());
     server.clock.advance(1);
     let answer = server.post(Some(&token), "tools/list", json!({})).await;
     assert_eq!(challenge(&answer), invalid_token());
+    assert!(!known());
 }
 
 // The protocol, through the router.

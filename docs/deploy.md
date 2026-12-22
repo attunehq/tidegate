@@ -223,10 +223,15 @@ least 30s for the 25s defaults). No `preStop` hook is needed.
 ## Load
 
 Each replica gates database-backed requests through a per-replica FIFO queue bounded by
-`DATABASE_POOL_SIZE` concurrent slots. A single caller (identified by its bearer token hash, or by
-client IP for unauthenticated endpoints like OAuth callbacks) can hold at most `LOAD_PER_CALLER`
-slots at once. Heavy spend reports are further capped at 1 per caller and 2 per replica, with a
-3× query timeout (`15s` default) and 3× load budget.
+`DATABASE_POOL_SIZE` concurrent slots. A single caller can hold at most `LOAD_PER_CALLER` slots at
+once. Heavy spend reports are further capped at 1 per caller and 2 per replica, with a 3× query
+timeout (`15s` default) and 3× load budget.
+
+A caller is identified by its bearer token once the replica has seen that token authenticate in the
+last hour. Every other request is identified by client IP (or `/64` for IPv6): unauthenticated
+endpoints like OAuth callbacks, tokens that don't work, and each token's first request to a replica.
+All callers identified by IP together can hold at most half of a replica's slots, which leaves the
+other half for authenticated callers.
 
 If a queued request cannot finish within `LOAD_BUDGET_MS` based on recent latency estimates,
 Tidegate sheds it immediately before executing anything:
@@ -234,7 +239,21 @@ Tidegate sheds it immediately before executing anything:
 - `429 TooManyRequests` (with `Retry-After`) when the caller's own concurrency saturated its
   per-caller cap.
 - `503 Unavailable` (`code: "busy"`, with `Retry-After`) when the replica's overall pool is
-  saturated.
+  saturated, or the half of it available to callers identified by IP.
+
+Each replica also limits the request bodies it reads. These limits are fixed:
+
+| Limit                                         | Value                              | Response past it                   |
+| --------------------------------------------- | ---------------------------------- | ---------------------------------- |
+| Size of one body                              | 64 KiB (2 MiB for GitHub webhooks) | `413 PayloadTooLarge`              |
+| Time for a whole body to arrive               | 10 seconds                         | `408 RequestTimeout`               |
+| Bodies held at once, per caller               | 8 MiB                              | `429 TooManyRequests`              |
+| Bodies held at once, callers identified by IP | 32 MiB                             | `503 Unavailable` (`code: "busy"`) |
+| Bodies held at once, per replica              | 64 MiB                             | `503 Unavailable` (`code: "busy"`) |
+
+Requests waiting on Google, GitHub, or Slack (sign-ins and connecting an integration) release their
+slot while they wait. A replica allows 64 of these at once, 32 of them from callers identified by
+IP. Past that, the sign-in or connection fails as if the other service were unreachable.
 
 Queues and pools are local to each replica. Liveness, readiness, `/openapi.json`, and static web
 assets bypass the load gate entirely.
@@ -256,7 +275,7 @@ Based on load-testing the container image pinned to 1 CPU against co-located Pos
 
 - **Memory:** ~1.3 MiB working set (~8 MiB RSS) at idle, under 6 MiB (~12 MiB RSS) at 3,600 req/s,
   plus ~2 MiB for the preloaded web assets. Headroom accommodates large `/spend` responses held in
-  memory while serializing. Recommended: **64 MiB request, 256 MiB limit**.
+  memory while serializing, and up to 64 MiB of request bodies ([Load](#load)). Recommended: **64 MiB request, 256 MiB limit**.
 - **CPU:** ~0.2 ms per reservation and 0.1–0.3 ms per read, so one core handles several thousand
   requests/sec across orgs. Recommended: **100m request, no limit (or ≥ 1 core)**. Avoid tight CPU
   throttling: a throttled replica holds Postgres row locks longer, stalling other reservations on

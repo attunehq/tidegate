@@ -13,10 +13,11 @@ use tidegate_domain::errors::{
     ConnectGitHubError, CreateKeyError, DeclaredErrors, DefineBudgetError, DefineMeterError,
     DisconnectAgentError, DisconnectGitHubError, Forbidden, Internal, LinkError, Never,
     NotAdmitted, PayloadTooLarge, RemoveAppError, RemoveMemberError, RemoveMeterError,
-    RemovePriceError, RemoveSlackChannelError, RenameBudgetError, ReserveError, RevokeKeyError,
-    SetAlertAddressError, SetBudgetAlertsError, SetBudgetLimitError, SetBudgetStatusError,
-    SetChannelAlertsError, SetGitHubSettingsError, SetMemberRoleError, SetPriceError, SettleError,
-    StartSlackInstallError, TooManyRequests, Unauthorized, Unavailable, UnsupportedMediaType,
+    RemovePriceError, RemoveSlackChannelError, RenameBudgetError, RequestTimeout, ReserveError,
+    RevokeKeyError, SetAlertAddressError, SetBudgetAlertsError, SetBudgetLimitError,
+    SetBudgetStatusError, SetChannelAlertsError, SetGitHubSettingsError, SetMemberRoleError,
+    SetPriceError, SettleError, StartSlackInstallError, TooManyRequests, Unauthorized, Unavailable,
+    UnsupportedMediaType,
 };
 use tidegate_domain::ids::{
     AppId, BudgetId, EnvironmentId, GrantId, KeyId, MeterId, PersonId, SlackChannelId,
@@ -1093,6 +1094,11 @@ impl Document {
             ));
         }
         if endpoint.body.is_some() {
+            transport.push((
+                RequestTimeout::STATUS,
+                RequestTimeout::TAG,
+                self.schema::<RequestTimeout>(),
+            ));
             transport.push((
                 PayloadTooLarge::STATUS,
                 PayloadTooLarge::TAG,

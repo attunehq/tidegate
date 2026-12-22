@@ -139,7 +139,14 @@ impl fmt::Debug for Task {
 ///
 /// Added routes pass the load gate untouched unless they register a lane ([`Routes::lane`]), so a
 /// route that uses the database should: it then waits for its caller's and the replica's slots as
-/// the server's own routes do.
+/// the server's own routes do, and its body is read within a deadline and the replica's memory for
+/// them, up to 64 KiB unless its lane says otherwise ([`RouteLane::body_limit`]). An ungated
+/// route's body is limited to 64 KiB too, but by nothing else.
+///
+/// A handler reaches other services through [`AppState::http`], so that it gives its slot to
+/// another call while it waits for one. A handler that has a tenant check an API key says what came
+/// of it with [`crate::load::token_proven`] or [`crate::load::token_refused`], so that the key
+/// names its caller to the gate; [`crate::http::extract::Credential`] does so for a session.
 #[derive(Debug, Default)]
 pub struct Routes {
     router: Router<AppState>,
