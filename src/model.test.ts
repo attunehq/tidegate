@@ -26,6 +26,11 @@ describe("Email", () => {
     expect(published.test(address)).toBe(true);
   });
 
+  it.each(emails.longLocals)("refuses %j, whose length the pattern leaves to words", (address) => {
+    expect(isEmail(address)).toBe(false);
+    expect(published.test(address)).toBe(true);
+  });
+
   it.each(emails.others)("refuses %j, as the server and its published pattern do", (other) => {
     expect(isEmail(other)).toBe(false);
     expect(published.test(other)).toBe(false);

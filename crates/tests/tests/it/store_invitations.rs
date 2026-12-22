@@ -161,7 +161,7 @@ async fn an_admin_whose_email_on_file_is_no_longer_one_it_would_take_can_still_a
 }
 
 #[tokio::test]
-async fn an_address_gets_three_invitations_a_day_from_every_organization_and_more_are_added_unmailed()
+async fn a_mailbox_gets_three_invitations_a_day_from_every_organization_and_more_are_added_unmailed()
  {
     let org = Org::new(october() + 9 * HOUR).await;
     let pool = &org.database.pool;

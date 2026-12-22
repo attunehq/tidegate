@@ -12,6 +12,7 @@
     "ada@127.0.0.1",
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com"
   ],
+  "longLocals": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com"],
   "others": [
     "",
     "A@b.co",
@@ -34,7 +35,6 @@
     "a@b_c.co",
     "a@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com",
     "a@[127.0.0.1]",
-    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com",
     "<ada@example.com>",
     "ada<ada@example.com>",
     "ada <ada@example.com>",

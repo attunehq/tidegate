@@ -95,7 +95,8 @@ fn an_email_is_a_plain_ascii_address_in_lower_case() {
             .map(|case| case.as_str().unwrap().to_owned())
             .collect()
     };
-    let (good, bad) = (listed("addresses"), listed("others"));
+    let good = listed("addresses");
+    let bad = [listed("longLocals"), listed("others")].concat();
     assert!(good.len() > 5 && bad.len() > 20, "the cases are missing");
     check(
         Email::parse,

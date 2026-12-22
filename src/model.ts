@@ -88,10 +88,13 @@ export type PersonId = typeof PersonId.Type;
  */
 export const Email = Schema.String.check(
   Schema.isPattern(
-    /^(?=.{1,64}@)[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/,
+    /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/,
     { message: "Enter a plain email address, such as ada@example.com" },
   ),
-  Schema.isMaxLength(254),
+  Schema.isPattern(/^[^@]{1,64}@/, {
+    message: "Enter a plain email address, such as ada@example.com",
+  }),
+  Schema.isMaxLength(254, { message: "Enter a plain email address, such as ada@example.com" }),
 );
 
 /**

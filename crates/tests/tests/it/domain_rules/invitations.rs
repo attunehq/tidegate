@@ -108,8 +108,9 @@ fn a_person_added_at_once_is_told_they_were_added_and_to_sign_in() {
          \n\
          https://tidegate.example.test/\n\
          \n\
-         sam@example.test isn't a Gmail address, so this needs a Google Workspace account. If you \
-         don't have one, ask ana@attune.test to add your Gmail address instead.\n\
+         If you haven't signed in to Tidegate before, you'll need a Google Workspace account for \
+         sam@example.test. If you don't have one, ask ana@attune.test to add your @gmail.com \
+         address instead.\n\
          \n\
          If you didn't expect this, ask ana@attune.test why, or ignore it: Tidegate mails this \
          address nothing more unless someone signs in with it.\n"

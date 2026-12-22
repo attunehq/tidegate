@@ -140,8 +140,9 @@ pub fn invitation_letter(mail: &InvitationMail<'_>) -> Letter {
         lines.extend([
             String::new(),
             format!(
-                "{invitee} isn't a Gmail address, so this needs a Google Workspace account. If you \
-                 don't have one, ask {} to add your Gmail address instead.",
+                "If you haven't signed in to Tidegate before, you'll need a Google Workspace \
+                 account for {invitee}. If you don't have one, ask {} to add your @gmail.com \
+                 address instead.",
                 inviter.short()
             ),
         ]);

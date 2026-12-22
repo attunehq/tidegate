@@ -322,11 +322,12 @@ checked_string! {
     schema: ObjectBuilder::new().pattern(Some("^grant_[A-Za-z0-9]+$")).max_length(Some(64))
 }
 
-/// The rule for an email address as a pattern, which `check_email` keeps and `src/model.ts`
-/// repeats: a dot-atom of at most 64 characters, `@`, and a domain of letter-digit-hyphen labels
-/// with at least one dot.
+/// The form of an email address as a pattern, which `check_email` keeps and `src/model.ts`
+/// repeats: a dot-atom, `@`, and a domain of letter-digit-hyphen labels with at least one dot. The
+/// schema says the most characters before the `@` in words: a pattern takes a lookahead for it,
+/// which the regular expressions of Go and others that read the schema lack.
 const EMAIL_PATTERN: &str = concat!(
-    r"^(?=.{1,64}@)[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*",
+    r"^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*",
     r"@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
 );
 
@@ -388,6 +389,10 @@ checked_string! {
     expecting: "an email address in lower case",
     check: check_email,
     schema: ObjectBuilder::new()
+        .description(Some(format!(
+            "An email address in lower case, such as ada@example.com, with at most \
+             {MAX_LOCAL_LENGTH} characters before the @."
+        )))
         .pattern(Some(EMAIL_PATTERN))
         .max_length(Some(MAX_EMAIL_LENGTH))
 }

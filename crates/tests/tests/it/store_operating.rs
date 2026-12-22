@@ -722,7 +722,7 @@ async fn the_deployment_guide_finds_exactly_the_emails_on_file_that_break_the_em
     let cases: Value =
         serde_json::from_str(include_str!("../../../../src/email-cases.json")).unwrap();
     let mut expected = Vec::new();
-    for (kind, breaks) in [("addresses", false), ("others", true)] {
+    for (kind, breaks) in [("addresses", false), ("longLocals", true), ("others", true)] {
         for email in cases[kind].as_array().unwrap() {
             let email = email.as_str().unwrap();
             // Postgres text can't hold U+0000, so no such email is on file.
