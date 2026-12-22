@@ -851,6 +851,7 @@ async fn does_what_each_tools_arguments_ask_of_the_organization() {
             },
             "status": status, "alerts": alerts,
             "window": null, "anchor": null, "limitMicrodollars": microdollars, "spend": [],
+            "splits": 0, "total": { "quantity": 0, "microdollars": 0, "unpriced": 0 },
         } })
     };
     let renamed = "Growth – monthly";

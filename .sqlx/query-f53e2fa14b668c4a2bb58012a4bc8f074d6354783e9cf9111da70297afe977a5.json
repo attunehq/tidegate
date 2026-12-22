@@ -1,0 +1,75 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH pruned AS (\n             DELETE FROM alert_firings\n             WHERE tenant_id = $1 AND budget_id = $2 AND window_start < $3\n           ), recorded AS MATERIALIZED (\n             SELECT kind, percent, split FROM alert_firings\n             WHERE tenant_id = $1 AND budget_id = $2 AND window_start = $4 AND limit_quantity = $5\n           ), open AS (\n             SELECT w.kind, w.percent, w.least, w.below\n             FROM unnest($7::text[], $8::integer[], $9::bigint[], $10::bigint[])\n               AS w (kind, percent, least, below)\n             JOIN budgets b\n               ON b.tenant_id = $1 AND b.id = $2 AND b.status = 'active'\n               AND b.limit_quantity = $5\n             JOIN budget_alerts a\n               ON a.tenant_id = $1 AND a.budget_id = $2 AND a.kind = w.kind\n               AND a.percent = w.percent\n             WHERE NOT EXISTS (\n               SELECT 1 FROM alert_firings r\n               WHERE r.tenant_id = $1 AND r.budget_id = $2 AND r.fired_at > $6 - $11::bigint\n             ) AND (\n               SELECT count(*) FROM recorded r WHERE r.kind = w.kind AND r.percent = w.percent\n             ) < $12\n           ), fired AS (\n             SELECT o.kind, o.percent, counted.splits, top.split, top.quantity\n             FROM open o\n             CROSS JOIN LATERAL (\n               SELECT count(*) AS splits FROM spend s\n               WHERE s.tenant_id = $1 AND s.budget_id = $2 AND s.window_start = $4\n                 AND s.quantity >= o.least AND (o.below IS NULL OR s.quantity < o.below)\n                 AND (o.kind, o.percent, s.split)\n                     NOT IN (SELECT r.kind, r.percent, r.split FROM recorded r)\n             ) counted\n             CROSS JOIN LATERAL (\n               SELECT s.split, s.quantity FROM spend s\n               WHERE s.tenant_id = $1 AND s.budget_id = $2 AND s.window_start = $4\n                 AND s.quantity >= o.least AND (o.below IS NULL OR s.quantity < o.below)\n                 AND (o.kind, o.percent, s.split)\n                     NOT IN (SELECT r.kind, r.percent, r.split FROM recorded r)\n               ORDER BY s.quantity DESC, s.split\n               LIMIT $12\n             ) top\n           ), inserted AS (\n             INSERT INTO alert_firings\n               (tenant_id, budget_id, kind, percent, window_start, split, limit_quantity,\n                fired_at)\n             SELECT $1, $2, f.kind, f.percent, $4, f.split, $5, $6 FROM fired f\n             ON CONFLICT DO NOTHING\n             RETURNING kind, percent, split\n           ), checked AS (\n             SELECT f.*, (f.kind, f.percent, f.split)\n                         IN (SELECT i.kind, i.percent, i.split FROM inserted i) AS inserted\n             FROM fired f\n           ), placed AS (\n             SELECT c.*, count(*) OVER (PARTITION BY c.kind, c.percent) AS recorded,\n                    row_number() OVER (PARTITION BY c.kind, c.percent\n                                       ORDER BY c.quantity DESC, c.split) AS place\n             FROM checked c WHERE c.inserted\n           )\n           SELECT kind AS \"kind!\", percent AS \"percent!\", splits AS \"splits!\",\n                  recorded AS \"recorded!\", split, quantity::text AS \"quantity!\"\n           FROM placed WHERE place <= $13",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "percent!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "splits!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "recorded!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "split",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "spend",
+            "name": "split"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "quantity!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "TextArray",
+        "Int4Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "f53e2fa14b668c4a2bb58012a4bc8f074d6354783e9cf9111da70297afe977a5"
+}

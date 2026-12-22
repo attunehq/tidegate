@@ -92,6 +92,14 @@ export function fullest(budget: BudgetState): SpendRow | undefined {
 }
 
 /**
+ * Whether `count`, of the values a budget's state shows, may be short of how many there are: every
+ * value shown is counted, and the state leaves out others that spent less (`splits`).
+ */
+export function mayBeMore(budget: BudgetState, count: number): boolean {
+  return count === budget.spend.length && count < budget.splits;
+}
+
+/**
  * Where a row of a budget's spend is headed in its window (`pace`). Only an active budget's spend
  * moves as it did, so a frozen or archived one has no pace.
  */
@@ -132,7 +140,9 @@ export const CONCERN_LEVEL: Readonly<Record<ConcernKind, Exclude<Level, "fine">>
 
 /**
  * What about `budget`, as of `now`, is worth a look or needs fixing (`Concern`), or null for
- * nothing. `splits` counts its values with a concern of that kind.
+ * nothing. `splits` counts its values with a concern of that kind, of those its state shows
+ * (`mayBeMore`): a value it leaves out has spent less than all of them, so it is never the most
+ * urgent.
  */
 export function concern(budget: BudgetState, now: number): Concern | null {
   if (budget.status === "archived") return null;

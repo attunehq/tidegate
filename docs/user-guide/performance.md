@@ -81,7 +81,8 @@ A [spend report](spend.md) adds up raw reservations, so it gets slower as your h
 the benchmark, 30-day reports for busy organizations (up to about 255,000 reservations a month)
 took 0.5–0.7 seconds each. Use spend
 reports for dashboards and periodic reporting, not on a per-request path. To check how much room a
-budget has left, read the budget's state instead, which takes under 2 ms.
+budget has left, read the budget's state instead, which takes under 2 ms. A split budget's state
+takes longer to read the more label values have spend in its window.
 
 A report can be up to 32 MiB. A larger one returns `422` (`SpendReportTooLarge`); see
 [Very large reports](spend.md#very-large-reports). Read the response as it arrives, without pausing.

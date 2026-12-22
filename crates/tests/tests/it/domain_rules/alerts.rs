@@ -8,8 +8,8 @@ use tidegate_domain::model::{
 };
 use tidegate_domain::num::{AlertPercent, Quantity};
 use tidegate_domain::rules::alerts::{
-    AddressOnFile, AlertMail, Fired, Firing, Member, Reason, Recipient, alert_letter,
-    allows_alerts, check, confirmation_letter, recipients, retry_after,
+    AddressOnFile, AlertMail, Fired, FiredAlert, Firing, FiringRange, Member, Reason, Recipient,
+    alert_letter, allows_alerts, check, confirmation_letter, firing_range, recipients, retry_after,
 };
 use tidegate_domain::rules::totals::Total;
 use tidegate_domain::site::Origin;
@@ -95,6 +95,44 @@ fn a_pace_alert_fires_once_a_tenth_of_the_window_projects_spend_to_its_percent()
     // Spend already at the threshold is the spent alert's to report, not the pace alert's.
     assert_eq!(check_at(DAY, 1000), None);
     assert_eq!(check_at(DAY, 0), None);
+}
+
+#[test]
+fn an_alerts_range_starts_at_the_least_spend_it_fires_for() {
+    let range = |alert, now, of| firing_range(alert, TEN_DAYS, now, limit(of));
+    // 33% of 1,000 is 330, and of 10 is 3.3, which only 4 whole units reach.
+    let spent_33 = |least| Some(FiringRange { least, below: None });
+    assert_eq!(range(spent(33), DAY, 1000), spent_33(330));
+    assert_eq!(range(spent(33), DAY, 10), spent_33(4));
+    assert_eq!(range(spent(100), DAY, 0), spent_33(1));
+    // Three days in, 300 is on pace for 1,000, and 1,000 has reached it.
+    assert_eq!(
+        range(pace(100), 3 * DAY, 1000),
+        Some(FiringRange {
+            least: 300,
+            below: Some(1000)
+        })
+    );
+    assert_eq!(range(pace(100), DAY - 1, 1000), None);
+    // The largest limit, percent, and window there are.
+    let century = Window {
+        start: 0,
+        end: 36_525 * DAY,
+    };
+    let most = Quantity::MAX;
+    assert_eq!(
+        firing_range(pace(1000), century, century.end - 1, most).map(|range| range.below),
+        Some(Some(i64::try_from(most.get()).unwrap() * 10))
+    );
+}
+
+/// `alert`, fired for `firings` and no more splits.
+fn fired_for(alert: Alert, firings: Vec<Firing>) -> FiredAlert {
+    FiredAlert {
+        alert,
+        splits: firings.len(),
+        firings,
+    }
 }
 
 fn email(address: &str) -> Email {
@@ -200,12 +238,14 @@ fn an_alert_mail_says_what_was_spent_of_the_limit_and_where_to_see_it() {
     );
     let organization = organization();
     let origin = origin();
-    let fired = [Firing {
-        alert: spent(100),
-        split: Split::empty(),
-        spent: Total::from(512_345_678_u64),
-        reaches_at: None,
-    }];
+    let fired = [fired_for(
+        spent(100),
+        vec![Firing {
+            split: Split::empty(),
+            spent: Total::from(512_345_678_u64),
+            reaches_at: None,
+        }],
+    )];
     let tenant = tenant();
     let mail = AlertMail {
         tenant: &tenant,
@@ -261,21 +301,30 @@ fn an_alert_mail_leads_with_spend_reached_and_lists_the_first_splits_with_their_
     let organization = organization();
     let origin = origin();
     let start = utc("2026-12-01T00:00:00Z");
-    // 22 teams on pace to reach the limit, the busiest first; and one past 80% of it.
-    let mut fired: Vec<Firing> = (0..22_u64)
-        .map(|team| Firing {
-            alert: pace(100),
-            split: split_of(&format!("t{team:02}")),
-            spent: Total::from(5_000 - team),
-            reaches_at: Some(start + 20 * DAY),
-        })
-        .collect();
-    fired.push(Firing {
-        alert: spent(80),
-        split: split_of("search"),
-        spent: Total::from(8_100_u64),
-        reaches_at: None,
-    });
+    // 4,000 teams on pace to reach the limit, of which the job answers the busiest 22; and one
+    // past 80% of it.
+    let on_pace = FiredAlert {
+        splits: 4_000,
+        ..fired_for(
+            pace(100),
+            (0..22_u64)
+                .map(|team| Firing {
+                    split: split_of(&format!("t{team:02}")),
+                    spent: Total::from(5_000 - team),
+                    reaches_at: Some(start + 20 * DAY),
+                })
+                .collect(),
+        )
+    };
+    let past = fired_for(
+        spent(80),
+        vec![Firing {
+            split: split_of("search"),
+            spent: Total::from(8_100_u64),
+            reaches_at: None,
+        }],
+    );
+    let fired = [on_pace, past];
     let tenant = tenant();
     let mail = AlertMail {
         tenant: &tenant,
@@ -303,7 +352,7 @@ fn an_alert_mail_leads_with_spend_reached_and_lists_the_first_splits_with_their_
     assert!(reached < on_pace, "{body}");
     assert!(body.contains("- team=t19: "), "{body}");
     assert!(!body.contains("- team=t20: "), "{body}");
-    assert!(body.contains("- and 2 more.\n"), "{body}");
+    assert!(body.contains("- and 3980 more.\n"), "{body}");
 }
 
 #[test]
@@ -315,12 +364,14 @@ fn a_pace_alert_alone_says_it_is_on_pace() {
     );
     let organization = organization();
     let origin = origin();
-    let fired = [Firing {
-        alert: pace(90),
-        split: Split::empty(),
-        spent: Total::from(30_u64),
-        reaches_at: Some(18 * HOUR),
-    }];
+    let fired = [fired_for(
+        pace(90),
+        vec![Firing {
+            split: Split::empty(),
+            spent: Total::from(30_u64),
+            reaches_at: Some(18 * HOUR),
+        }],
+    )];
     let tenant = tenant();
     let mail = AlertMail {
         tenant: &tenant,

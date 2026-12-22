@@ -26,12 +26,19 @@ let stop: (() => Promise<void>) | undefined;
 let browser: Browser | undefined;
 let origin = "";
 
+/** How long before a midnight UTC the tests wait for it, rather than start: longer than they take. */
+const RUN_MS = 5 * 60_000;
+
 beforeAll(async () => {
+  // The tests' daily budgets count spend by the UTC day, so what they reserve has to stay in the
+  // window they read.
+  const left = 86_400_000 - (Date.now() % 86_400_000);
+  if (left < RUN_MS) await setTimeout(left);
   const port = await freePort();
   origin = `http://127.0.0.1:${port}`;
   stop = await server(port);
   browser = await chromium.launch();
-}, 120_000);
+}, RUN_MS + 120_000);
 
 afterAll(async () => {
   await browser?.close();
@@ -993,6 +1000,108 @@ describe("the app", () => {
     await pick(page, page.getByLabel("Group by"), "Label member");
     await page.getByRole("columnheader", { name: "member" }).waitFor();
     expect(await main.getByRole("alert").count()).toBe(0);
+    await page.context().close();
+  });
+
+  it("shows the present window's values in a split budget left open, never the last window's", async () => {
+    const page = await signedIn("member");
+    const day = 86_400_000;
+    const today = Math.floor(Date.now() / day) * day;
+    // One budget, as the server would answer it: `held` of the `splits` that spent in the window
+    // that starts at `start`, each named for that window.
+    const state = (window: string, start: number, held: number, splits: number) => ({
+      status: "active",
+      alerts: [],
+      definition: {
+        id: "crowded",
+        name: "crowded",
+        meters: [meter],
+        unit: "units",
+        limit: 1_000_000,
+        app: null,
+        environment: null,
+        labels: {},
+        splitBy: ["member"],
+        window: { length: { _tag: "Duration", milliseconds: day }, anchor: today },
+      },
+      window: { start, end: start + day },
+      anchor: today,
+      limitMicrodollars: null,
+      spend: Array.from({ length: held }, (_, index) => ({
+        split: { member: `${window}-${index + 1}` },
+        quantity: splits - index,
+        microdollars: 0,
+        unpriced: splits - index,
+      })),
+      splits,
+      total: { quantity: splits, microdollars: 0, unpriced: splits },
+    });
+    let listed = state("first", today, 2, 1500);
+    let alone = async (route: Route) => route.fulfill({ json: state("first", today, 1000, 1500) });
+    await page.route(/\/tenants\/[^/]+\/budgets$/, (route) => route.fulfill({ json: [listed] }));
+    await page.route(/\/tenants\/[^/]+\/budgets\/crowded$/, (route) => alone(route));
+    // Someone comes back to the page after long enough that it reads the list again.
+    await page.clock.install();
+    const comeBack = async () => {
+      await page.clock.fastForward(60_000);
+      await page.evaluate("window.dispatchEvent(new Event('visibilitychange'))");
+    };
+    await page.reload();
+    const card = budgetCard(page, "crowded");
+    const values = card.getByRole("listitem");
+
+    await card.getByRole("button", { name: "1,500 members" }).click();
+    expect(await values.count()).toBe(2);
+    await card.getByRole("button", { name: "Show the top 1,000 of 1,500" }).click();
+    await card.getByText("500 more with less spend aren't shown.").waitFor();
+    expect(await values.count()).toBe(1000);
+
+    // The next window has few values, and the list holds them all.
+    listed = state("second", today + day, 5, 5);
+    await comeBack();
+    await card.getByRole("button", { name: "5 members" }).waitFor();
+    expect(await values.count()).toBe(5);
+    expect(await card.innerText()).toMatch(/second-1\b/);
+    expect(await card.innerText()).not.toMatch(/first-|shown/);
+
+    // The one after has more than the list holds: the list's own, until the rest are read.
+    const read = Promise.withResolvers<void>();
+    alone = async (route) => {
+      await read.promise;
+      await route.fulfill({ json: state("third", today + 2 * day, 1000, 1200) });
+    };
+    listed = state("third", today + 2 * day, 2, 1200);
+    await comeBack();
+    await card.getByText("Loading…").waitFor();
+    expect(await values.count()).toBe(2);
+    expect(await card.innerText()).toMatch(/third-1\b/);
+    read.resolve();
+    await card.getByText("200 more with less spend aren't shown.").waitFor();
+    expect(await values.count()).toBe(1000);
+
+    // Later in it, the list holds as many as one answer can, so it needs no other read, and the
+    // one before is out of date.
+    listed = state("third", today + 2 * day, 1000, 1201);
+    await comeBack();
+    await card.getByText("201 more with less spend aren't shown.").waitFor();
+    await page.context().close();
+  });
+
+  it("keeps each budget's name beside its spend in a narrow window and in its panel", async () => {
+    const page = await signedIn("member");
+    const card = budgetCard(page, "daily-summaries");
+    await card.getByRole("button", { name: "1 member" }).click();
+    const name = card.getByRole("button", { name: "daily-summaries", exact: true });
+    const width = async (locator: Locator) => (await locator.boundingBox())?.width ?? 0;
+    for (const size of [1280, 1100, 780]) {
+      await page.setViewportSize({ width: size, height: 720 });
+      expect(await width(name), `the name at ${size}px`).toBeGreaterThan(80);
+      expect(await width(card.getByText("alice")), `alice at ${size}px`).toBeGreaterThan(80);
+    }
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await name.click();
+    const panel = page.getByRole("dialog", { name: "daily-summaries" });
+    expect(await width(panel.getByText("alice"))).toBeGreaterThan(80);
     await page.context().close();
   });
 

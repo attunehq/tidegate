@@ -1,7 +1,17 @@
 import { Schema } from "effect";
 import { describe, expect, it } from "vitest";
 import { BudgetState } from "../../src/model.ts";
-import { budgetPace, concern, concerning, fill, fullest, level, pace, percent } from "./spend.ts";
+import {
+  budgetPace,
+  concern,
+  concerning,
+  fill,
+  fullest,
+  level,
+  mayBeMore,
+  pace,
+  percent,
+} from "./spend.ts";
 
 describe("level", () => {
   it("is worth a look from four fifths of the limit, and to fix from the limit itself", () => {
@@ -79,6 +89,7 @@ function budget(
   limit: number,
   spend: readonly (readonly [Readonly<Record<string, string>>, number])[],
   status = "active",
+  splits = spend.length,
 ): BudgetState {
   const splitBy = Object.keys(spend[0]?.[0] ?? {});
   return Schema.decodeUnknownSync(BudgetState)({
@@ -98,6 +109,12 @@ function budget(
     anchor: 0,
     limitMicrodollars: null,
     spend: spend.map(([split, quantity]) => ({ split, quantity, microdollars: 0, unpriced: 0 })),
+    splits,
+    total: {
+      quantity: spend.reduce((sum, [, quantity]) => sum + quantity, 0),
+      microdollars: 0,
+      unpriced: 0,
+    },
   });
 }
 
@@ -109,6 +126,19 @@ describe("fullest", () => {
     ]);
     expect(fullest(each)?.split).toEqual({ user: "bob" });
     expect(fullest(budget("unspent", 100, []))).toBeUndefined();
+  });
+});
+
+describe("mayBeMore", () => {
+  const shown = [
+    [{ user: "alice" }, 120],
+    [{ user: "bob" }, 97],
+  ] as const;
+
+  it("is so of a count of every value shown, where the state leaves out others", () => {
+    expect(mayBeMore(budget("each", 100, shown, "active", 5), 2)).toBe(true);
+    expect(mayBeMore(budget("each", 100, shown, "active", 5), 1)).toBe(false);
+    expect(mayBeMore(budget("each", 100, shown), 2)).toBe(false);
   });
 });
 

@@ -654,6 +654,19 @@ pub struct BudgetSpend {
     pub unpriced: u64,
 }
 
+/// Spend in a budget's current window, over all of its splits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+pub struct BudgetTotal {
+    /// What was spent, in the budget's unit, capped at 2^53 − 1.
+    pub quantity: u64,
+    /// What the priced part of `quantity` cost, each reservation at its meter's price then. A
+    /// budget in micro-dollars has no other part, so this is `quantity`. It is priced from the
+    /// total, so it can be a few micro-dollars from the sum of the splits', each rounded alone.
+    pub microdollars: u64,
+    /// The part of `quantity` reserved while its meter had no price: none, in micro-dollars.
+    pub unpriced: u64,
+}
+
 /// Whether a budget is in effect: active; frozen, refusing every reservation it counts, whatever
 /// its spend; or archived, out of effect, counting nothing, kept for its record. A budget's
 /// definition never changes; its status can, back and forth.
@@ -710,8 +723,16 @@ pub struct BudgetState {
     /// The limit in micro-dollars, capped at 2^53 − 1: a budget in micro-dollars' own, or a
     /// budget in units' cost at its meter's price now, or null if the meter has no price now.
     pub limit_microdollars: Option<u64>,
-    /// Spend in that window, for each split that has any.
+    /// Spend in that window, for the splits that spent the most: every split that has any, up to
+    /// 1,000 in one answer. A list takes each budget's highest, then each one's second, and so on,
+    /// so it leaves none out while they all fit, and always has each budget's highest. Compare
+    /// `splits` to see whether any are left out.
     pub spend: Vec<BudgetSpend>,
+    /// How many splits have spend in that window, with any `spend` leaves out. A budget that
+    /// does not split has at most one.
+    pub splits: u64,
+    /// The spend of all of those splits together. The limit applies to each split, not to this.
+    pub total: BudgetTotal,
 }
 
 /// A request to change a budget's limit (`PUT …/budgets/{id}/limit`).

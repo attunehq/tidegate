@@ -428,7 +428,7 @@ function servesTheApp() {
           window: { length: { _tag: "Duration", milliseconds: 24 * 60 * 60 * 1000 }, anchor: 0 },
         }),
       });
-      expect(defined.spend).toEqual([]);
+      expect(defined).toMatchObject({ spend: [], splits: 0 });
 
       // A spender key reserves and settles; a denial names the budget.
       const reserve = (id: string, tokens: number) =>
@@ -468,6 +468,10 @@ function servesTheApp() {
       expect(budget?.spend).toEqual([
         { split: {}, quantity: 800, microdollars: 2000, unpriced: 0 },
       ]);
+      expect(budget).toMatchObject({
+        splits: 1,
+        total: { quantity: 800, microdollars: 2000, unpriced: 0 },
+      });
       // The same spend, added up by app over any range: here, one period to an hour from now.
       expect(
         yield* member.tenant.spend({

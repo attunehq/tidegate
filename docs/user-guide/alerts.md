@@ -61,7 +61,9 @@ limit (which re-arms it). If multiple alerts for the same budget trigger during 
 For budgets [split by a label](budgets.md#splitting-by-a-label), each label value is checked
 independently against the full limit, just like reservations. If multiple values cross a
 threshold in the same check, one post lists the top 20 by spend along with a count of how many
-others crossed.
+others crossed. An alert goes quiet for the rest of the window once it has fired for 1,000 label
+values, so a budget split into many thousands doesn't keep posting. Reservations are still checked
+against the limit for every value.
 
 Pace alerts don't evaluate until 10% of the window has elapsed, preventing brief early spikes from
 producing wild projections. Once actual spend reaches a threshold, a pace alert at that percentage

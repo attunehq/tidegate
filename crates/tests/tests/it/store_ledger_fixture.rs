@@ -369,10 +369,23 @@ pub async fn wait_for_lock_waits(pool: &PgPool, sessions: i64) {
     panic!("fewer than {sessions} sessions waited on a lock within five seconds");
 }
 
-/// How many deadlocks Postgres broke in the test's database. Each session reports its count as
-/// it ends, so this closes `pools` and the database's own pool, waits until every session has
-/// ended, and only then reads the count: the test makes no call after it.
+/// How many deadlocks Postgres broke in the test's database, once its sessions have ended
+/// ([`observe_once_closed`]).
 pub async fn deadlocks_once_closed(database: &TestDatabase, pools: &[PgPool]) -> i64 {
+    let mut observer = observe_once_closed(database, pools).await;
+    let deadlocks: Option<i64> = sqlx::query_scalar(
+        "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()",
+    )
+    .fetch_one(&mut observer)
+    .await
+    .unwrap();
+    deadlocks.unwrap_or(0)
+}
+
+/// A session that reads the test database's statistics once they are all in. Each session reports
+/// its own as it ends, so this closes `pools` and the database's own pool, and waits until every
+/// session has ended: the test makes no call after it.
+pub async fn observe_once_closed(database: &TestDatabase, pools: &[PgPool]) -> PgConnection {
     for pool in pools {
         pool.close().await;
     }
@@ -387,14 +400,7 @@ pub async fn deadlocks_once_closed(database: &TestDatabase, pools: &[PgPool]) ->
         .await
         .unwrap();
         if others == 0 {
-            let deadlocks: Option<i64> = sqlx::query_scalar(
-                "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()",
-            )
-            .fetch_one(&mut observer)
-            .await
-            .unwrap();
-            observer.close().await.unwrap();
-            return deadlocks.unwrap_or(0);
+            return observer;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -457,6 +463,9 @@ pub async fn make_reservations(
     .await
     .unwrap();
 }
+
+/// Labels for [`make_reservations`]: a member of its own on each reservation, `m00001` on.
+pub const MEMBER_EACH: &str = "jsonb_build_object('member', 'm' || lpad(n::text, 5, '0'))";
 
 /// Labels for [`make_reservations`]: 16 long keys of its own on each reservation, the most one
 /// carries, which take [`LABEL_KEYS_BYTES`] of a spend report at least.

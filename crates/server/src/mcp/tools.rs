@@ -33,6 +33,7 @@ use tidegate_domain::model::{
     NewBudget, NewBudgetFields, Price, SpendFilter, SpendQuery, SpendRow, Window,
 };
 use tidegate_domain::num::{Quantity, SafeInt, Timestamp};
+use tidegate_domain::rules::budget::MAX_SPLITS;
 use tidegate_domain::rules::calendar::{Granularity, boundaries};
 use tidegate_domain::rules::spend::MCP_REPORT_BYTES;
 use tidegate_store::pool::lost_connection;
@@ -211,13 +212,13 @@ impl Tool {
                     json_schema::<RemovedPrice>(),
                 ),
                 Self::ListBudgets => (
-                    "Lists the organization's budgets, each with its definition, its current window, and the spend in that window for each split that has any, in the budget's unit, and in micro-dollars for a budget in units whose meter has a price.".into(),
+                    format!("Lists the organization's budgets, each with its definition, its current window, and the spend in that window, in the budget's unit, and in micro-dollars for a budget in units whose meter has a price. For a budget that splits, `spend` holds the splits that spent the most, `splits` counts every split that has any, and `total` adds them all up. The list leaves splits out only when all its budgets together have more than {MAX_SPLITS}, and then still has each budget's highest; when `splits` is more than `spend` has, use `get_budget` for up to {MAX_SPLITS} of one budget's.").into(),
                     Hints::Read,
                     no_arguments_schema(),
                     json_schema::<BudgetsResult>(),
                 ),
                 Self::GetBudget => (
-                    "Reads one budget: its definition, current window, and spend in that window.".into(),
+                    format!("Reads one budget: its definition, current window, and spend in that window. For a budget that splits, `spend` holds the splits that spent the most, at most {MAX_SPLITS}, `splits` counts every split that has any, and `total` adds them all up. For the spend of one it leaves out, use `spend_report` over the window, filtered to its label's value.").into(),
                     Hints::Read,
                     json_schema::<BudgetIdArguments>(),
                     json_schema::<BudgetResult>(),

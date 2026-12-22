@@ -439,10 +439,10 @@ the outbox every 5 seconds (DESIGN.md, "Alerts"). Check these steps in order:
    enabling email immediately evaluates and sends any alerts already crossed in the current window.
 2. **Did the alert fire?** Check [Budget alerts and who gets them](#budget-alerts-and-who-gets-them).
    Each alert fires once per window, split, and limit (re-arming on a new window or limit edit),
-   never fires on frozen, archived, or sub-daily budgets, and pace alerts wait until 10% of the
-   window has elapsed (staying silent once actual spend hits the target). Check logs for
-   `Budget alerts fired` (`fired`, `mails`) or errors (`Checking budget alerts failed` /
-   `Checking a budget's alerts failed`).
+   stops for the window once it has fired for 1,000 splits, never fires on frozen, archived, or
+   sub-daily budgets, and pace alerts wait until 10% of the window has elapsed (staying silent once
+   actual spend hits the target). Check logs for `Budget alerts fired` (`fired`, `mails`) or errors
+   (`Checking budget alerts failed` / `Checking a budget's alerts failed`).
 3. **Are there eligible recipients?** The same query shows recipients: a confirmed org alert
    address plus opted-in members who have signed in at least once. Users who have never signed in
    are never emailed. Admins default to on unless the org has a confirmed alert address; members

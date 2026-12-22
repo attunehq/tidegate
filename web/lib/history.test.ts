@@ -69,6 +69,8 @@ describe("budgetNames", () => {
       window: null,
       anchor: null,
       spend: [],
+      splits: 0,
+      total: { quantity: 0, microdollars: 0, unpriced: 0 },
       limitMicrodollars: null,
     });
 

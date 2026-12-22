@@ -28,6 +28,12 @@ const PACE_AFTER_TENTHS: i128 = 1;
 /// The most split values one mail lists for one alert; past it, the mail says how many more.
 pub const LISTED_SPLITS: usize = 20;
 
+/// How many splits of a budget one alert fires for in a window, at one limit, before it fires for
+/// no more there. A budget may split by a label with a value for every reservation, and each
+/// firing is a row kept until the next window ends. A mail that says a thousand of them reached
+/// the limit has said what a reader can use; the next thousand would only be more mail.
+pub const FIRED_SPLITS: i64 = 1_000;
+
 /// How long after a budget's alerts last fired its next may: a quarter of an hour. Alerts that
 /// fire meanwhile wait, and fire together after it, in one mail, so spend climbing through a
 /// budget's thresholds, or a split budget's splits crossing one after another, mails each
@@ -86,14 +92,62 @@ pub enum Fired {
     },
 }
 
-/// Whether `alert` fires for `spent` in `window`, of `limit`, at `now`. Exact: every product is
-/// in `u128`, where the largest (a total past 2^64, times a century's milliseconds, times 100)
-/// still fits, and saturates past it rather than wrapping.
+/// How much spend an alert fires for, in a budget's unit: from `least` up to, but not including,
+/// `below`. Above 2^63, no spend reaches it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FiringRange {
+    /// The least spend it fires for.
+    pub least: i64,
+    /// The least spend past that it no longer fires for, if any.
+    pub below: Option<i64>,
+}
+
+/// The spend `alert` fires for in `window`, of `limit`, at `now`, or `None` if it fires for none
+/// yet. The job finds a budget's splits to fire for by it, in SQL, so it is the one statement of
+/// the rule. Exact: every product is in `u128`, where the largest (a limit's 2^53, times 1,000
+/// percent, times a century's milliseconds) fits.
 ///
 /// - A spent alert fires once there is spend and `spent × 100 ≥ percent × limit`.
 /// - A pace alert fires once a tenth of the window has passed, while spend is still below the
 ///   threshold, if `spent × length ÷ elapsed` reaches it: spend at the same rate for the whole
-///   window would. It reaches the threshold around `start + threshold × elapsed ÷ spent`.
+///   window would.
+pub fn firing_range(
+    alert: Alert,
+    window: Window,
+    now: i64,
+    limit: Quantity,
+) -> Option<FiringRange> {
+    // The threshold, times 100: `percent × limit`. No spend at all fires nothing.
+    let threshold = u128::from(alert.percent.get()) * u128::from(limit.get());
+    let least = |spent: u128| i64::try_from(spent.max(1)).unwrap_or(i64::MAX);
+    let reached = least(threshold.div_ceil(100));
+    match alert.kind {
+        AlertKind::Spent => Some(FiringRange {
+            least: reached,
+            below: None,
+        }),
+        AlertKind::Pace => {
+            let (length, elapsed) = pace_of(window, now)?;
+            Some(FiringRange {
+                least: least((threshold * elapsed).div_ceil(length * 100)),
+                below: Some(reached),
+            })
+        }
+    }
+}
+
+/// How long `window` is, and how much of it has passed by `now`, once enough has for a pace
+/// alert ([`PACE_AFTER_TENTHS`]).
+fn pace_of(window: Window, now: i64) -> Option<(u128, u128)> {
+    let length = i128::from(window.end) - i128::from(window.start);
+    let elapsed = i128::from(now) - i128::from(window.start);
+    (elapsed > 0 && elapsed * 10 >= length * PACE_AFTER_TENTHS)
+        .then(|| (length.unsigned_abs(), elapsed.unsigned_abs()))
+}
+
+/// Whether `alert` fires for `spent` in `window`, of `limit`, at `now` ([`firing_range`]). At the
+/// window's pace so far, spend reaches a pace alert's threshold around
+/// `start + threshold × elapsed ÷ spent`.
 pub fn check(
     alert: Alert,
     window: Window,
@@ -101,28 +155,21 @@ pub fn check(
     spent: Total,
     limit: Quantity,
 ) -> Option<Fired> {
-    let spent = spent.as_u128();
-    if spent == 0 {
+    let range = firing_range(alert, window, now, limit)?;
+    let spent = spent.signed();
+    if spent < i128::from(range.least)
+        || range.below.is_some_and(|below| spent >= i128::from(below))
+    {
         return None;
     }
-    // The threshold, times 100: `percent × limit`.
-    let threshold = u128::from(alert.percent.get()).saturating_mul(u128::from(limit.get()));
-    let reached = spent.saturating_mul(100) >= threshold;
     match alert.kind {
-        AlertKind::Spent => reached.then_some(Fired::Spent),
+        AlertKind::Spent => Some(Fired::Spent),
         AlertKind::Pace => {
-            let length = i128::from(window.end) - i128::from(window.start);
-            let elapsed = i128::from(now) - i128::from(window.start);
-            if reached || elapsed <= 0 || elapsed * 10 < length * PACE_AFTER_TENTHS {
-                return None;
-            }
-            let (length, elapsed) = (length.unsigned_abs(), elapsed.unsigned_abs());
-            let projected = spent.saturating_mul(length).saturating_mul(100);
-            if projected < threshold.saturating_mul(elapsed) {
-                return None;
-            }
-            // Before the window's end, since the projection reached the threshold.
-            let after = threshold.saturating_mul(elapsed) / spent.saturating_mul(100);
+            let (_, elapsed) = pace_of(window, now)?;
+            let threshold = u128::from(alert.percent.get()) * u128::from(limit.get());
+            // Before the window's end, since the projection reached the threshold. `spent` is at
+            // least 1.
+            let after = threshold * elapsed / (spent.unsigned_abs() * 100);
             let reaches_at = i64::try_from(after)
                 .ok()
                 .and_then(|after| window.start.checked_add(after))
@@ -212,17 +259,26 @@ pub fn recipients(address: Option<&AddressOnFile>, members: &[Member]) -> Vec<Re
     recipients
 }
 
-/// One alert that fired for one split of a budget, as its mail lists it.
+/// One split of a budget that an alert fired for, as its mail lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Firing {
-    /// The alert.
-    pub alert: Alert,
     /// The split's values; empty for a budget that does not split.
     pub split: Split,
     /// The split's spend in the window, in the budget's unit.
     pub spent: Total,
     /// For a pace alert, when spend reaches its threshold at the pace so far.
     pub reaches_at: Option<i64>,
+}
+
+/// One alert that fired in one pass, with the splits it fired for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FiredAlert {
+    /// The alert.
+    pub alert: Alert,
+    /// How many splits it fired for.
+    pub splits: usize,
+    /// Those that spent the most, in any order: all of them, or at least [`LISTED_SPLITS`].
+    pub firings: Vec<Firing>,
 }
 
 /// A budget's alerts that fired in one pass, to mail together.
@@ -237,7 +293,7 @@ pub struct AlertMail<'a> {
     /// The window they fired in.
     pub window: Window,
     /// What fired, in any order.
-    pub fired: &'a [Firing],
+    pub fired: &'a [FiredAlert],
     /// Tidegate's public origin, for links.
     pub origin: &'a Origin,
 }
@@ -282,18 +338,18 @@ pub fn alert_letter(mail: &AlertMail<'_>, reason: Reason) -> Letter {
 
     // The body's lines, joined with newlines; an empty one is a blank line.
     let mut lines = vec![summary(mail)];
-    for (alert, firings) in &alerts {
+    for (each, firings) in &alerts {
         lines.push(String::new());
-        lines.push(format!("{}:", heading(*alert)));
+        lines.push(format!("{}:", heading(each.alert)));
         for firing in firings.iter().take(LISTED_SPLITS) {
             let split = (!firing.split.as_map().is_empty()).then(|| split(&firing.split));
             lines.push(format!(
                 "- {}",
-                item(mail, *alert, firing, split.as_deref())
+                item(mail, each.alert, firing, split.as_deref())
             ));
         }
-        if firings.len() > LISTED_SPLITS {
-            lines.push(format!("- and {} more.", firings.len() - LISTED_SPLITS));
+        if each.splits > LISTED_SPLITS {
+            lines.push(format!("- and {} more.", each.splits - LISTED_SPLITS));
         }
     }
     lines.push(String::new());
@@ -324,45 +380,39 @@ pub fn alert_letter(mail: &AlertMail<'_>, reason: Reason) -> Letter {
 
 /// What fired, by alert, most pressing first: spent alerts before pace ones, each kind from the
 /// highest percent down; each alert's firings by spend, highest first, then by split.
-pub(crate) fn by_alert(fired: &[Firing]) -> Vec<(Alert, Vec<&Firing>)> {
+pub(crate) fn by_alert(fired: &[FiredAlert]) -> Vec<(&FiredAlert, Vec<&Firing>)> {
     let mut alerts = fired
         .iter()
-        .map(|firing| firing.alert)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    alerts.sort_by(|a, b| a.kind.cmp(&b.kind).then(b.percent.cmp(&a.percent)));
-    alerts
-        .into_iter()
-        .map(|alert| {
-            let mut firings = fired
-                .iter()
-                .filter(|firing| firing.alert == alert)
-                .collect::<Vec<_>>();
+        .map(|fired| {
+            let mut firings = fired.firings.iter().collect::<Vec<_>>();
             firings.sort_by(|a, b| b.spent.cmp(&a.spent).then(a.split.cmp(&b.split)));
-            (alert, firings)
+            (fired, firings)
         })
-        .collect()
+        .collect::<Vec<_>>();
+    alerts.sort_by(|(a, _), (b, _)| {
+        a.alert
+            .kind
+            .cmp(&b.alert.kind)
+            .then(b.alert.percent.cmp(&a.alert.percent))
+    });
+    alerts
 }
 
 /// What the most pressing alert says, as a mail's subject and a post's first line name it, by
 /// the budget's name: `Search reached 100% of its limit`.
-pub(crate) fn headline(budget: &BudgetDefinition, alerts: &[(Alert, Vec<&Firing>)]) -> String {
-    match alerts.first() {
-        Some((
-            Alert {
-                kind: AlertKind::Spent,
-                percent,
-            },
-            _,
-        )) => format!("{} reached {percent}% of its limit", budget.name),
-        Some((
-            Alert {
-                kind: AlertKind::Pace,
-                percent,
-            },
-            _,
-        )) => format!(
+pub(crate) fn headline(
+    budget: &BudgetDefinition,
+    alerts: &[(&FiredAlert, Vec<&Firing>)],
+) -> String {
+    match alerts.first().map(|(fired, _)| fired.alert) {
+        Some(Alert {
+            kind: AlertKind::Spent,
+            percent,
+        }) => format!("{} reached {percent}% of its limit", budget.name),
+        Some(Alert {
+            kind: AlertKind::Pace,
+            percent,
+        }) => format!(
             "{} is on pace to reach {percent}% before it resets",
             budget.name
         ),

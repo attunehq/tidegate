@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH recorded AS MATERIALIZED (\n             SELECT kind, percent, split FROM alert_firings\n             WHERE tenant_id = $1 AND budget_id = $2 AND window_start = $3 AND limit_quantity = $4\n           )\n           SELECT CASE\n             WHEN EXISTS (\n               SELECT 1 FROM alert_firings\n               WHERE tenant_id = $1 AND budget_id = $2 AND fired_at > $5 - $6::bigint\n             ) THEN false\n             ELSE EXISTS (\n               SELECT 1\n               FROM unnest($7::text[], $8::integer[], $9::bigint[], $10::bigint[])\n                 AS a (kind, percent, least, below)\n               WHERE (\n                 SELECT count(*) FROM recorded r WHERE r.kind = a.kind AND r.percent = a.percent\n               ) < $11\n               AND EXISTS (\n                 SELECT 1 FROM spend s\n                 WHERE s.tenant_id = $1 AND s.budget_id = $2 AND s.window_start = $3\n                   AND s.quantity >= a.least AND (a.below IS NULL OR s.quantity < a.below)\n                   AND (a.kind, a.percent, s.split)\n                       NOT IN (SELECT r.kind, r.percent, r.split FROM recorded r)\n               )\n             )\n           END AS \"fires!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "fires!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "TextArray",
+        "Int4Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "0cf5657287754018be2f79f0df32da902c06ef5586d92980cfaeb3bbf3576177"
+}

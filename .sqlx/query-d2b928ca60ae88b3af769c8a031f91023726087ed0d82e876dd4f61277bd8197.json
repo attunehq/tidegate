@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH current AS (\n                 SELECT 1 FROM tenants WHERE id = $1 AND last_change = $2\n               ), caller AS (\n                 SELECT 1 FROM api_keys WHERE tenant_id = $1 AND hash = $3\n               ), anchored_ok AS (\n                 SELECT NOT EXISTS (\n                   SELECT 1 FROM budgets\n                   WHERE tenant_id = $1 AND id = ANY($4::text[]) AND first_charged_at IS NOT NULL\n                 ) AS ok\n               ), marks_ok AS (\n                 SELECT NOT EXISTS (\n                   SELECT 1\n                   FROM unnest($5::text[], $6::bigint[]) AS m (budget_id, due_marks)\n                   JOIN budgets b ON b.tenant_id = $1 AND b.id = m.budget_id\n                   WHERE b.due_marks <> m.due_marks\n                 ) AS ok\n               ), windows AS (\n                 SELECT w.*\n                 FROM current, caller, anchored_ok, marks_ok,\n                      unnest($7::text[], $8::bigint[]) WITH ORDINALITY\n                        AS w (budget_id, window_start, ord)\n                 WHERE anchored_ok.ok AND marks_ok.ok\n               ), shown AS (\n                 SELECT w.ord, top.split, top.quantity\n                 FROM windows w\n                 CROSS JOIN LATERAL (\n                   SELECT t.split, t.quantity,\n                          row_number() OVER (ORDER BY t.quantity DESC, t.split) AS place\n                   FROM (\n                     SELECT s.split, s.quantity FROM spend s\n                     WHERE s.tenant_id = $1 AND s.budget_id = w.budget_id\n                       AND s.window_start = w.window_start\n                     ORDER BY s.quantity DESC, s.split\n                     LIMIT $9\n                   ) t\n                 ) top\n                 ORDER BY top.place, w.ord\n                 LIMIT $9\n               ), spent AS (\n                 SELECT ord, json_agg(json_build_object(\n                          'split', split, 'quantity', quantity::text\n                        )) AS spent\n                 FROM shown GROUP BY ord\n               ), counted AS (\n                 SELECT w.ord, c.splits, c.total, coalesce(spent.spent, '[]') AS spent\n                 FROM windows w\n                 CROSS JOIN LATERAL (\n                   SELECT count(*) AS splits, coalesce(sum(s.quantity), 0)::text AS total\n                   FROM spend s\n                   WHERE s.tenant_id = $1 AND s.budget_id = w.budget_id\n                     AND s.window_start = w.window_start\n                 ) c\n                 LEFT JOIN spent ON spent.ord = w.ord\n               )\n               SELECT EXISTS (SELECT 1 FROM current) AS \"current!\",\n                      EXISTS (SELECT 1 FROM caller) AS \"caller!\",\n                      (SELECT ok FROM anchored_ok) AS \"anchored_ok!\",\n                      (SELECT ok FROM marks_ok) AS \"marks_ok!\",\n                      coalesce((SELECT json_agg(json_build_object(\n                        'window', ord, 'splits', splits, 'total', total, 'spent', spent\n                      )) FROM counted), '[]') AS \"windows!: Json<Vec<FastWindowRow>>\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "current!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "caller!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "anchored_ok!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "marks_ok!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "windows!: Json<Vec<FastWindowRow>>",
+        "type_info": "Json",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "Int8Array",
+        "TextArray",
+        "Int8Array",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "d2b928ca60ae88b3af769c8a031f91023726087ed0d82e876dd4f61277bd8197"
+}

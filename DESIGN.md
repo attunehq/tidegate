@@ -638,11 +638,15 @@ Reconciliation scans each window in O(N) time using keyset pagination (2,000 lin
 ~2 seconds for 300,000 lines compared to ~45 seconds when joined in one query). Budgets with
 `backfill_allowed = true` paginate `reservations_by_time` and fetch lines/charges by key in a
 separate query; other budgets paginate their own charges via `charges_by_spend`. Queries avoid
-optional `$n IS NULL OR ...` predicates so Postgres always uses an index seek. Once a pass scans the
-entire window without skipping any lines, it clears `backfill_allowed` (safe because the creation
-fence guaranteed all prior reservations committed first). Exceptions: passes during the last minute
-of a window leave `backfill_allowed` enabled for clock skew, and dollar budgets that skip
-pre-first-price lines keep it enabled until a price covers them.
+optional `$n IS NULL OR ...` predicates so Postgres always uses an index seek. A page's queries find
+each charge by its line's key and carry the page's rows from one step to the next. A new budget's
+statistics say that it has almost no charges and the planner guesses that a page is a few rows, so
+queries written any other way read all of the budget's charges, or join the page to itself row by
+row, on every page. Counting 500,000 existing lines into a new budget takes about 20 seconds. Once a
+pass scans the entire window without skipping any lines, it clears `backfill_allowed` (safe because
+the creation fence guaranteed all prior reservations committed first). Exceptions: passes during the
+last minute of a window leave `backfill_allowed` enabled for clock skew, and dollar budgets that
+skip pre-first-price lines keep it enabled until a price covers them.
 
 Reconciliation claims only budgets that need work. Mutations that require reconciliation set
 `reconcile_due = true`, increment `due_marks`, and set `due_at` to 10 seconds ahead (giving
@@ -708,6 +712,26 @@ Additional storage safeguards and hot-path optimizations:
   distinct `labels` objects in the same pass made one group per reservation for a label unique to
   each (docs/benchmarks.md). With the caller found, the prices read, and the commit, a report
   takes 5 statements.
+- A budget's state holds the splits that spent the most, not all of them: up to 1,000 in one answer
+  (`MAX_SPLITS` in `crates/domain/src/rules/budget.rs`). A budget can split by a label with many
+  values, and its state would otherwise grow with its window. `splits` and `total` cover every
+  split, so no count or sum is short because of the limit.
+  - A list ranks each budget's splits by spend and takes the first 1,000 over all of its budgets by
+    rank: each budget's highest, then each one's second, and so on. So a list that fits is complete,
+    however unevenly its budgets split. One that doesn't fit is shared equally among the budgets
+    with more to show. Dividing the 1,000 by the number of budgets instead would cut a budget short
+    while others left their shares unused. A list of more than 1,000 budgets still has each one's
+    highest split, since that split is how near the budget is to refusing something.
+  - Postgres reads all of the window's `spend` rows to count them, add them up, and keep the highest
+    (`spend_in` in `crates/store/src/ledger/budgets.rs`), and sends only those. That takes 90 to
+    150 ms for 500,000 splits, and about a millisecond for a list of 98 budgets with 4 splits each.
+  - No index orders `spend` by quantity. Every reservation changes the quantity, so such an index
+    would stop Postgres from updating those rows in place. Measured on the write that reservations
+    use, it cost 8% of the throughput and 74% more write-ahead log for each update, and the read
+    would still have to count and add up the whole window.
+  - A window whose price changes inside it, or whose price has tiers, is priced from its charges.
+    Those of the splits left out are added up together in Postgres, not split by split in the
+    server.
 - A spend report's rows and label keys are read from Postgres one at a time and counted as they
   arrive. A report may take 32 MiB (`MAX_REPORT_BYTES` in `crates/domain/src/rules/spend.rs`),
   counting the JSON it is sent as plus a fixed amount for each group value and label key. The caller
@@ -1172,10 +1196,13 @@ Endpoints under `/tenants/{organization id}`:
   identical definition match the active budget with that name, while differing definitions return
   `409 BudgetNameTaken`); omitting `name` defaults it to `id`. Renaming logs `BudgetRenamed` only
   when the name actually changes; active case-insensitive name collisions (on rename or unarchive)
-  return `409 BudgetNameTaken`. Budget responses include per-split spend in the budget's unit,
-  priced dollar cost, unpriced unit count, `limit_microdollars`, and the effective window anchor.
-  Dollar budgets require current prices on all meters (`422` otherwise). Budget `app` (default null,
-  `422` for unknown apps) and `environment` (default null, any valid name accepted) narrow scope.
+  return `409 BudgetNameTaken`. Budget responses include the spend of the highest-spending splits
+  in the budget's unit, with its priced dollar cost and unpriced unit count; how many splits have
+  spend (`splits`) and the same three amounts for all of them together (`total`);
+  `limit_microdollars`; and the effective window anchor. `spend` holds up to 1,000 splits in one
+  answer (see [Concurrency](#concurrency)). Dollar budgets require current prices on all meters
+  (`422` otherwise). Budget `app` (default null, `422` for unknown apps) and `environment` (default
+  null, any valid name accepted) narrow scope.
 
 - **Alerts & Slack:** `PUT /budgets/{id}/alerts` updates a budget's alert list (logged only on
   change; returns `422 AlertsNeedDailyWindows` for windows under 1 day). `GET/PUT /alert-preference`
@@ -1295,9 +1322,10 @@ alert email addresses, personal alert preferences, Slack channels, and GitHub Ap
 intentionally omitted so agents cannot alter who can sign in or where alerts go. Reserving and
 settling are also omitted because people don't reserve spend. `spend_report` simplifies the HTTP
 endpoint for LLMs by taking a time range and UTC granularity (`whole`, `days`, `weeks` starting
-Monday, or `months`) instead of raw boundary arrays, capping periods cleanly before allocating. All
-roles see all tools with MCP read/destructive/idempotent hints; unauthorized calls return a tool
-error.
+Monday, or `months`) instead of raw boundary arrays, capping periods cleanly before allocating.
+`list_budgets` and `get_budget` return budgets as the API does, and their descriptions say when a
+budget has more splits than the answer shows and how to read one that is left out. All roles see all
+tools with MCP read/destructive/idempotent hints; unauthorized calls return a tool error.
 
 Transport validation (`crates/server/src/mcp/transport.rs`) runs in strict order: reject any request
 carrying an `Origin` header (browser protection), require JSON content-type and a single JSON-RPC
@@ -1350,8 +1378,14 @@ URIs so external fetchers resolve them reliably.
   and 5%). Clicking any budget opens a slide-over detail panel persisted in `?budget=` (using
   browser history so Back closes the panel cleanly), displaying window dates, meters and current
   prices, scope, parent/sub-budgets, competing sub-budget warnings, alerts, notes, and actions.
-  Alert deep links (`/budgets?organization={tenant}#budget-{id}`) switch to the target organization,
-  scroll to and highlight the budget, and clean up the query parameter.
+  A split budget's row shows how many values it has, and opens to the eight that spent the most.
+  Showing the rest reads that budget alone if the list held fewer of its splits than one answer
+  can, then states how many are still left out. That read is kept by window, and used only while the
+  list still leaves some of its splits out, so a new window never shows the last one's values. The
+  values left out never spent more than the ones shown, so a count of values that need attention can
+  fall short only when it includes every value shown, and then has a plus sign (`mayBeMore` in
+  `web/lib/spend.ts`). Alert deep links (`/budgets?organization={tenant}#budget-{id}`) switch to the
+  target organization, scroll to and highlight the budget, and clean up the query parameter.
 
   Admins can create, rename, edit limits, freeze/unfreeze, archive/restore, configure alerts (up to
   10 for daily-or-longer windows), and duplicate budgets. **Create budget** offers agent setup
@@ -1477,20 +1511,24 @@ Budget alerts notify teams when spend approaches a limit before reservations are
 to email (see [Model](#model)) and connected Slack channels (see [Slack](#slack)).
 
 - **Evaluation job:** Every replica checks budget alerts once a minute (`alerts_task` in
-  `crates/server/src/mail.rs`, `check_alerts` in `crates/store/src/ledger/alerts.rs`). Two queries
-  load all active budgets with alerts (excluding purged orgs, frozen/archived budgets, and windows
-  under 1 day) and their current-window per-split spend. `check`
-  (`crates/domain/src/rules/alerts.rs`) evaluates thresholds using exact `u128` arithmetic. Pace
-  alerts wait until 10% of the window has elapsed (preventing noisy early-window projections) and
-  suppress themselves once actual spend reaches the same percentage (covered by the `spent` alert).
-  For each budget with firing alerts, a short transaction prunes firings older than the previous
-  window (retaining the prior window for replica clock skew), inserts new `alert_firings` rows
-  (re-verifying the budget is still active at the same limit with the alert still configured),
+  `crates/server/src/mail.rs`, `check_alerts` in `crates/store/src/ledger/alerts.rs`). One query
+  loads all active budgets with alerts (excluding purged orgs, frozen/archived budgets, and windows
+  under 1 day). `firing_range` (`crates/domain/src/rules/alerts.rs`) works out, using exact `u128`
+  arithmetic, the range of spend each alert fires for, and one read per budget asks Postgres whether
+  any split is in it that hasn't already fired. A budget's splits are never loaded into the server.
+  Pace alerts wait until 10% of the window has elapsed (preventing noisy early-window projections)
+  and suppress themselves once actual spend reaches the same percentage (covered by the `spent`
+  alert). For each budget with firing alerts, a short transaction prunes firings older than the
+  previous window (retaining the prior window for replica clock skew), inserts new `alert_firings`
+  rows (re-verifying the budget is still active at the same limit with the alert still configured),
   resolves recipients, and queues one email per recipient listing newly fired alerts (most urgent in
   the subject: `spent` before `pace`, highest percentage first, listing up to 20 splits plus a count
-  of remaining splits). Including `limit` in the firing primary key automatically re-arms alerts
-  when an admin raises a budget limit. Replicas run without leader election: the unique key ensures
-  only one replica wins each firing and queues notifications.
+  of remaining splits). Each record inserts up to 1,000 of an alert's splits, highest spend first,
+  and an alert that has fired for that many (`FIRED_SPLITS`) fires for no more in that window at
+  that limit, so a label with a value for every reservation doesn't add a firing for each. Including
+  `limit` in the firing primary key automatically re-arms alerts when an admin raises a budget
+  limit. Replicas run without leader election: the unique key ensures only one replica wins each
+  firing and queues notifications.
 - **Email recipients:** The confirmed organization alert address plus every opted-in member who has
   signed in (deduplicated). Admins default to opted in when no confirmed organization alert address
   is set; non-admin members default to opted out. Users who have never signed in never receive alert
@@ -2000,9 +2038,10 @@ built over the shared API contract in `src/`.
   holds a slot, connection, or transaction while it waits on another service; `Outside` is the only
   way to make such a call. Request bodies are bounded in size, time, and total memory before any
   work is done for them, and a full memory never refuses a small body such as a reservation's. A
-  spend report is bounded in size as it is read from Postgres. Responses over 64 KiB, and all of
-  them over HTTP/2, share a fixed amount of memory while they wait to be read. When it is full,
-  responses whose client has stopped taking them go first.
+  spend report is bounded in size as it is read from Postgres, and a budget's state holds a bounded
+  number of splits however many it has. Responses over 64 KiB, and all of them over HTTP/2, share a
+  fixed amount of memory while they wait to be read. When it is full, responses whose client has
+  stopped taking them go first.
 - **Bounded registration:** Anyone may register an agent, so registrations are bounded in size,
   rate, and number, and each member's grants and codes in number. The task that deletes
   registrations never deletes one that has a code or a grant, and deletes one that has had neither
