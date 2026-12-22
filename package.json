@@ -38,7 +38,7 @@
   "devDependencies": {
     "@babel/core": "7.29.21",
     "@effect/vitest": "4.2.1",
-    "@rolldown/plugin-babel": "0.2.4",
+    "@rolldown/plugin-babel": "0.3.2",
     "@tailwindcss/vite": "4.3.5",
     "@types/node": "26.6.12",
     "@types/pg": "8.23.1",
