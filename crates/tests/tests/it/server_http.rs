@@ -3,6 +3,7 @@
 //! body is refused first, which is what is under test.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::response::IntoResponse;
@@ -154,6 +155,38 @@ async fn a_bad_query_parameter_is_400_naming_it() {
         refused("?after=1").await,
         "query.after: unknown field `after`, expected `before`"
     );
+}
+
+/// How long the server takes to refuse a query string of `bytes` bytes, all of distinct names:
+/// the least of several, so that another process taking the processor doesn't count.
+async fn refusing_a_query_of(bytes: usize) -> Duration {
+    let query: Vec<_> = (0..bytes / 5).map(|n| format!("{n:04x}")).collect();
+    let uri = format!("/tenants/org_a/history?{}", query.join("&"));
+    let (app, _) = app();
+    let authorization = format!("Bearer {SOME_KEY}");
+    let headers = [("authorization", authorization.as_str())];
+    let mut least = Duration::MAX;
+    for _ in 0..5 {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test measures how long the answer took"
+        )]
+        let started = Instant::now();
+        let answer = send(&app, "GET", &uri, &headers, "").await;
+        least = least.min(started.elapsed());
+        answer.envelope(400, "BadRequest");
+    }
+    least
+}
+
+#[tokio::test]
+async fn a_query_of_many_names_takes_time_in_proportion_to_its_length() {
+    let (short, long) = (
+        refusing_a_query_of(6_000).await,
+        refusing_a_query_of(60_000).await,
+    );
+    // Ten times as long. Comparing every name with every other would take a hundred times as long.
+    assert!(long < 35 * short, "{short:?} to {long:?}");
 }
 
 #[tokio::test]

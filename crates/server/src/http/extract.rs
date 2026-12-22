@@ -15,6 +15,7 @@
 //! with another type) is 415, since it may be well formed but undeclared.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use axum::RequestPartsExt;
 use axum::body::Bytes;
@@ -177,14 +178,14 @@ impl<T: DeserializeOwned + Send> FromRequestParts<AppState> for QueryParams<T> {
 /// `T` from a query string, refusing a parameter given more than once.
 fn decode_query<T: DeserializeOwned>(query: &str) -> Result<T, Rejection> {
     let pairs = url::form_urlencoded::parse(query.as_bytes());
-    let mut seen = Vec::new();
+    let mut seen = HashSet::new();
     for (name, _) in pairs {
         if seen.contains(&name) {
             return Err(ApiError::BadRequest(BadRequest::new(format!(
                 "query.{name}: given more than once"
             ))));
         }
-        seen.push(name);
+        seen.insert(name);
     }
     decode_strings("query", pairs)
 }
