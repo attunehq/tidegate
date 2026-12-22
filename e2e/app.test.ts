@@ -208,6 +208,9 @@ async function chooseOnStandIn(page: Page, who: Who) {
 async function signedIn(who: Who, path = "/budgets"): Promise<Page> {
   if (browser === undefined) throw new Error("the browser is not ready");
   const page = await (await browser.newContext()).newPage();
+  // The app takes the time from the browser, and says a budget is on pace to run out when enough of
+  // its window is left. An hour before the day ends, UTC, none here is, whenever the tests run.
+  await page.clock.setFixedTime(new Date().setUTCHours(23, 0, 0, 0));
   await page.goto(`${origin}${path}`);
   await continueWith(page, "Google");
   await chooseOnStandIn(page, who);
