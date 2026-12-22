@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH windows AS (\n                 SELECT * FROM unnest($2::text[], $3::bigint[]) WITH ORDINALITY\n                   AS w (budget_id, window_start, ord)\n               ), shown AS (\n                 SELECT w.ord, top.split, top.quantity\n                 FROM windows w\n                 CROSS JOIN LATERAL (\n                   SELECT t.split, t.quantity,\n                          row_number() OVER (ORDER BY t.quantity DESC, t.split) AS place\n                   FROM (\n                     SELECT s.split, s.quantity FROM spend s\n                     WHERE s.tenant_id = $1 AND s.budget_id = w.budget_id\n                       AND s.window_start = w.window_start\n                     ORDER BY s.quantity DESC, s.split\n                     LIMIT $4\n                   ) t\n                 ) top\n                 ORDER BY top.place, w.ord\n                 LIMIT $4\n               ), spent AS (\n                 SELECT ord, json_agg(json_build_object(\n                          'split', split, 'quantity', quantity::text\n                        )) AS spent\n                 FROM shown GROUP BY ord\n               )\n               SELECT w.ord AS \"window!\", counted.splits AS \"splits!\", counted.total AS \"total!\",\n                      coalesce(spent.spent, '[]') AS \"spent!: Json<Vec<SpentRow>>\"\n               FROM windows w\n               CROSS JOIN LATERAL (\n                 SELECT count(*) AS splits, coalesce(sum(s.quantity), 0)::text AS total\n                 FROM spend s\n                 WHERE s.tenant_id = $1 AND s.budget_id = w.budget_id\n                   AND s.window_start = w.window_start\n               ) counted\n               LEFT JOIN spent ON spent.ord = w.ord",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "window!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "splits!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "total!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "spent!: Json<Vec<SpentRow>>",
+        "type_info": "Json",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "Int8Array",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "e434dbc3038979bdb1d997786b1642a818d8419ada0c7b68899f4987f996966e"
+}

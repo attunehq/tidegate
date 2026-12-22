@@ -762,6 +762,12 @@ export type SlackChannel = typeof SlackChannel.Type;
 export const SlackInstallStart = Schema.Struct({ url: Schema.String });
 export type SlackInstallStart = typeof SlackInstallStart.Type;
 
+/**
+ * The most splits one answer holds the spend of, over all of its budgets. One with more budgets
+ * than this holds each one's highest.
+ */
+export const MAX_SPLITS = 1_000;
+
 export const BudgetState = Schema.Struct({
   /** The definition, with the budget's current limit. */
   definition: BudgetDefinition,
@@ -780,7 +786,12 @@ export const BudgetState = Schema.Struct({
    * meter's price now, or null if the meter has no price now.
    */
   limitMicrodollars: Schema.NullOr(Schema.Number),
-  /** Spend in that window, for each split that has any. */
+  /**
+   * Spend in that window, for the splits that spent the most: every split that has any, up to
+   * `MAX_SPLITS` in one answer. A list takes each budget's highest, then each one's second, and so
+   * on, so it leaves none out while they all fit, and always has each budget's highest. Compare
+   * `splits` to see whether any are left out.
+   */
   spend: Schema.Array(
     Schema.Struct({
       split: Split,
@@ -795,6 +806,24 @@ export const BudgetState = Schema.Struct({
       unpriced: Schema.Number,
     }),
   ),
+  /**
+   * How many splits have spend in that window, with any `spend` leaves out. A budget that does not
+   * split has at most one.
+   */
+  splits: Schema.Number,
+  /** The spend of all of those splits together. The limit applies to each split, not to this. */
+  total: Schema.Struct({
+    /** In the budget's unit. */
+    quantity: Schema.Number,
+    /**
+     * What the priced part of `quantity` cost, each reservation at its meter's price then. It is
+     * priced from the total, so it can be a few micro-dollars from the sum of the splits', each
+     * rounded alone.
+     */
+    microdollars: Schema.Number,
+    /** The part of `quantity` reserved while its meter had no price: none, in micro-dollars. */
+    unpriced: Schema.Number,
+  }),
 });
 export type BudgetState = typeof BudgetState.Type;
 

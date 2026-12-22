@@ -108,6 +108,20 @@ distinct value. For example, splitting by `member` gives every user their own se
 at the full limit. Any reservation missing a required split label is ignored by that budget, so
 make sure your services always include it.
 
+A budget can split into any number of values, and Tidegate enforces the limit for every one of them.
+The Budgets page, the API, and [agents](agents.md) show the values that spent the most in the
+current window, up to 1,000 at a time:
+
+- Reading one budget returns its top 1,000 values.
+- Listing budgets returns up to 1,000 values across all of them. If every budget's values fit, the
+  list has them all. If not, each budget gets an equal share, and a budget with fewer values leaves
+  the rest of its share to the others. A budget's top value is always included.
+
+In an API response, `spend` holds the values shown, `splits` counts every value with spend, and
+`total` adds up the spend of all of them. If `splits` is larger than the number of entries in
+`spend`, some values were left out, so use `total` instead of adding up `spend`. To look up a value
+that isn't shown, filter a [spend report](spend.md) to it.
+
 ## Budgets within budgets
 
 The Budgets page organizes budgets by vendor and then by the meters they cover, rendering each
@@ -202,8 +216,9 @@ flagged:
 - At 80% or more of its limit
 
 For split budgets, this section highlights whichever label value (such as a specific customer) is
-furthest along. Click any entry to open its detail panel. When everything is healthy, the section
-stays hidden.
+furthest along, and counts the others that share its status. A count followed by a plus sign, such
+as "and 499+ more", means at least that many do. Click any entry to open its detail panel. When
+everything is healthy, the section stays hidden.
 
 Each vendor's budgets are grouped under a collapsible vendor row (collapsed by default unless you
 only have one vendor). The row summarizes how many budgets exist for that vendor, how many need

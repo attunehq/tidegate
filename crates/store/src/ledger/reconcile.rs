@@ -671,12 +671,18 @@ impl Ledger<'_> {
             .iter()
             .map(MeterId::as_str)
             .collect::<Vec<_>>();
+        // `OFFSET 0` keeps the budget's id out of the lookup, so each line's charges can only be
+        // found by the line. Given the id, the planner, whose statistics say a new budget has
+        // next to no charges, reads all of the budget's into every page instead.
         let lines = sqlx::query!(
             r#"SELECT l.reservation_id, l.meter_id, l.estimate, l.actual, c.amount AS "seen?"
                FROM reservation_lines l
-               LEFT JOIN charges c
-                 ON c.tenant_id = l.tenant_id AND c.reservation_id = l.reservation_id
-                 AND c.meter_id = l.meter_id AND c.budget_id = $2
+               LEFT JOIN LATERAL (
+                 SELECT ch.budget_id, ch.amount FROM charges ch
+                 WHERE ch.tenant_id = l.tenant_id AND ch.reservation_id = l.reservation_id
+                   AND ch.meter_id = l.meter_id
+                 OFFSET 0
+               ) c ON c.budget_id = $2
                WHERE l.tenant_id = $1 AND l.reservation_id = ANY($3::text[])"#,
             self.tenant.as_str(),
             budget.definition.id.as_str(),
@@ -843,6 +849,12 @@ impl Ledger<'_> {
     /// a reservation the retention purge deleted since, even one whose id a new reservation has
     /// taken, gets nothing, and the purge can't delete one while this writes to it. Answers how
     /// many it added and corrected.
+    ///
+    /// `kept` carries the whole page forward, and a charge is found by the tenant and budget it
+    /// carries rather than by the parameters, so that every row is found by its key. The planner
+    /// guesses that a page is a few rows and a new budget has next to no charges; given either to
+    /// act on, it joins the page to itself row by row, or reads all of the budget's charges for
+    /// each page, and a pass takes time in proportion to the square of its lines.
     async fn write_page(
         &mut self,
         budget: &BudgetId,
@@ -851,15 +863,18 @@ impl Ledger<'_> {
     ) -> Result<(u64, u64), LedgerError> {
         let row = sqlx::query!(
             r#"WITH want AS (
-                 SELECT reservation_id, meter_id, split, seen, amount::numeric AS amount,
-                        reserved_at
+                 SELECT $1::text AS tenant_id, $2::text AS budget_id, reservation_id, meter_id,
+                        split, seen, amount::numeric AS amount, reserved_at
                  FROM unnest($4::text[], $5::text[], $6::text[], $7::bigint[], $8::text[],
                              $9::bigint[])
                    AS w (reservation_id, meter_id, split, seen, amount, reserved_at)
                ), kept AS (
-                 SELECT r.id FROM reservations r
-                 WHERE r.tenant_id = $1
-                   AND (r.id, r.reserved_at) IN (SELECT reservation_id, reserved_at FROM want)
+                 SELECT w.tenant_id, w.budget_id, w.reservation_id, w.meter_id, w.split, w.seen,
+                        w.amount
+                 FROM want w
+                 JOIN reservations r
+                   ON r.tenant_id = $1 AND r.id = w.reservation_id
+                   AND r.reserved_at = w.reserved_at
                  ORDER BY r.reserved_at, r.id
                  FOR KEY SHARE OF r
                ), allowed AS (
@@ -868,24 +883,25 @@ impl Ledger<'_> {
                ), added AS (
                  INSERT INTO charges
                    (tenant_id, reservation_id, meter_id, budget_id, window_start, split, amount)
-                 SELECT $1, w.reservation_id, w.meter_id, $2, $3, w.split::jsonb,
-                        w.amount::bigint
-                 FROM want w JOIN kept k ON k.id = w.reservation_id, allowed
-                 WHERE w.seen IS NULL
+                 SELECT $1, k.reservation_id, k.meter_id, $2, $3, k.split::jsonb,
+                        k.amount::bigint
+                 FROM kept k, allowed
+                 WHERE k.seen IS NULL
                  ON CONFLICT (tenant_id, reservation_id, meter_id, budget_id) DO NOTHING
                  RETURNING window_start, split, amount::numeric AS change
                ), stale AS (
-                 SELECT c.reservation_id, c.meter_id, c.window_start, c.split, w.amount,
-                        w.amount - w.seen AS change
-                 FROM charges c
-                 JOIN want w ON w.reservation_id = c.reservation_id AND w.meter_id = c.meter_id
-                 JOIN kept k ON k.id = c.reservation_id
-                 WHERE c.tenant_id = $1 AND c.budget_id = $2 AND c.amount = w.seen
+                 SELECT c.tenant_id, c.budget_id, c.reservation_id, c.meter_id, c.window_start,
+                        c.split, k.amount, k.amount - k.seen AS change
+                 FROM kept k
+                 JOIN charges c
+                   ON c.tenant_id = k.tenant_id AND c.budget_id = k.budget_id
+                   AND c.reservation_id = k.reservation_id AND c.meter_id = k.meter_id
+                   AND c.amount = k.seen
                  ORDER BY c.reservation_id, c.meter_id
                  FOR UPDATE OF c SKIP LOCKED
                ), corrected AS (
                  UPDATE charges c SET amount = st.amount::bigint FROM stale st
-                 WHERE c.tenant_id = $1 AND c.budget_id = $2
+                 WHERE c.tenant_id = st.tenant_id AND c.budget_id = st.budget_id
                    AND c.reservation_id = st.reservation_id AND c.meter_id = st.meter_id
                  RETURNING st.window_start, st.split, st.change
                ), posted AS (

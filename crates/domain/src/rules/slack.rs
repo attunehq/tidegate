@@ -64,18 +64,18 @@ pub fn alert_post(mail: &AlertMail<'_>, alerts: &ChannelAlerts) -> Value {
         format!("*{}*", link(&budget_url, &headline(budget, &fired))),
         escape(&summary(mail)),
     ];
-    for (alert, firings) in &fired {
+    for (each, firings) in &fired {
         lines.push(String::new());
-        lines.push(format!("*{}:*", heading(*alert)));
+        lines.push(format!("*{}:*", heading(each.alert)));
         for firing in firings.iter().take(POSTED_SPLITS) {
             let split = (!firing.split.as_map().is_empty()).then(|| split(&firing.split));
             lines.push(format!(
                 "• {}",
-                escape(&item(mail, *alert, firing, split.as_deref()))
+                escape(&item(mail, each.alert, firing, split.as_deref()))
             ));
         }
-        if firings.len() > POSTED_SPLITS {
-            lines.push(format!("• and {} more.", firings.len() - POSTED_SPLITS));
+        if each.splits > POSTED_SPLITS {
+            lines.push(format!("• and {} more.", each.splits - POSTED_SPLITS));
         }
     }
     let footer = format!(

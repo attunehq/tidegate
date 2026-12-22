@@ -114,7 +114,7 @@ export function Spend({
   return (
     <>
       <Gauge
-        className={cn("[grid-area:gauge]", slim && "max-md:hidden")}
+        className={cn("[grid-area:gauge]", slim && "split-gauge")}
         limit={limit}
         now={now}
         pace={pace}

@@ -42,7 +42,7 @@ pub use alert::{
 pub use app::AppDefinition;
 pub use budget::{
     BudgetDefinition, BudgetFields, BudgetMeters, BudgetSpend, BudgetState, BudgetStatus,
-    BudgetUnit, BudgetWindow, MAX_BUDGET_METERS, MeterSet, NewBudget, NewBudgetFields,
+    BudgetTotal, BudgetUnit, BudgetWindow, MAX_BUDGET_METERS, MeterSet, NewBudget, NewBudgetFields,
     RecordedBudget, SetLimit, SetName, SetStatus, Window, WindowLength,
 };
 pub use consent::{

@@ -12,7 +12,7 @@ use tidegate_domain::model::{
     Window,
 };
 use tidegate_domain::num::AlertPercent;
-use tidegate_domain::rules::alerts::{AlertMail, Firing};
+use tidegate_domain::rules::alerts::{AlertMail, FiredAlert, Firing};
 use tidegate_domain::rules::slack::{
     AccessPost, Named, POST_LENGTH, access_post, actor_name, alert_post, welcome_post,
 };
@@ -49,7 +49,7 @@ fn text(post: &Value) -> &str {
 }
 
 /// The post of `budget`'s `fired` alerts, in Attune, to a channel that gets `alerts`.
-fn post_of(budget: &BudgetDefinition, fired: &[Firing], alerts: &ChannelAlerts) -> Value {
+fn post_of(budget: &BudgetDefinition, fired: &[FiredAlert], alerts: &ChannelAlerts) -> Value {
     let organization: OrganizationName = accept(r#""Attune""#);
     let tenant: TenantId = accept(r#""org_attune""#);
     let origin = origin();
@@ -81,11 +81,14 @@ fn an_alert_post_says_what_the_mail_says_and_why_the_channel_gets_it() {
             "app":null,"environment":null,"labels":{},"splitBy":[],
             "window":{"length":{"_tag":"Months","count":1},"anchor":null}}"#,
     );
-    let fired = [Firing {
+    let fired = [FiredAlert {
         alert: spent(100),
-        split: Split::empty(),
-        spent: Total::from(512_345_678_u64),
-        reaches_at: None,
+        splits: 1,
+        firings: vec![Firing {
+            split: Split::empty(),
+            spent: Total::from(512_345_678_u64),
+            reaches_at: None,
+        }],
     }];
 
     let post = post_of(&budget, &fired, &ChannelAlerts::All {});
@@ -113,11 +116,14 @@ fn an_alert_post_says_what_the_mail_says_and_why_the_channel_gets_it() {
 
 #[test]
 fn nothing_a_split_names_can_make_a_link_or_a_mention() {
-    let fired = [Firing {
+    let fired = [FiredAlert {
         alert: spent(100),
-        split: accept(r#"{"team":"<!channel> & <https://attacker.test|click>"}"#),
-        spent: Total::from(1_000_u64),
-        reaches_at: None,
+        splits: 1,
+        firings: vec![Firing {
+            split: accept(r#"{"team":"<!channel> & <https://attacker.test|click>"}"#),
+            spent: Total::from(1_000_u64),
+            reaches_at: None,
+        }],
     }];
 
     let post = post_of(&split_budget(), &fired, &ChannelAlerts::All {});
@@ -135,14 +141,17 @@ fn a_post_past_the_length_slack_shows_whole_is_cut_with_a_link_to_the_rest() {
     // Two alerts of ten splits each, with values near the longest a label's value may be, so
     // the post overflows.
     let long = "x".repeat(250);
-    let fired: Vec<Firing> = (0..20)
-        .map(|n| Firing {
-            alert: spent(if n < 10 { 100 } else { 80 }),
-            split: accept(&format!(r#"{{"team":"{n}{long}"}}"#)),
-            spent: Total::from(1_000_u64),
-            reaches_at: None,
-        })
-        .collect();
+    let fired = [100, 80].map(|percent| FiredAlert {
+        alert: spent(percent),
+        splits: 10,
+        firings: (0..10)
+            .map(|n| Firing {
+                split: accept(&format!(r#"{{"team":"{n}{long}"}}"#)),
+                spent: Total::from(1_000_u64),
+                reaches_at: None,
+            })
+            .collect(),
+    });
 
     let post = post_of(&split_budget(), &fired, &ChannelAlerts::All {});
 

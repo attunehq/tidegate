@@ -196,8 +196,13 @@
   /*
    * A row of spend against a limit: a budget's, or one split's. Every row on the page shares
    * these columns, whatever its depth in a tree, so the gauges line up and their limits read as
-   * one line down the page. On a narrow screen the name takes a line of its own.
+   * one line down the page. Where the list holding them (`spend-rows`) is too narrow to leave the
+   * name room beside the rest, as a budget's panel always is, the name takes a line of its own.
    */
+  .spend-rows {
+    container-type: inline-size;
+  }
+
   .spend-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 3rem auto 1.75rem;
@@ -209,16 +214,29 @@
     row-gap: 0.375rem;
   }
 
-  /* A split's row under its budget: on a phone, one line of its name and numbers, no gauge. */
+  /* A split's row under its budget: in a narrow list, one line of its name and numbers, no gauge. */
   .split-row {
     grid-template-columns: minmax(0, 1fr) 3rem auto;
     grid-template-areas: "name percent amount";
   }
 
-  @media (min-width: 48rem) {
+  .split-gauge,
+  .spend-header {
+    display: none;
+  }
+
+  @container (min-width: 52rem) {
     .spend-row {
       grid-template-columns: minmax(0, 1fr) minmax(7rem, 15rem) 3rem 12rem 1.75rem;
       grid-template-areas: "name gauge percent amount menu";
+    }
+
+    .split-gauge {
+      display: block;
+    }
+
+    .spend-header {
+      display: grid;
     }
   }
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT l.reservation_id, l.meter_id, l.estimate, l.actual, c.amount AS \"seen?\"\n               FROM reservation_lines l\n               LEFT JOIN charges c\n                 ON c.tenant_id = l.tenant_id AND c.reservation_id = l.reservation_id\n                 AND c.meter_id = l.meter_id AND c.budget_id = $2\n               WHERE l.tenant_id = $1 AND l.reservation_id = ANY($3::text[])",
+  "query": "SELECT l.reservation_id, l.meter_id, l.estimate, l.actual, c.amount AS \"seen?\"\n               FROM reservation_lines l\n               LEFT JOIN LATERAL (\n                 SELECT ch.budget_id, ch.amount FROM charges ch\n                 WHERE ch.tenant_id = l.tenant_id AND ch.reservation_id = l.reservation_id\n                   AND ch.meter_id = l.meter_id\n                 OFFSET 0\n               ) c ON c.budget_id = $2\n               WHERE l.tenant_id = $1 AND l.reservation_id = ANY($3::text[])",
   "describe": {
     "columns": [
       {
@@ -74,5 +74,5 @@
       true
     ]
   },
-  "hash": "c1e56d13622ae8e4765da3afa1f2dc8329209f88ddaef6d3dbe031075141a91a"
+  "hash": "e15e091641ea6577280b5deb2c681b97ab53b9887ed26a785964224425077eb3"
 }

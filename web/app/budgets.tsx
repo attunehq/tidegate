@@ -9,6 +9,7 @@ import {
   type BudgetState,
   type BudgetStatus,
   type EnvironmentId,
+  MAX_SPLITS,
   type MeterDefinition,
   type MeterId,
   Quantity,
@@ -79,6 +80,7 @@ import {
   concerning,
   fullest,
   level,
+  mayBeMore,
   percent,
 } from "../lib/spend.ts";
 import { queryKeys, useTenant } from "../lib/tenant.ts";
@@ -469,7 +471,7 @@ function BudgetList({
       {flagged.length === 0 ? null : (
         <NeedsAttention at={context.at} flagged={flagged} onOpen={panel.open} />
       )}
-      <Card>
+      <Card className="spend-rows">
         <ListHeader inset />
         {[...Map.groupBy(entries, (entry) => entry.vendor)].map(([vendor, list]) => {
           const section = vendors.find((each) => each.vendor === vendor);
@@ -517,7 +519,7 @@ function BudgetList({
               : `${quantity(archived.length)} archived budgets`}
           </button>
           {showArchived ? (
-            <Card className="mt-2.5">
+            <Card className="spend-rows mt-2.5">
               <ListHeader />
               {rows(archived, true)}
             </Card>
@@ -588,7 +590,7 @@ const NEEDS_SHOWN = 6;
 /**
  * Why a budget is concerning, in a few words: at or past its limit and when that lifts, when its
  * pace reaches its limit, frozen, or how much of its limit it has spent and when it resets. For a
- * budget that splits, which value, and how many others share its concern.
+ * budget that splits, which value, and how many others share its concern, or at least how many.
  */
 function reason(budget: BudgetState, item: Concern, at: number): string {
   const { definition, window } = budget;
@@ -596,7 +598,9 @@ function reason(budget: BudgetState, item: Concern, at: number): string {
   const split =
     "row" in item && definition.splitBy.length > 0
       ? `${Object.values(item.row.split).join(", ")}${
-          item.splits > 1 ? ` and ${quantity(item.splits - 1)} more` : ""
+          item.splits > 1
+            ? ` and ${quantity(item.splits - 1)}${mayBeMore(budget, item.splits) ? "+" : ""} more`
+            : ""
         }: `
       : "";
   switch (item.kind) {
@@ -824,7 +828,7 @@ function VendorSection({
         </div>
       </div>
       {expanded ? (
-        <div className="border-t border-line [&_.spend-row]:pl-10" id={body}>
+        <div className="border-t border-line [&_:is(.spend-row,.split-more)]:pl-10" id={body}>
           {children}
         </div>
       ) : null}
@@ -841,7 +845,7 @@ function ListHeader({ inset = false }: { readonly inset?: boolean }) {
     <div
       aria-hidden
       className={cn(
-        "spend-row hidden bg-sunken px-4 py-2 text-xs font-medium text-faint md:grid",
+        "spend-row spend-header bg-sunken px-4 py-2 text-xs font-medium text-faint",
         inset && "pl-10",
       )}
     >
@@ -1072,7 +1076,7 @@ function costOf(budget: BudgetState): (row: SpendRow | undefined) => {
   const priced =
     budget.definition.unit === "microdollars" ||
     budget.limitMicrodollars !== null ||
-    budget.spend.some((row) => row.unpriced < row.quantity);
+    budget.total.unpriced < budget.total.quantity;
   return (row) =>
     priced ? { spent: row?.microdollars ?? 0, limit: budget.limitMicrodollars } : null;
 }
@@ -1125,7 +1129,7 @@ function SplitStanding({
     (row) => level(row.quantity, limit, budgetPace(budget, row.quantity, at)) !== "fine",
   ).length;
   const share = top === undefined ? null : percent(spent, limit);
-  const values = budget.spend.length;
+  const values = budget.splits;
   const key = splitBy.join(", ");
   return (
     <>
@@ -1151,7 +1155,9 @@ function SplitStanding({
             type="button"
           >
             {values === 1 ? `1 ${key}` : `${quantity(values)} ${key}s`}
-            {flagged === 0 ? null : `, ${quantity(flagged)} flagged`}
+            {flagged === 0
+              ? null
+              : `, ${quantity(flagged)}${mayBeMore(budget, flagged) ? "+" : ""} flagged`}
             <svg
               aria-hidden
               className={cn("transition-transform", expanded && "rotate-180")}
@@ -1174,7 +1180,13 @@ function SplitStanding({
 /** The splits shown before the rest are summed up. */
 const SPLITS_SHOWN = 8;
 
-/** Each value's spend against the limit, for a budget that splits: the most spent first. */
+/**
+ * Each value's spend against the limit, for a budget that splits: the most spent first. The list of
+ * budgets may hold only the top values of one that has many. Showing them all then reads the budget
+ * alone, whose answer holds the most one can (`MAX_SPLITS`), and says how many there are past it.
+ * That answer is of one window, and is used only while the list leaves values out, since a query
+ * keeps its last answer while it is turned off.
+ */
 function Splits({
   budget,
   depth,
@@ -1184,15 +1196,26 @@ function Splits({
   readonly depth: number;
   readonly at: number;
 }) {
+  const tenant = useTenant();
   const [all, setAll] = useState(false);
-  const { limit } = budget.definition;
-  const cost = costOf(budget);
-  const splits = budget.spend.toSorted((a, b) => b.quantity - a.quantity);
-  const rest = splits.slice(SPLITS_SHOWN);
+  const { id, limit } = budget.definition;
+  const partial = all && budget.spend.length < Math.min(budget.splits, MAX_SPLITS);
+  const alone = useQuery({
+    enabled: partial,
+    queryKey: [...queryKeys.budgets(tenant.id), id, budget.window?.start],
+    queryFn: () => run(client.tenant.budget({ params: { tenant: tenant.id, id } })),
+    refetchOnMount: "always",
+  });
+  const state = (partial ? alone.data : undefined) ?? budget;
+  const cost = costOf(state);
+  const splits = state.spend.toSorted((a, b) => b.quantity - a.quantity);
+  const left = state.splits - splits.length;
+  // A list of many budgets that split may hold fewer of each than are shown at first.
+  const top = Math.min(SPLITS_SHOWN, budget.spend.length);
   return (
     <>
       <ul>
-        {(all ? splits : splits.slice(0, SPLITS_SHOWN)).map((row) => {
+        {(all ? splits : splits.slice(0, top)).map((row) => {
           const name = Object.values(row.split).join(", ");
           return (
             <li className="spend-row split-row px-4 py-1" key={name}>
@@ -1216,18 +1239,31 @@ function Splits({
           );
         })}
       </ul>
-      {rest.length === 0 ? null : (
-        <p className="px-4 py-1 text-[13px] text-soft">
-          <span className={cn("block", nested)} style={indent(depth)}>
+      {budget.splits <= top ? null : (
+        <div className="split-more px-4 py-1 text-[13px] text-soft">
+          <div className={nested} style={indent(depth)}>
+            {!all ? null : partial && alone.isFetching ? (
+              <p>Loading…</p>
+            ) : partial && alone.isError ? (
+              <ErrorMessage error={alone.error} />
+            ) : left > 0 ? (
+              <p>
+                {quantity(left)} more with less spend {left === 1 ? "isn't" : "aren't"} shown.
+              </p>
+            ) : null}
             <button
               className="cursor-pointer text-ink underline decoration-faint underline-offset-[0.2em]"
               onClick={() => setAll(!all)}
               type="button"
             >
-              {all ? `Show the top ${SPLITS_SHOWN}` : `Show all ${quantity(splits.length)}`}
+              {all
+                ? `Show the top ${top}`
+                : budget.splits > MAX_SPLITS
+                  ? `Show the top ${quantity(MAX_SPLITS)} of ${quantity(budget.splits)}`
+                  : `Show all ${quantity(budget.splits)}`}
             </button>
-          </span>
-        </p>
+          </div>
+        </div>
       )}
     </>
   );
@@ -1235,7 +1271,7 @@ function Splits({
 
 /** How much of the window's spend the dollars leave out, where the meter had no price then. */
 function Unpriced({ budget }: { readonly budget: BudgetState }) {
-  const unpriced = budget.spend.reduce((sum, row) => sum + row.unpriced, 0);
+  const { unpriced } = budget.total;
   if (costOf(budget)(undefined) === null || unpriced === 0) return null;
   return (
     <p className="rounded-lg bg-sunken px-3 py-2 text-[13px] text-soft">
@@ -1379,7 +1415,7 @@ function PanelBody({
               {budget.spend.length === 0 ? (
                 <p className="mt-2 text-[13px] text-soft">No spend in this window yet.</p>
               ) : (
-                <div className="-mx-6 mt-3">
+                <div className="spend-rows -mx-4 mt-3">
                   <Splits at={context.at} budget={budget} depth={0} />
                 </div>
               )}

@@ -3,15 +3,16 @@
 //! what fired, and queues the mail it sends (DESIGN.md, "Alerts").
 //!
 //! The job reads across organizations, as the reconciling job does: one statement for every
-//! active budget with alerts, one for their spend, then, for each budget with an alert that
-//! fires, one short transaction that records the firings and queues their mail. A firing's key
+//! active budget with alerts, then, for each one with a window, one that finds whether any of its
+//! alerts fires, and, if one does, a short transaction that records the firings and queues their
+//! mail. A budget may have a split for every reservation, so Postgres finds the splits that fire
+//! and answers only the ones a mail lists. A firing's key
 //! holds it to once per budget, alert, window, split, and limit, so replicas that check the same
 //! budget at once record it once, and only the one whose insert wrote it mails it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use snafu::ResultExt;
-use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 use tidegate_domain::access::{Audit, Grant, Leave, Members};
 use tidegate_domain::credentials::{Token, sha256_hex};
@@ -19,7 +20,6 @@ use tidegate_domain::errors::TooManyConfirmations;
 use tidegate_domain::ids::{
     AppId, BudgetId, Email, OrganizationName, PersonId, SlackChannelId, SlackWorkspaceId, TenantId,
 };
-use tidegate_domain::maps::Split;
 use tidegate_domain::model::{
     Alert, AlertAddress, AlertKind, AlertPreference, Change, ChannelAlerts, ConfirmedAlertAddress,
     Window,
@@ -27,11 +27,11 @@ use tidegate_domain::model::{
 use tidegate_domain::num::{AlertPercent, Timestamp};
 use tidegate_domain::rules::alerts::{
     ALERT_COOLDOWN_MS, AddressOnFile, AlertMail, CONFIRMATION_CAP_MS, CONFIRMATION_LIFETIME_MS,
-    CONFIRMATION_RESEND_MS, CONFIRMATIONS_PER_MAILBOX, CONFIRMATIONS_PER_ORGANIZATION, Fired,
-    Firing, Member, alert_letter, allows_alerts, check, confirmation_letter, recipients,
+    CONFIRMATION_RESEND_MS, CONFIRMATIONS_PER_MAILBOX, CONFIRMATIONS_PER_ORGANIZATION,
+    FIRED_SPLITS, Fired, FiredAlert, Firing, LISTED_SPLITS, Member, alert_letter, allows_alerts,
+    check, confirmation_letter, firing_range, recipients,
 };
 use tidegate_domain::rules::slack::alert_post;
-use tidegate_domain::rules::totals::Total;
 use tidegate_domain::rules::windows::window_at;
 use tidegate_domain::site::Origin;
 
@@ -489,178 +489,128 @@ pub async fn check_alerts(
         return Ok(checked);
     }
 
-    let spend = spend_of(pool, &budgets).await?;
-    let recorded = recorded_of(pool, &budgets).await?;
-    for (index, (alerted, window)) in budgets.iter().enumerate() {
-        let definition = &alerted.stated.budget.definition;
-        let recorded = recorded.get(&index);
-        // A budget whose alerts fired within the cooldown waits; what fires meanwhile is checked
-        // again, and recorded together, after it.
-        if recorded
-            .and_then(|recorded| recorded.last_fired_at)
-            .is_some_and(|at| at > now.get() - ALERT_COOLDOWN_MS)
-        {
-            continue;
-        }
-        let mut fired = Vec::new();
-        for (split, spent) in spend.get(&index).into_iter().flatten() {
-            for alert in alerted.stated.alerts.as_slice() {
-                if recorded.is_some_and(|recorded| {
-                    recorded
-                        .current
-                        .contains(&(*alert, split.clone(), definition.limit.as_i64()))
-                }) {
-                    continue;
-                }
-                if let Some(found) = check(*alert, *window, now.get(), *spent, definition.limit) {
-                    fired.push(Firing {
-                        alert: *alert,
-                        split: split.clone(),
-                        spent: *spent,
-                        reaches_at: match found {
-                            Fired::Spent => None,
-                            Fired::Pace { reaches_at } => Some(reaches_at),
-                        },
-                    });
-                }
+    for (alerted, window) in &budgets {
+        let recorded = match check_budget(pool, now, alerted, *window, origin, deliveries).await {
+            Ok(Some(recorded)) => recorded,
+            Ok(None) => continue,
+            Err(error) => {
+                checked.failures.push((
+                    alerted.tenant.as_str().to_owned(),
+                    alerted.stated.budget.definition.id.as_str().to_owned(),
+                    error,
+                ));
+                continue;
             }
-        }
-        if fired.is_empty() {
-            continue;
-        }
-        match record_firings(pool, now, alerted, *window, &fired, origin, deliveries).await {
-            Ok(recorded) => {
-                checked.fired += recorded.fired;
-                checked.mailed += recorded.mailed;
-                checked.posted += recorded.posted;
-                checked.skipped.extend(
-                    recorded
-                        .skipped
-                        .into_iter()
-                        .map(|person| (alerted.tenant.clone(), person)),
-                );
-                if recorded.unusable {
-                    checked.unusable.push(alerted.tenant.clone());
-                }
-            }
-            Err(error) => checked.failures.push((
-                alerted.tenant.as_str().to_owned(),
-                definition.id.as_str().to_owned(),
-                error,
-            )),
+        };
+        checked.fired += recorded.fired;
+        checked.mailed += recorded.mailed;
+        checked.posted += recorded.posted;
+        checked.skipped.extend(
+            recorded
+                .skipped
+                .into_iter()
+                .map(|person| (alerted.tenant.clone(), person)),
+        );
+        if recorded.unusable {
+            checked.unusable.push(alerted.tenant.clone());
         }
     }
     Ok(checked)
 }
 
-/// The spend in each budget's window, by split, by the budget's index: one statement.
-async fn spend_of(
-    pool: &PgPool,
-    budgets: &[(Alerted, Window)],
-) -> Result<BTreeMap<usize, BTreeMap<Split, Total>>, LedgerError> {
-    let tenants = budgets
-        .iter()
-        .map(|(alerted, _)| alerted.tenant.as_str())
-        .collect::<Vec<_>>();
-    let ids = budgets
-        .iter()
-        .map(|(alerted, _)| alerted.stated.budget.definition.id.as_str())
-        .collect::<Vec<_>>();
-    let starts = budgets
-        .iter()
-        .map(|(_, window)| window.start)
-        .collect::<Vec<_>>();
-    let rows = sqlx::query!(
-        r#"SELECT w.budget AS "budget!", s.split, s.quantity::text AS "quantity!"
-           FROM unnest($1::text[], $2::text[], $3::bigint[]) WITH ORDINALITY
-             AS w (tenant_id, budget_id, window_start, budget)
-           JOIN spend s
-             ON s.tenant_id = w.tenant_id AND s.budget_id = w.budget_id
-             AND s.window_start = w.window_start"#,
-        &tenants as &[&str],
-        &ids as &[&str],
-        &starts,
-    )
-    .fetch_all(pool)
-    .await
-    .context(QuerySnafu {
-        doing: "reading the spend of the budgets with alerts",
-    })?;
-    let mut spend: BTreeMap<usize, BTreeMap<Split, Total>> = BTreeMap::new();
-    for row in rows {
-        // `WITH ORDINALITY` counts from 1.
-        let index = usize::try_from(row.budget - 1)
-            .ok()
-            .filter(|index| *index < budgets.len())
-            .ok_or_else(|| LedgerError::InvalidRow {
-                what: "a budget's spend row",
-                message: format!("there is no budget {}", row.budget),
-            })?;
-        spend
-            .entry(index)
-            .or_default()
-            .insert(split(row.split)?, total("a budget's spend", &row.quantity)?);
-    }
-    Ok(spend)
+/// A budget's alerts, each with the spend it fires for now, as the statements bind them.
+struct Ranges {
+    kinds: Vec<&'static str>,
+    percents: Vec<i32>,
+    least: Vec<i64>,
+    below: Vec<Option<i64>>,
 }
 
-/// What a budget's alerts already fired, as the check reads it.
-#[derive(Debug, Default)]
-struct Recorded {
-    /// Each alert that fired in the current window, by its split and the limit it fired at.
-    current: BTreeSet<(Alert, Split, i64)>,
-    /// When its alerts last fired, in any window kept.
-    last_fired_at: Option<i64>,
-}
-
-/// What each budget's alerts already fired, by the budget's index: one statement. The check
-/// leaves out what is recorded, so a budget long past its thresholds takes no transaction a
-/// minute, and waits out its cooldown.
-async fn recorded_of(
-    pool: &PgPool,
-    budgets: &[(Alerted, Window)],
-) -> Result<BTreeMap<usize, Recorded>, LedgerError> {
-    let tenants = budgets
-        .iter()
-        .map(|(alerted, _)| alerted.tenant.as_str())
-        .collect::<Vec<_>>();
-    let ids = budgets
-        .iter()
-        .map(|(alerted, _)| alerted.stated.budget.definition.id.as_str())
-        .collect::<Vec<_>>();
-    let rows = sqlx::query!(
-        r#"SELECT w.budget AS "budget!", f.kind, f.percent, f.split, f.limit_quantity,
-                  f.window_start, f.fired_at
-           FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS w (tenant_id, budget_id, budget)
-           JOIN alert_firings f ON f.tenant_id = w.tenant_id AND f.budget_id = w.budget_id"#,
-        &tenants as &[&str],
-        &ids as &[&str],
-    )
-    .fetch_all(pool)
-    .await
-    .context(QuerySnafu {
-        doing: "reading the alerts that fired",
-    })?;
-    let mut recorded: BTreeMap<usize, Recorded> = BTreeMap::new();
-    for row in rows {
-        // `WITH ORDINALITY` counts from 1.
-        let index = usize::try_from(row.budget - 1)
-            .ok()
-            .filter(|index| *index < budgets.len())
-            .ok_or_else(|| LedgerError::InvalidRow {
-                what: "a budget's alert firing",
-                message: format!("there is no budget {}", row.budget),
-            })?;
-        let entry = recorded.entry(index).or_default();
-        entry.last_fired_at = entry.last_fired_at.max(Some(row.fired_at));
-        if row.window_start == budgets[index].1.start {
-            let alert = alert_of(&row.kind, row.percent)?;
-            entry
-                .current
-                .insert((alert, split(row.split)?, row.limit_quantity));
+impl Ranges {
+    /// The ranges of the budget's alerts that can fire at `now`.
+    fn of(stated: &Stated, window: Window, now: Timestamp) -> Self {
+        let mut ranges = Self {
+            kinds: Vec::new(),
+            percents: Vec::new(),
+            least: Vec::new(),
+            below: Vec::new(),
+        };
+        let limit = stated.budget.definition.limit;
+        for alert in stated.alerts.as_slice() {
+            if let Some(range) = firing_range(*alert, window, now.get(), limit) {
+                ranges.kinds.push(alert.kind.as_str());
+                ranges.percents.push(i32::from(alert.percent.get()));
+                ranges.least.push(range.least);
+                ranges.below.push(range.below);
+            }
         }
+        ranges
     }
-    Ok(recorded)
+}
+
+/// Checks one budget's alerts, and records and delivers those that fire; `None` if none does.
+/// Most checks find nothing, so the first statement only reads: a budget long past its
+/// thresholds takes no transaction a minute, and one whose alerts fired within the cooldown
+/// waits. What fires meanwhile is found again, and recorded together, after it.
+async fn check_budget(
+    pool: &PgPool,
+    now: Timestamp,
+    alerted: &Alerted,
+    window: Window,
+    origin: &Origin,
+    deliveries: Deliveries,
+) -> Result<Option<RecordedFirings>, LedgerError> {
+    let definition = &alerted.stated.budget.definition;
+    let ranges = Ranges::of(&alerted.stated, window, now);
+    let fires = sqlx::query_scalar!(
+        r#"WITH recorded AS MATERIALIZED (
+             SELECT kind, percent, split FROM alert_firings
+             WHERE tenant_id = $1 AND budget_id = $2 AND window_start = $3 AND limit_quantity = $4
+           )
+           SELECT CASE
+             WHEN EXISTS (
+               SELECT 1 FROM alert_firings
+               WHERE tenant_id = $1 AND budget_id = $2 AND fired_at > $5 - $6::bigint
+             ) THEN false
+             ELSE EXISTS (
+               SELECT 1
+               FROM unnest($7::text[], $8::integer[], $9::bigint[], $10::bigint[])
+                 AS a (kind, percent, least, below)
+               WHERE (
+                 SELECT count(*) FROM recorded r WHERE r.kind = a.kind AND r.percent = a.percent
+               ) < $11
+               AND EXISTS (
+                 SELECT 1 FROM spend s
+                 WHERE s.tenant_id = $1 AND s.budget_id = $2 AND s.window_start = $3
+                   AND s.quantity >= a.least AND (a.below IS NULL OR s.quantity < a.below)
+                   AND (a.kind, a.percent, s.split)
+                       NOT IN (SELECT r.kind, r.percent, r.split FROM recorded r)
+               )
+             )
+           END AS "fires!""#,
+        alerted.tenant.as_str(),
+        definition.id.as_str(),
+        window.start,
+        definition.limit.as_i64(),
+        now.get(),
+        ALERT_COOLDOWN_MS,
+        &ranges.kinds as &[&str],
+        &ranges.percents,
+        &ranges.least,
+        &ranges.below as &[Option<i64>],
+        FIRED_SPLITS,
+    )
+    .fetch_one(pool)
+    .await
+    .context(QuerySnafu {
+        doing: "checking a budget's alerts",
+    })?;
+    if !fires {
+        return Ok(None);
+    }
+    record_firings(pool, now, alerted, window, &ranges, origin, deliveries)
+        .await
+        .map(Some)
 }
 
 /// An alert, from a firing's row.
@@ -692,21 +642,27 @@ struct RecordedFirings {
     unusable: bool,
 }
 
-/// Records a budget's alerts that fired, in one short transaction of its own, and queues what
+/// Records a budget's alerts that fire, in one short transaction of its own, and queues what
 /// `deliveries` allow: a mail to each recipient and a post to each of the budget's Slack
 /// channels, listing those this call recorded.
 ///
-/// The insert re-asserts what the check read: the budget still active, at the limit checked,
-/// with each alert still its own, and out of its cooldown, which another replica's record may
-/// have just begun. It also deletes the budget's firings from before its previous
-/// window, which no check can record again. Recording comes before reading the recipients, so a
-/// replica that lost the insert to another reads nothing more.
+/// The insert finds the splits each alert fires for anew, and re-asserts what the check read: the
+/// budget still active, at the limit checked, with each alert still its own, and out of its
+/// cooldown, which another replica's record may have just begun. It records at most
+/// [`FIRED_SPLITS`] of an alert's splits, those that spent the most, and answers how many the
+/// alert fired for and the ones a mail lists. It also deletes the budget's firings from before
+/// its previous window, which no check can record again. Recording comes before reading the
+/// recipients, so a replica that lost the insert to another reads nothing more.
+///
+/// Splits are looked up among the firings with `IN` and `NOT IN`, which hash the firings once: a
+/// join or an `EXISTS`, planned from statistics that say a budget has next to none, compares every
+/// split with every firing.
 async fn record_firings(
     pool: &PgPool,
     now: Timestamp,
     alerted: &Alerted,
     window: Window,
-    fired: &[Firing],
+    ranges: &Ranges,
     origin: &Origin,
     deliveries: Deliveries,
 ) -> Result<RecordedFirings, LedgerError> {
@@ -719,65 +675,120 @@ async fn record_firings(
         .map_or(window.start, |(anchor, before)| {
             window_at(definition.window.length, anchor, before).start
         });
-    let firings = fired
-        .iter()
-        .map(|firing| {
-            serde_json::json!({
-                "kind": firing.alert.kind.as_str(),
-                "percent": firing.alert.percent.get(),
-                "split": firing.split,
-            })
-        })
-        .collect::<Vec<_>>();
+    let listed = i64::try_from(LISTED_SPLITS).unwrap_or(i64::MAX);
     let mut transaction = pool.begin().await.context(QuerySnafu {
         doing: "beginning to record alerts",
     })?;
-    let inserted = sqlx::query!(
+    let rows = sqlx::query!(
         r#"WITH pruned AS (
              DELETE FROM alert_firings
              WHERE tenant_id = $1 AND budget_id = $2 AND window_start < $3
-           ), inserted AS (
-             INSERT INTO alert_firings
-               (tenant_id, budget_id, kind, percent, window_start, split, limit_quantity,
-                fired_at)
-             SELECT $1, $2, f.kind, f.percent, $4, f.split, $5, $6
-             FROM jsonb_to_recordset($7) AS f (kind text, percent integer, split jsonb)
+           ), recorded AS MATERIALIZED (
+             SELECT kind, percent, split FROM alert_firings
+             WHERE tenant_id = $1 AND budget_id = $2 AND window_start = $4 AND limit_quantity = $5
+           ), open AS (
+             SELECT w.kind, w.percent, w.least, w.below
+             FROM unnest($7::text[], $8::integer[], $9::bigint[], $10::bigint[])
+               AS w (kind, percent, least, below)
              JOIN budgets b
                ON b.tenant_id = $1 AND b.id = $2 AND b.status = 'active'
                AND b.limit_quantity = $5
              JOIN budget_alerts a
-               ON a.tenant_id = $1 AND a.budget_id = $2 AND a.kind = f.kind
-               AND a.percent = f.percent
+               ON a.tenant_id = $1 AND a.budget_id = $2 AND a.kind = w.kind
+               AND a.percent = w.percent
              WHERE NOT EXISTS (
                SELECT 1 FROM alert_firings r
-               WHERE r.tenant_id = $1 AND r.budget_id = $2 AND r.fired_at > $6 - $8::bigint
-             )
+               WHERE r.tenant_id = $1 AND r.budget_id = $2 AND r.fired_at > $6 - $11::bigint
+             ) AND (
+               SELECT count(*) FROM recorded r WHERE r.kind = w.kind AND r.percent = w.percent
+             ) < $12
+           ), fired AS (
+             SELECT o.kind, o.percent, counted.splits, top.split, top.quantity
+             FROM open o
+             CROSS JOIN LATERAL (
+               SELECT count(*) AS splits FROM spend s
+               WHERE s.tenant_id = $1 AND s.budget_id = $2 AND s.window_start = $4
+                 AND s.quantity >= o.least AND (o.below IS NULL OR s.quantity < o.below)
+                 AND (o.kind, o.percent, s.split)
+                     NOT IN (SELECT r.kind, r.percent, r.split FROM recorded r)
+             ) counted
+             CROSS JOIN LATERAL (
+               SELECT s.split, s.quantity FROM spend s
+               WHERE s.tenant_id = $1 AND s.budget_id = $2 AND s.window_start = $4
+                 AND s.quantity >= o.least AND (o.below IS NULL OR s.quantity < o.below)
+                 AND (o.kind, o.percent, s.split)
+                     NOT IN (SELECT r.kind, r.percent, r.split FROM recorded r)
+               ORDER BY s.quantity DESC, s.split
+               LIMIT $12
+             ) top
+           ), inserted AS (
+             INSERT INTO alert_firings
+               (tenant_id, budget_id, kind, percent, window_start, split, limit_quantity,
+                fired_at)
+             SELECT $1, $2, f.kind, f.percent, $4, f.split, $5, $6 FROM fired f
              ON CONFLICT DO NOTHING
              RETURNING kind, percent, split
+           ), checked AS (
+             SELECT f.*, (f.kind, f.percent, f.split)
+                         IN (SELECT i.kind, i.percent, i.split FROM inserted i) AS inserted
+             FROM fired f
+           ), placed AS (
+             SELECT c.*, count(*) OVER (PARTITION BY c.kind, c.percent) AS recorded,
+                    row_number() OVER (PARTITION BY c.kind, c.percent
+                                       ORDER BY c.quantity DESC, c.split) AS place
+             FROM checked c WHERE c.inserted
            )
-           SELECT kind, percent, split FROM inserted"#,
+           SELECT kind AS "kind!", percent AS "percent!", splits AS "splits!",
+                  recorded AS "recorded!", split, quantity::text AS "quantity!"
+           FROM placed WHERE place <= $13"#,
         alerted.tenant.as_str(),
         definition.id.as_str(),
         kept_from,
         window.start,
         definition.limit.as_i64(),
         now.get(),
-        Json(&firings) as _,
+        &ranges.kinds as &[&str],
+        &ranges.percents,
+        &ranges.least,
+        &ranges.below as &[Option<i64>],
         ALERT_COOLDOWN_MS,
+        FIRED_SPLITS,
+        listed,
     )
     .fetch_all(&mut *transaction)
     .await
     .context(QuerySnafu {
         doing: "recording alerts that fired",
     })?;
-    let mut new = BTreeSet::new();
-    for row in inserted {
-        new.insert((alert_of(&row.kind, row.percent)?, split(row.split)?));
+    // By alert: the splits listed, how many it fired for, and how many of them this recorded.
+    let mut alerts: BTreeMap<Alert, (FiredAlert, usize)> = BTreeMap::new();
+    for row in rows {
+        let alert = alert_of(&row.kind, row.percent)?;
+        let spent = total("a budget's spend", &row.quantity)?;
+        let (fired, _) = alerts.entry(alert).or_insert_with(|| {
+            let count = |splits: i64| usize::try_from(splits).unwrap_or(0);
+            (
+                FiredAlert {
+                    alert,
+                    splits: count(row.splits),
+                    firings: Vec::new(),
+                },
+                count(row.recorded),
+            )
+        });
+        fired.firings.push(Firing {
+            split: split(row.split)?,
+            spent,
+            reaches_at: match check(alert, window, now.get(), spent, definition.limit) {
+                Some(Fired::Pace { reaches_at }) => Some(reaches_at),
+                Some(Fired::Spent) | None => None,
+            },
+        });
     }
-    let fired = fired
-        .iter()
-        .filter(|firing| new.contains(&(firing.alert, firing.split.clone())))
-        .cloned()
+    let recorded = alerts.values().map(|(_, recorded)| recorded).sum();
+    let fired = alerts
+        .into_values()
+        .map(|(fired, _)| fired)
         .collect::<Vec<_>>();
     let mut mailed = 0;
     let mut posted = 0;
@@ -859,7 +870,7 @@ async fn record_firings(
         doing: "committing alerts that fired",
     })?;
     Ok(RecordedFirings {
-        fired: fired.len(),
+        fired: recorded,
         mailed,
         posted,
         skipped,

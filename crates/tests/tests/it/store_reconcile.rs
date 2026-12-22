@@ -19,7 +19,8 @@ use tokio::task::JoinSet;
 
 use crate::store_ledger_fixture::{
     DAY, HOUR, Org, allowed, charges_off_their_lines, create_key, deadlocks_once_closed, decode,
-    hold_spend, list_prices, october, spend_off_its_charges, wait_for_a_lock_wait,
+    hold_spend, list_prices, observe_once_closed, october, spend_off_its_charges,
+    wait_for_a_lock_wait,
 };
 
 /// What a pass did, as the job's turn reports it.
@@ -907,6 +908,36 @@ async fn counts_every_line_once_across_pages_of_reservations_made_at_one_moment(
     assert!(!books.backfilling("u-tokens").await);
     assert!(!books.backfilling("m-both").await);
     books.assert_books_agree().await;
+}
+
+/// A pass finds each line's charges by the line, not by reading all of the budget's into every
+/// page, so counting a window's past takes time in proportion to its lines. The planner's
+/// statistics say a new budget has no charges, which makes the other look free.
+#[tokio::test]
+async fn a_pass_reads_no_more_of_a_budgets_charges_for_each_page_it_has_already_counted() {
+    const LINES: i64 = 10_000;
+    let books = Books::new().await;
+    books
+        .uncharged_lines("r", LINES, october() + 8 * HOUR)
+        .await;
+    sqlx::query("ANALYZE").execute(books.pool()).await.unwrap();
+
+    books.units("tokens-a-day", "tokens").await;
+
+    assert_eq!(books.spent("tokens-a-day").await, LINES.unsigned_abs());
+    let mut observer = observe_once_closed(&books.org.database, &[]).await;
+    let read: i64 = sqlx::query_scalar(
+        "SELECT (t.seq_tup_read + (SELECT sum(i.idx_tup_read) FROM pg_stat_user_indexes i
+                                   WHERE i.relid = t.relid))::bigint
+         FROM pg_stat_user_tables t WHERE t.relname = 'charges'",
+    )
+    .fetch_one(&mut observer)
+    .await
+    .unwrap();
+    assert!(
+        read <= 2 * LINES,
+        "read {read} charges to count {LINES} lines"
+    );
 }
 
 /// Budgets no change marks due take a turn a day after their last, as the job's audit: one a

@@ -35,6 +35,8 @@ const budget = (id: string, meterId: string, status = "active") =>
     anchor: null,
     limitMicrodollars: null,
     spend: [],
+    splits: 0,
+    total: { quantity: 0, microdollars: 0, unpriced: 0 },
   });
 
 const NOW = 1_000;

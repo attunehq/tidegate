@@ -7768,7 +7768,9 @@
           "definition",
           "status",
           "alerts",
-          "spend"
+          "spend",
+          "splits",
+          "total"
         ],
         "properties": {
           "alerts": {
@@ -7804,11 +7806,21 @@
             "items": {
               "$ref": "#/components/schemas/BudgetSpend"
             },
-            "description": "Spend in that window, for each split that has any."
+            "description": "Spend in that window, for the splits that spent the most: every split that has any, up to\n1,000 in one answer. A list takes each budget's highest, then each one's second, and so on,\nso it leaves none out while they all fit, and always has each budget's highest. Compare\n`splits` to see whether any are left out."
+          },
+          "splits": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many splits have spend in that window, with any `spend` leaves out. A budget that\ndoes not split has at most one.",
+            "minimum": 0
           },
           "status": {
             "$ref": "#/components/schemas/BudgetStatus",
             "description": "Whether it is in effect: active, frozen, or archived."
+          },
+          "total": {
+            "$ref": "#/components/schemas/BudgetTotal",
+            "description": "The spend of all of those splits together. The limit applies to each split, not to this."
           },
           "window": {
             "oneOf": [
@@ -7831,6 +7843,35 @@
           "frozen",
           "archived"
         ]
+      },
+      "BudgetTotal": {
+        "type": "object",
+        "description": "Spend in a budget's current window, over all of its splits.",
+        "required": [
+          "quantity",
+          "microdollars",
+          "unpriced"
+        ],
+        "properties": {
+          "microdollars": {
+            "type": "integer",
+            "format": "int64",
+            "description": "What the priced part of `quantity` cost, each reservation at its meter's price then. A\nbudget in micro-dollars has no other part, so this is `quantity`. It is priced from the\ntotal, so it can be a few micro-dollars from the sum of the splits', each rounded alone.",
+            "minimum": 0
+          },
+          "quantity": {
+            "type": "integer",
+            "format": "int64",
+            "description": "What was spent, in the budget's unit, capped at 2^53 − 1.",
+            "minimum": 0
+          },
+          "unpriced": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The part of `quantity` reserved while its meter had no price: none, in micro-dollars.",
+            "minimum": 0
+          }
+        }
       },
       "BudgetUnit": {
         "type": "string",

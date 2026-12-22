@@ -5,6 +5,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures_util::TryStreamExt as _;
 use serde::Deserialize;
 use snafu::ResultExt;
 use sqlx::types::Json;
@@ -17,14 +18,12 @@ use tidegate_domain::errors::{
 use tidegate_domain::ids::{AppId, BudgetId, BudgetName, EnvironmentId, KeyHash, MeterId};
 use tidegate_domain::maps::Split;
 use tidegate_domain::model::{
-    AlertSet, BudgetDefinition, BudgetMeters, BudgetState, BudgetStatus, Change, NewBudget, Price,
-    Window,
+    AlertSet, BudgetDefinition, BudgetMeters, BudgetSpend, BudgetState, BudgetStatus, BudgetTotal,
+    Change, NewBudget, Price, Window,
 };
 use tidegate_domain::num::{Quantity, Timestamp};
 use tidegate_domain::rules::alerts::allows_alerts;
-use tidegate_domain::rules::budget::{
-    PartSpend, PricedPart, limit_microdollars, microdollar_spend, priced_spend,
-};
+use tidegate_domain::rules::budget::{MAX_SPLITS, Priced, limit_microdollars};
 use tidegate_domain::rules::prices::{Period, Schedule};
 use tidegate_domain::rules::totals::Total;
 
@@ -46,12 +45,52 @@ pub(crate) enum FastBudgets {
     Fallback,
 }
 
-/// One spend row returned inside the JSON array of [`Ledger::budgets_fast_for_key`].
+/// One split's spend, in the JSON array of its window's that the state reads answer.
 #[derive(Debug, Deserialize)]
-struct FastSpendRow {
-    ord: i64,
+struct SpentRow {
     split: serde_json::Value,
     quantity: String,
+}
+
+/// A window's spend, in the JSON array of [`Ledger::budgets_fast_for_key`].
+#[derive(Debug, Deserialize)]
+struct FastWindowRow {
+    window: i64,
+    splits: i64,
+    total: String,
+    spent: Vec<SpentRow>,
+}
+
+/// A budget's spend in its window, as its state shows it, in the budget's unit as kept.
+#[derive(Debug, Default)]
+struct WindowSpend {
+    /// The splits that spent the most, as many as the answer has room for ([`MAX_SPLITS`]).
+    spent: BTreeMap<Split, Total>,
+    /// How many splits have spend there.
+    splits: u64,
+    /// The spend of all of them together.
+    total: Total,
+}
+
+impl WindowSpend {
+    fn decode(splits: i64, sum: &str, spent: Vec<SpentRow>) -> Result<Self, LedgerError> {
+        Ok(Self {
+            spent: spent
+                .into_iter()
+                .map(|row| Ok((split(row.split)?, total("a budget's spend", &row.quantity)?)))
+                .collect::<Result<_, LedgerError>>()?,
+            splits: splits.unsigned_abs(),
+            total: total("a budget's spend", sum)?,
+        })
+    }
+}
+
+/// What a budget's window cost, for a window its meter's price cuts into parts or a price with
+/// tiers: that of each split its state shows, and that of all of its splits together.
+#[derive(Debug, Default)]
+struct PartsCost {
+    splits: BTreeMap<Split, Priced>,
+    total: Priced,
 }
 
 /// What [`Ledger::delete_budgets`] deleted.
@@ -342,23 +381,51 @@ impl Ledger<'_> {
                    JOIN budgets b ON b.tenant_id = $1 AND b.id = m.budget_id
                    WHERE b.due_marks <> m.due_marks
                  ) AS ok
-               ), rows AS (
-                 SELECT w.ord, s.split, s.quantity::text AS quantity
+               ), windows AS (
+                 SELECT w.*
                  FROM current, caller, anchored_ok, marks_ok,
                       unnest($7::text[], $8::bigint[]) WITH ORDINALITY
                         AS w (budget_id, window_start, ord)
-                 JOIN spend s
-                   ON s.tenant_id = $1 AND s.budget_id = w.budget_id
-                  AND s.window_start = w.window_start
                  WHERE anchored_ok.ok AND marks_ok.ok
+               ), shown AS (
+                 SELECT w.ord, top.split, top.quantity
+                 FROM windows w
+                 CROSS JOIN LATERAL (
+                   SELECT t.split, t.quantity,
+                          row_number() OVER (ORDER BY t.quantity DESC, t.split) AS place
+                   FROM (
+                     SELECT s.split, s.quantity FROM spend s
+                     WHERE s.tenant_id = $1 AND s.budget_id = w.budget_id
+                       AND s.window_start = w.window_start
+                     ORDER BY s.quantity DESC, s.split
+                     LIMIT $9
+                   ) t
+                 ) top
+                 ORDER BY top.place, w.ord
+                 LIMIT $9
+               ), spent AS (
+                 SELECT ord, json_agg(json_build_object(
+                          'split', split, 'quantity', quantity::text
+                        )) AS spent
+                 FROM shown GROUP BY ord
+               ), counted AS (
+                 SELECT w.ord, c.splits, c.total, coalesce(spent.spent, '[]') AS spent
+                 FROM windows w
+                 CROSS JOIN LATERAL (
+                   SELECT count(*) AS splits, coalesce(sum(s.quantity), 0)::text AS total
+                   FROM spend s
+                   WHERE s.tenant_id = $1 AND s.budget_id = w.budget_id
+                     AND s.window_start = w.window_start
+                 ) c
+                 LEFT JOIN spent ON spent.ord = w.ord
                )
                SELECT EXISTS (SELECT 1 FROM current) AS "current!",
                       EXISTS (SELECT 1 FROM caller) AS "caller!",
                       (SELECT ok FROM anchored_ok) AS "anchored_ok!",
                       (SELECT ok FROM marks_ok) AS "marks_ok!",
                       coalesce((SELECT json_agg(json_build_object(
-                        'ord', ord, 'split', split, 'quantity', quantity
-                      )) FROM rows), '[]') AS "spend!: Json<Vec<FastSpendRow>>""#,
+                        'window', ord, 'splits', splits, 'total', total, 'spent', spent
+                      )) FROM counted), '[]') AS "windows!: Json<Vec<FastWindowRow>>""#,
             self.tenant.as_str(),
             snapshot.last_change,
             key.as_str(),
@@ -367,6 +434,7 @@ impl Ledger<'_> {
             &mark_values,
             &spend_ids as &[&str],
             &spend_starts,
+            room_for(&spend_ids),
         )
         .fetch_one(&mut *self.conn)
         .await
@@ -381,56 +449,43 @@ impl Ledger<'_> {
             return Ok(FastBudgets::Stale);
         }
 
-        let mut spend = vec![BTreeMap::new(); selected.len()];
-        for point in row.spend.0 {
-            let index = usize::try_from(point.ord - 1)
-                .ok()
-                .and_then(|bound| spend_indexes.get(bound).copied())
-                .ok_or_else(|| LedgerError::InvalidRow {
-                    what: "a budget's spend row",
-                    message: format!("there is no budget {}", point.ord),
-                })?;
-            spend[index].insert(
-                split(point.split)?,
-                total("a budget's spend", &point.quantity)?,
-            );
+        let mut spend = std::iter::repeat_with(WindowSpend::default)
+            .take(selected.len())
+            .collect::<Vec<_>>();
+        for row in row.windows.0 {
+            let index = bound_index(row.window, &spend_indexes)?;
+            spend[index] = WindowSpend::decode(row.splits, &row.total, row.spent)?;
         }
 
-        let mut states = Vec::with_capacity(selected.len());
-        for (index, cached) in selected.iter().enumerate() {
-            let budget = &cached.stated.budget;
-            let definition = &budget.definition;
-            let window = windows[index];
-            let totals = std::mem::take(&mut spend[index]);
-            let (limit_microdollars, spend) = match &definition.meters {
-                BudgetMeters::Microdollars(_) => {
-                    (Some(definition.limit.get()), microdollar_spend(&totals))
+        let states = selected
+            .iter()
+            .zip(windows)
+            .zip(spend)
+            .map(|((cached, window), spend)| {
+                let definition = &cached.stated.budget.definition;
+                match &definition.meters {
+                    BudgetMeters::Microdollars(_) => state_of(
+                        &cached.stated,
+                        window,
+                        Some(definition.limit.get()),
+                        spend,
+                        |_, spent| Priced::microdollars(spent),
+                    ),
+                    BudgetMeters::Units(meter) => {
+                        let schedule = snapshot.schedules.get(meter);
+                        let price_at = |at| schedule.and_then(|schedule| schedule.price_at(at));
+                        let price = window.and_then(|window| price_at(window.start));
+                        state_of(
+                            &cached.stated,
+                            window,
+                            limit_microdollars(definition.limit, price_at(self.now.get())),
+                            spend,
+                            |_, spent| Priced::whole_window(spent, price),
+                        )
+                    }
                 }
-                BudgetMeters::Units(meter) => {
-                    let schedule = snapshot.schedules.get(meter);
-                    let price_now = schedule.and_then(|s| s.price_at(self.now.get()));
-                    let window_price =
-                        window.and_then(|w| schedule.and_then(|s| s.price_at(w.start)));
-                    let parts = [PricedPart {
-                        price: window_price,
-                        spent: PartSpend::WholeWindow,
-                    }];
-                    (
-                        limit_microdollars(definition.limit, price_now),
-                        priced_spend(&totals, &parts),
-                    )
-                }
-            };
-            states.push(BudgetState {
-                definition: definition.clone(),
-                status: budget.status,
-                alerts: cached.stated.alerts.clone(),
-                window,
-                anchor: budget.anchor,
-                limit_microdollars,
-                spend,
-            });
-        }
+            })
+            .collect();
         Ok(FastBudgets::Hit(states))
     }
 
@@ -1084,9 +1139,10 @@ impl Ledger<'_> {
         }
     }
 
-    /// Each budget's state, in the order given: its current window and each split's spend there
-    /// (§3.1), for a budget in units each reservation priced at its meter's price when it was
-    /// made, for one in micro-dollars as kept, since each line was priced when it was charged.
+    /// Each budget's state, in the order given: its current window and its spend there (§3.1), of
+    /// the splits that spent the most ([`MAX_SPLITS`]) and of all of them together, for a budget
+    /// in units each reservation priced at its meter's price when it was made, for one in
+    /// micro-dollars as kept, since each line was priced when it was charged.
     ///
     /// However many budgets there are, it reads in at most three statements: the prices of the
     /// meters the budgets in units count, if there are any; the spend in every anchored budget's
@@ -1103,7 +1159,7 @@ impl Ledger<'_> {
             .iter()
             .map(|budget| budget.window_at(self.now))
             .collect::<Vec<_>>();
-        let mut spend = self.spend_in(budgets, &windows).await?;
+        let spend = self.spend_in(budgets, &windows).await?;
         // Each budget in units with a window, cut where its meter's price changes. A part that
         // spans the whole window holds all of its spend, unless its price has tiers; otherwise
         // the window is read part by part, each summing the reservations made in it by the step
@@ -1116,56 +1172,43 @@ impl Ledger<'_> {
                 _ => Vec::new(),
             })
             .collect::<Vec<_>>();
-        let mut between = self.spent_between(budgets, &windows, &periods).await?;
+        let mut between = self
+            .cost_between(budgets, &windows, &periods, &spend)
+            .await?;
 
-        let mut states = Vec::with_capacity(budgets.len());
-        for (index, budget) in budgets.iter().enumerate() {
-            let definition = &budget.definition;
-            let window = windows[index];
-            let totals = std::mem::take(&mut spend[index]);
-            let (limit_microdollars, spend) = match &schedules[index] {
-                None => (Some(definition.limit.get()), microdollar_spend(&totals)),
-                Some(schedule) => {
-                    let parts = periods[index]
-                        .iter()
-                        .enumerate()
-                        .map(|(part, period)| PricedPart {
-                            price: period.price,
-                            spent: if window.is_some_and(|window| period.spans(window))
-                                && period.price.is_none_or(|price| price.tiers.is_none())
-                            {
-                                PartSpend::WholeWindow
-                            } else {
-                                PartSpend::Between(
-                                    between.remove(&(index, part)).unwrap_or_default(),
-                                )
-                            },
-                        })
-                        .collect::<Vec<_>>();
-                    (
-                        limit_microdollars(definition.limit, schedule.price_at(self.now.get())),
-                        priced_spend(&totals, &parts),
-                    )
+        Ok(stated
+            .iter()
+            .zip(windows)
+            .zip(spend)
+            .enumerate()
+            .map(|(index, ((stated, window), spend))| {
+                let limit = stated.budget.definition.limit;
+                let Some(schedule) = &schedules[index] else {
+                    return state_of(stated, window, Some(limit.get()), spend, |_, spent| {
+                        Priced::microdollars(spent)
+                    });
+                };
+                let limit = limit_microdollars(limit, schedule.price_at(self.now.get()));
+                if let Some(cost) = between.remove(&index) {
+                    state_of(stated, window, limit, spend, |split, _| match split {
+                        Some(split) => cost.splits.get(split).copied().unwrap_or_default(),
+                        None => cost.total,
+                    })
+                } else {
+                    let price = window.and_then(|window| schedule.price_at(window.start));
+                    state_of(stated, window, limit, spend, |_, spent| {
+                        Priced::whole_window(spent, price)
+                    })
                 }
-            };
-            states.push(BudgetState {
-                definition: definition.clone(),
-                status: budget.status,
-                alerts: stated[index].alerts.clone(),
-                window,
-                anchor: budget.anchor,
-                limit_microdollars,
-                spend,
-            });
-        }
-        Ok(states)
+            })
+            .collect())
     }
 
     /// By each budget's index, the schedule of its meter for a budget in units, which prices its
     /// spend, and `None` for one in micro-dollars, whose spend was priced as it was charged; from
-    /// one read of the prices of every meter a budget in units counts, and none if there is none. Each meter's
-    /// prices are decoded the first time a budget counts it, so a price row that breaks a value
-    /// rule fails only a call that reads a budget in units on its meter.
+    /// one read of the prices of every meter a budget in units counts, and none if there is none.
+    /// Each meter's prices are decoded the first time a budget counts it, so a price row that
+    /// breaks a value rule fails only a call that reads a budget in units on its meter.
     async fn units_schedules(
         &mut self,
         budgets: &[&Budget],
@@ -1207,14 +1250,20 @@ impl Ledger<'_> {
             .collect()
     }
 
-    /// The spend in each budget's window, by split, as kept, by the budget's index, from one
-    /// read of every window (none for a budget without one, and no read if no budget has one).
+    /// The spend in each budget's window, as kept, by the budget's index, from one read of every
+    /// window (none for a budget without one, and no read if no budget has one). Of the splits, it
+    /// answers those with the highest places in their windows, by spend, as many as an answer has
+    /// room for ([`room_for`]). Postgres reads all of a window's splits, to count them and find the
+    /// ones that spent the most, but keeps and answers only those. No index is in order of spend:
+    /// it would have to change with every reservation (DESIGN.md, "Concurrency").
     async fn spend_in(
         &mut self,
         budgets: &[&Budget],
         windows: &[Option<Window>],
-    ) -> Result<Vec<BTreeMap<Split, Total>>, LedgerError> {
-        let mut spend = vec![BTreeMap::new(); budgets.len()];
+    ) -> Result<Vec<WindowSpend>, LedgerError> {
+        let mut spend = std::iter::repeat_with(WindowSpend::default)
+            .take(budgets.len())
+            .collect::<Vec<_>>();
         // The index of each budget with a window, in the order they are bound.
         let mut indexes = Vec::new();
         let mut ids = Vec::new();
@@ -1230,13 +1279,45 @@ impl Ledger<'_> {
             return Ok(spend);
         }
         let rows = sqlx::query!(
-            r#"SELECT w.budget AS "budget!", s.split, s.quantity::text AS "quantity!"
-               FROM unnest($2::text[], $3::bigint[]) WITH ORDINALITY AS w (budget_id, window_start, budget)
-               JOIN spend s
-                 ON s.tenant_id = $1 AND s.budget_id = w.budget_id AND s.window_start = w.window_start"#,
+            r#"WITH windows AS (
+                 SELECT * FROM unnest($2::text[], $3::bigint[]) WITH ORDINALITY
+                   AS w (budget_id, window_start, ord)
+               ), shown AS (
+                 SELECT w.ord, top.split, top.quantity
+                 FROM windows w
+                 CROSS JOIN LATERAL (
+                   SELECT t.split, t.quantity,
+                          row_number() OVER (ORDER BY t.quantity DESC, t.split) AS place
+                   FROM (
+                     SELECT s.split, s.quantity FROM spend s
+                     WHERE s.tenant_id = $1 AND s.budget_id = w.budget_id
+                       AND s.window_start = w.window_start
+                     ORDER BY s.quantity DESC, s.split
+                     LIMIT $4
+                   ) t
+                 ) top
+                 ORDER BY top.place, w.ord
+                 LIMIT $4
+               ), spent AS (
+                 SELECT ord, json_agg(json_build_object(
+                          'split', split, 'quantity', quantity::text
+                        )) AS spent
+                 FROM shown GROUP BY ord
+               )
+               SELECT w.ord AS "window!", counted.splits AS "splits!", counted.total AS "total!",
+                      coalesce(spent.spent, '[]') AS "spent!: Json<Vec<SpentRow>>"
+               FROM windows w
+               CROSS JOIN LATERAL (
+                 SELECT count(*) AS splits, coalesce(sum(s.quantity), 0)::text AS total
+                 FROM spend s
+                 WHERE s.tenant_id = $1 AND s.budget_id = w.budget_id
+                   AND s.window_start = w.window_start
+               ) counted
+               LEFT JOIN spent ON spent.ord = w.ord"#,
             self.tenant.as_str(),
             &ids as &[&str],
             &starts,
+            room_for(&ids),
         )
         .fetch_all(&mut *self.conn)
         .await
@@ -1244,38 +1325,35 @@ impl Ledger<'_> {
             doing: "reading budgets' spend",
         })?;
         for row in rows {
-            // `WITH ORDINALITY` counts from 1.
-            let index = usize::try_from(row.budget - 1)
-                .ok()
-                .and_then(|bound| indexes.get(bound).copied())
-                .ok_or_else(|| LedgerError::InvalidRow {
-                    what: "a budget's spend row",
-                    message: format!("there is no budget {}", row.budget),
-                })?;
-            spend[index].insert(split(row.split)?, total("a budget's spend", &row.quantity)?);
+            let index = bound_index(row.window, &indexes)?;
+            spend[index] = WindowSpend::decode(row.splits, &row.total, row.spent.0)?;
         }
         Ok(spend)
     }
 
-    /// The spend by split, and by the step of the part's price's tiers each reservation reached
-    /// (0 for the ordinary rate), in each part of the windows of the budgets whose `periods` cut
-    /// them or whose prices have tiers, of only the reservations made in the part, by the
-    /// budget's index and the part's; from one read of every such part, and none if there is
-    /// none. Each reservation falls in at most one of a window's parts, since they don't overlap.
-    /// One timed before its window, which only a budget's first window holds
-    /// (`Budget::window_at`), falls in the first part, and reaches the step of that part's price.
-    async fn spent_between(
+    /// What was spent in the windows of the budgets whose `periods` cut them or whose prices have
+    /// tiers cost, by the budget's index: of each split in its `spend`, and of all of its splits
+    /// together. From one read of every such window, and none if there is none, which sums only
+    /// the reservations made in each part, by the step of the part's price's tiers each reached
+    /// (0 for the ordinary rate). Each reservation falls in at most one of a window's parts,
+    /// since they don't overlap. One timed before its window, which only a budget's first window
+    /// holds (`Budget::window_at`), falls in the first part, and reaches the step of that part's
+    /// price.
+    async fn cost_between(
         &mut self,
         budgets: &[&Budget],
         windows: &[Option<Window>],
         periods: &[Vec<Period<'_>>],
-    ) -> Result<BTreeMap<(usize, usize), BTreeMap<Split, BTreeMap<usize, Total>>>, LedgerError>
-    {
-        // The parts of the windows cut, each by the budget's index and the part's, in the order
-        // they are bound.
+        spend: &[WindowSpend],
+    ) -> Result<BTreeMap<usize, PartsCost>, LedgerError> {
+        // The parts of the windows cut, each by the budget's index and the part's price, in the
+        // order they are bound.
         let mut cut = Vec::new();
         let (mut ids, mut window_starts) = (Vec::new(), Vec::new());
         let (mut starts, mut ends, mut tiered) = (Vec::new(), Vec::new(), Vec::new());
+        // The splits shown, each with its budget's index, which the parts carry too.
+        let (mut owners, mut shown_owners, mut shown) = (Vec::new(), Vec::new(), Vec::new());
+        let mut costs = BTreeMap::new();
         for (index, ((budget, window), periods)) in
             budgets.iter().zip(windows).zip(periods).enumerate()
         {
@@ -1288,26 +1366,40 @@ impl Ledger<'_> {
             {
                 continue;
             }
-            for (part, period) in periods.iter().enumerate() {
-                cut.push((index, part));
+            costs.insert(index, PartsCost::default());
+            let owner = i64::try_from(index).map_err(invalid("a budget's index"))?;
+            for period in periods {
+                cut.push((index, period.price));
                 ids.push(budget.definition.id.as_str());
                 window_starts.push(window.start);
                 starts.push(period.start);
                 ends.push(period.end);
                 tiered.push(has_tiers(period));
+                owners.push(owner);
+            }
+            for split in spend[index].spent.keys() {
+                shown_owners.push(owner);
+                shown.push(Json(split));
             }
         }
-        let mut parts = BTreeMap::new();
         if cut.is_empty() {
-            return Ok(parts);
+            return Ok(costs);
         }
+        // Each part's spend at each step, over every split, priced once all of it is added up.
+        let mut totals: BTreeMap<(usize, usize), Total> = BTreeMap::new();
         // A part whose price has tiers reads each charge's step from its reservation's lines; a
-        // part whose price has none skips that, as every charge there is at step 0.
-        let rows = sqlx::query!(
-            r#"SELECT p.part AS "part!", c.split, s.step AS "step!",
+        // part whose price has none skips that, as every charge there is at step 0. The splits the
+        // state leaves out are summed together, with a null split. `IN` hashes the splits shown
+        // once, whatever the planner's statistics say of a new budget's charges. Its rows are
+        // priced as they arrive, so what it holds depends on the splits shown and the prices, not
+        // on how many parts each split spent in.
+        let mut rows = sqlx::query!(
+            r#"SELECT p.part AS "part!", t.split AS "split?", s.step AS "step!",
                       sum(c.amount)::text AS "quantity!"
-               FROM unnest($2::text[], $3::bigint[], $4::bigint[], $5::bigint[], $6::boolean[])
-                 WITH ORDINALITY AS p (budget_id, window_start, start_at, end_at, tiered, part)
+               FROM unnest($2::text[], $3::bigint[], $4::bigint[], $5::bigint[], $6::boolean[],
+                           $7::bigint[])
+                 WITH ORDINALITY
+                 AS p (budget_id, window_start, start_at, end_at, tiered, owner, part)
                JOIN charges c
                  ON c.tenant_id = $1 AND c.budget_id = p.budget_id AND c.window_start = p.window_start
                JOIN reservations r
@@ -1315,42 +1407,119 @@ impl Ledger<'_> {
                  AND greatest(r.reserved_at, c.window_start) >= p.start_at
                  AND greatest(r.reserved_at, c.window_start) < p.end_at
                CROSS JOIN LATERAL (
+                 SELECT CASE WHEN (p.owner, c.split)
+                               IN (SELECT * FROM unnest($8::bigint[], $9::jsonb[]))
+                   THEN c.split END AS split
+               ) t
+               CROSS JOIN LATERAL (
                  SELECT CASE WHEN p.tiered
                    THEN price_step($1, c.reservation_id, c.meter_id,
                                    greatest(r.reserved_at, c.window_start))
                    ELSE 0 END AS step
                ) s
-               GROUP BY p.part, c.split, s.step"#,
+               GROUP BY p.part, t.split, s.step"#,
             self.tenant.as_str(),
             &ids as &[&str],
             &window_starts,
             &starts,
             &ends,
             &tiered,
+            &owners,
+            &shown_owners,
+            &shown as _,
         )
-        .fetch_all(&mut *self.conn)
-        .await
-        .context(QuerySnafu {
+        .fetch(&mut *self.conn);
+        while let Some(row) = rows.try_next().await.context(QuerySnafu {
             doing: "reading budgets' spend by price",
-        })?;
-        for row in rows {
+        })? {
             // `WITH ORDINALITY` counts from 1.
-            let key = usize::try_from(row.part - 1)
+            let (part, (index, price)) = usize::try_from(row.part - 1)
                 .ok()
-                .and_then(|bound| cut.get(bound).copied())
+                .and_then(|part| Some((part, *cut.get(part)?)))
                 .ok_or_else(|| LedgerError::InvalidRow {
                     what: "a price period",
                     message: format!("there is no part {}", row.part),
                 })?;
             let step = usize::try_from(row.step).map_err(invalid("a step of a price's tiers"))?;
-            parts
-                .entry(key)
-                .or_insert_with(BTreeMap::new)
-                .entry(split(row.split)?)
-                .or_insert_with(BTreeMap::new)
-                .insert(step, total("a budget's spend by price", &row.quantity)?);
+            let spent = total("a budget's spend by price", &row.quantity)?;
+            *totals.entry((part, step)).or_default() += spent;
+            if let Some(shown) = row.split {
+                costs
+                    .entry(index)
+                    .or_default()
+                    .splits
+                    .entry(split(shown)?)
+                    .or_default()
+                    .add(spent, price, step);
+            }
         }
-        Ok(parts)
+        for ((part, step), spent) in totals {
+            let (index, price) = cut[part];
+            costs
+                .entry(index)
+                .or_default()
+                .total
+                .add(spent, price, step);
+        }
+        Ok(costs)
+    }
+}
+
+/// How many splits an answer with these budgets' windows has room for: [`MAX_SPLITS`], or one each
+/// if there are more budgets than that.
+fn room_for(windows: &[&str]) -> i64 {
+    i64::try_from(windows.len().max(MAX_SPLITS)).unwrap_or(i64::MAX)
+}
+
+/// The budget's index in `indexes` that a statement's `WITH ORDINALITY`, which counts from 1,
+/// numbered `ord`.
+fn bound_index(ord: i64, indexes: &[usize]) -> Result<usize, LedgerError> {
+    usize::try_from(ord - 1)
+        .ok()
+        .and_then(|bound| indexes.get(bound).copied())
+        .ok_or_else(|| LedgerError::InvalidRow {
+            what: "a budget's spend row",
+            message: format!("there is no budget {ord}"),
+        })
+}
+
+/// A budget's state, from what was read of it. `cost_of` prices the spend it is given: a split's,
+/// or, for no split, all of them together.
+fn state_of(
+    stated: &Stated,
+    window: Option<Window>,
+    limit_microdollars: Option<u64>,
+    spend: WindowSpend,
+    cost_of: impl Fn(Option<&Split>, Total) -> Priced,
+) -> BudgetState {
+    let budget = &stated.budget;
+    let total = cost_of(None, spend.total);
+    BudgetState {
+        definition: budget.definition.clone(),
+        status: budget.status,
+        alerts: stated.alerts.clone(),
+        window,
+        anchor: budget.anchor,
+        limit_microdollars,
+        spend: spend
+            .spent
+            .into_iter()
+            .map(|(split, quantity)| {
+                let cost = cost_of(Some(&split), quantity);
+                BudgetSpend {
+                    split,
+                    quantity: quantity.report(),
+                    microdollars: cost.microdollars.report(),
+                    unpriced: cost.unpriced.report(),
+                }
+            })
+            .collect(),
+        splits: spend.splits,
+        total: BudgetTotal {
+            quantity: spend.total.report(),
+            microdollars: total.microdollars.report(),
+            unpriced: total.unpriced.report(),
+        },
     }
 }
 

@@ -42,6 +42,7 @@ mod store_pool;
 mod store_reconcile;
 mod store_retention;
 mod store_slack;
+mod store_splits;
 mod store_statements;
 mod store_support;
 mod store_tenants;

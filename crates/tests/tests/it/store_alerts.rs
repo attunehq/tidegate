@@ -11,7 +11,9 @@ use tidegate_domain::model::{
     AlertAddress, AlertPreference, AlertSet, BudgetState, BudgetStatus, KeyRole,
 };
 use tidegate_domain::num::Quantity;
-use tidegate_domain::rules::alerts::{ALERT_COOLDOWN_MS, MAIL_KEPT_MS, MAIL_LEASE_MS};
+use tidegate_domain::rules::alerts::{
+    ALERT_COOLDOWN_MS, FIRED_SPLITS, MAIL_KEPT_MS, MAIL_LEASE_MS,
+};
 use tidegate_domain::site::Origin;
 use tidegate_store::clock::Clock;
 use tidegate_store::ledger::{AlertsChecked, Deliveries, check_alerts, confirm_alert_address};
@@ -19,8 +21,8 @@ use tidegate_store::outbox::{Failed, Outbox, Retry};
 use tidegate_store::tenants::Tenant;
 
 use crate::store_ledger_fixture::{
-    DAY, HOUR, Org, admin, admin_id, allowed, create_key, decode, member, member_id, october,
-    refusal,
+    DAY, HOUR, MEMBER_EACH, Org, admin, admin_id, allowed, create_key, decode, make_reservations,
+    member, member_id, october, refusal,
 };
 
 /// How a deployment that sends mail and posts nothing to Slack delivers.
@@ -477,6 +479,63 @@ async fn a_split_budget_fires_for_each_split_in_one_mail_to_each_recipient() {
         "{body}"
     );
     assert!(!body.contains("team=web"), "{body}");
+}
+
+/// A budget split by a label with a value for every reservation has a split for each, and an alert
+/// says how many reached its limit, but fires for only so many in a window.
+#[tokio::test]
+async fn an_alert_counts_every_split_it_fires_for_and_records_the_highest_spending() {
+    let made = usize::try_from(FIRED_SPLITS).unwrap() + 2;
+    let watched = Watched::new(october() + 9 * HOUR).await;
+    watched.sign_in(&admin_id()).await;
+    make_reservations(
+        watched.pool(),
+        &watched.org.id,
+        "tokens",
+        october(),
+        made,
+        MEMBER_EACH,
+    )
+    .await;
+    watched
+        .budget("by-member", 1, json!({ "splitBy": ["member"] }))
+        .await;
+    watched
+        .set_alerts("by-member", json!([{ "kind": "spent", "percent": 100 }]))
+        .await
+        .unwrap();
+    // The last two spend more, though their names sort last.
+    for (id, member) in [("more-1", "m01001"), ("more-2", "m01002")] {
+        let settled = decode(
+            json!({ "id": id, "quantities": { "tokens": 0 }, "labels": { "member": member } }),
+        );
+        allowed(watched.tenant().reserve(&watched.manager, &settled).await).unwrap();
+        let settled = decode(json!({ "id": id, "quantities": { "tokens": 5 } }));
+        allowed(watched.tenant().settle(&watched.manager, &settled).await).unwrap();
+    }
+
+    let checked = watched.check().await;
+
+    let recorded = usize::try_from(FIRED_SPLITS).unwrap();
+    assert_eq!((checked.fired, checked.mailed), (recorded, 1));
+    let body = &watched.bodies().await[0];
+    assert!(
+        body.contains("- member=m01002: 6 tokens units spent"),
+        "{body}"
+    );
+    assert!(body.contains("and 982 more"), "{body}");
+    let last: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM alert_firings WHERE split = '{\"member\": \"m01002\"}')",
+    )
+    .fetch_one(watched.pool())
+    .await
+    .unwrap();
+    assert!(last, "the split that spent the most was not recorded");
+
+    // It has fired for as many as it does in a window, so the two left wait for the next.
+    watched.org.clock.advance(ALERT_COOLDOWN_MS + 1);
+    assert_eq!(watched.check().await.fired, 0);
+    assert_eq!(watched.outbox().await.len(), 1);
 }
 
 #[tokio::test]
