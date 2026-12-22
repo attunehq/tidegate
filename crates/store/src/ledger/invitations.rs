@@ -40,7 +40,7 @@ pub struct Invitation<'a> {
 pub enum Mailed {
     /// It is queued, to go out once the call commits.
     Queued,
-    /// It isn't: the address, or the inviter, has had the day's invitation mail.
+    /// It isn't: the invitee's mailbox, or the inviter, has had the day's invitation mail.
     Capped,
 }
 
@@ -52,7 +52,9 @@ impl Mailed {
 }
 
 /// Queues the mail of `invitation` to `tenant`, at `now`, on `connection`, inside the caller's
-/// transaction, unless the invitee's address or the inviter has had the day's invitation mail.
+/// transaction, unless the invitee's mailbox or the inviter has had the day's invitation mail.
+/// The mail is counted by mailbox ([`Email::mailbox`]), so an address and its tags share one cap;
+/// mail an older build queued has none, and counts by its address.
 /// A failure fails the call, which rolls back.
 /// Two statements: the organization, the inviter, and the day's mail counted, then the mail.
 ///
@@ -70,7 +72,8 @@ pub async fn mail_invitation(
         r#"SELECT (SELECT name FROM tenants WHERE id = $1) AS organization,
                   (SELECT email FROM people WHERE id = $2) AS inviter_email,
                   (SELECT name FROM people WHERE id = $2) AS inviter_name,
-                  count(*) FILTER (WHERE recipient = $3) AS "to_address!",
+                  count(*) FILTER (WHERE coalesce(mailbox = $6, recipient = $3))
+                    AS "to_mailbox!",
                   count(*) FILTER (WHERE requested_by = $2) AS "from_inviter!"
            FROM outbox
            WHERE kind = 'invitation' AND created_at > $4 - $5::bigint"#,
@@ -79,13 +82,14 @@ pub async fn mail_invitation(
         invitation.invitee.as_str(),
         now,
         INVITATION_CAP_MS,
+        invitation.invitee.mailbox(),
     )
     .fetch_one(&mut *connection)
     .await
     .context(QuerySnafu {
         doing: "counting the day's invitation mail",
     })?;
-    if !may_mail_invitation(row.to_address, row.from_inviter) {
+    if !may_mail_invitation(row.to_mailbox, row.from_inviter) {
         return Ok(Mailed::Capped);
     }
     let organization = row
@@ -114,7 +118,7 @@ pub async fn mail_invitation(
     });
     let queued = [Queued {
         tenant,
-        recipient: invitation.invitee.as_str(),
+        recipient: invitation.invitee,
         letter: &letter,
         kind: MailKind::Invitation,
         requested_by: Some(invitation.inviter),

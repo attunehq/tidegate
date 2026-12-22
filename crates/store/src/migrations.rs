@@ -16,7 +16,7 @@ use sqlx::{PgConnection, PgPool, Postgres};
 /// `/ready` reports one. A newer schema is fine: each migration leaves the schema usable by the
 /// build before it, except 5 (the move from the TypeScript server) and 6 (the tenant's lock),
 /// which their deploys step over (docs/deploy.md).
-pub const REQUIRED_VERSION: i32 = 23;
+pub const REQUIRED_VERSION: i32 = 24;
 
 // The Postgres schema, one database for every tenant. Each table carries its tenant's id, and
 // every key and reference starts with it, so no row can name another tenant's. Text columns
@@ -1008,6 +1008,13 @@ const MIGRATIONS: &[&[&str]] = &[
         r"ALTER TABLE slack_channels ADD COLUMN no_budgets boolean NOT NULL DEFAULT false",
         // Whether the channel an admin is adding is to get access changes.
         r"ALTER TABLE slack_installs ADD COLUMN access_changes boolean NOT NULL DEFAULT false",
+    ],
+    // 24: the mailbox each mail goes to, which the day's mail caps count by.
+    &[
+        // `Email::mailbox` of the recipient, so an address and its tags share one mailbox. Null
+        // for mail queued before this version and by the build before, which the caps count by
+        // its recipient; mail is kept a week, and the caps look back a day.
+        r#"ALTER TABLE outbox ADD COLUMN mailbox text COLLATE "C""#,
     ],
 ];
 

@@ -1,9 +1,12 @@
 import { Option, Schema } from "effect";
 import { describe, expect, it } from "vitest";
+import openapi from "../crates/server/assets/openapi.json" with { type: "json" };
+import emails from "./email-cases.json" with { type: "json" };
 import {
   BudgetDefinition,
   BudgetName,
   Change,
+  Email,
   MAX_LABELS,
   NewBudget,
   SpendQuery,
@@ -11,6 +14,28 @@ import {
 
 const hour = 60 * 60 * 1000;
 const october = Date.parse("2026-10-01T00:00Z");
+
+describe("Email", () => {
+  const isEmail = Schema.is(Email);
+  // The server publishes its rule in the API's description, which is generated from it.
+  const published = new RegExp(openapi.components.schemas.Email.pattern);
+
+  it.each(emails.addresses)("takes %j, as the server and its published pattern do", (address) => {
+    expect(isEmail(address)).toBe(true);
+    expect(published.test(address)).toBe(true);
+  });
+
+  it.each(emails.others)("refuses %j, as the server and its published pattern do", (other) => {
+    expect(isEmail(other)).toBe(false);
+    expect(published.test(other)).toBe(false);
+  });
+
+  it("is at most 254 characters", () => {
+    expect(isEmail(`${"a".repeat(249)}@b.co`)).toBe(true);
+    expect(isEmail(`${"a".repeat(250)}@b.co`)).toBe(false);
+    expect(openapi.components.schemas.Email.maxLength).toBe(254);
+  });
+});
 
 describe("BudgetDefinition", () => {
   const budget = (fields: Record<string, unknown>) => ({

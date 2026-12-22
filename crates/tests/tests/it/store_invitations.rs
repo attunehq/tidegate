@@ -172,6 +172,46 @@ async fn an_address_gets_three_invitations_a_day_from_every_organization_and_mor
 }
 
 #[tokio::test]
+async fn an_address_counts_every_invitation_to_its_mailbox_whatever_name_it_was_given() {
+    let org = Org::new(october() + 9 * HOUR).await;
+    let mut mailed = Vec::new();
+    for address in [
+        "sam@example.test",
+        "sam+1@example.test",
+        "sam+2@example.test",
+        "sam+3@example.test",
+        // A dot is part of the name anywhere but at Gmail, so this is someone else.
+        "s.am@example.test",
+        "ada.l@gmail.com",
+        "a.dal@gmail.com",
+        "adal+x@googlemail.com",
+        "adal@gmail.com",
+    ] {
+        if add(&org, &org.id, address, true).await.mailed {
+            mailed.push(address);
+        }
+    }
+
+    let expected = [
+        "sam@example.test",
+        "sam+1@example.test",
+        "sam+2@example.test",
+        "s.am@example.test",
+        "ada.l@gmail.com",
+        "a.dal@gmail.com",
+        "adal+x@googlemail.com",
+    ];
+    assert_eq!(mailed, expected);
+    // Each went to the address as given, not to the mailbox it was counted by.
+    let recipients: Vec<String> = invitations(&org.database.pool)
+        .await
+        .into_iter()
+        .map(|(recipient, _, _)| recipient)
+        .collect();
+    assert_eq!(recipients, expected);
+}
+
+#[tokio::test]
 async fn an_admin_has_fifty_invitations_mailed_a_day_across_every_organization() {
     let org = Org::new(october() + 9 * HOUR).await;
     let pool = &org.database.pool;

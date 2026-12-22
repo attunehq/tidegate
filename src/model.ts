@@ -80,11 +80,16 @@ export const PersonId = Schema.String.check(
 export type PersonId = typeof PersonId.Type;
 
 /**
- * An email address, in lower case, as people are added by and Google names them. Only its shape
- * is checked: Google says whether a person holds it, when they sign in.
+ * An email address, in lower case, as people are added by and Google names them: the plain ASCII
+ * address alone (a dot-atom, `@`, and a domain of letter-digit-hyphen labels with at least one
+ * dot), with no name, brackets, quotes, or comments. Only its form is checked: Google says whether
+ * a person holds it, when they sign in.
  */
 export const Email = Schema.String.check(
-  Schema.isPattern(/^[^\sA-Z@]+@[^\sA-Z@]+\.[^\sA-Z@]+$/),
+  Schema.isPattern(
+    /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/,
+    { message: "Enter a plain email address, such as ada@example.com" },
+  ),
   Schema.isMaxLength(254),
 );
 

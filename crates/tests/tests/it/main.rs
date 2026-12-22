@@ -55,6 +55,7 @@ mod server_github_sign_in;
 mod server_google;
 mod server_http;
 mod server_load;
+mod server_mail;
 mod server_mcp;
 mod server_mcp_store;
 mod server_oauth;

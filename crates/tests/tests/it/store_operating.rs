@@ -1,5 +1,6 @@
 //! The operating guide's queries (`docs/operating.md`), run against the schema the migrations
-//! make, so a schema change that breaks one fails here rather than during an incident.
+//! make, so a schema change that breaks one fails here rather than during an incident. So does
+//! the deployment guide's query for emails on file that break the email rule.
 //!
 //! The budgets query works out each budget's current window in SQL, so it must agree with the
 //! domain's window rule (`rules::windows::window_at`) on every kind of window. The tenant is
@@ -10,6 +11,7 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgPool};
+use tidegate_domain::ids::Email;
 use tidegate_domain::model::WindowLength;
 use tidegate_domain::num::Timestamp;
 use tidegate_domain::rules::windows::window_at;
@@ -21,14 +23,20 @@ use crate::store_ledger_fixture::{Org, allowed, create_key, decode, json_of};
 use crate::support::{TestDatabase, accept};
 
 const OPERATING: &str = include_str!("../../../../docs/operating.md");
+const DEPLOY: &str = include_str!("../../../../docs/deploy.md");
 
 const HOUR: i64 = 60 * 60 * 1000;
 const DAY: i64 = 24 * HOUR;
 
 /// The body of every fenced `sql` block in the operating guide, in order.
 fn queries() -> Vec<&'static str> {
+    queries_in(OPERATING)
+}
+
+/// The body of every fenced `sql` block in `guide`, in order.
+fn queries_in(guide: &'static str) -> Vec<&'static str> {
     let mut blocks = Vec::new();
-    let mut rest = OPERATING;
+    let mut rest = guide;
     while let Some(open) = rest.find("```sql\n") {
         let body = &rest[open + "```sql\n".len()..];
         let Some(close) = body.find("```") else {
@@ -702,4 +710,43 @@ async fn budget_history_lists_each_status_change_beside_definitions_and_limits()
             row("BudgetDefined", None, None),
         ]
     );
+}
+
+#[tokio::test]
+async fn the_deployment_guide_finds_exactly_the_emails_on_file_that_break_the_email_rule() {
+    let database = TestDatabase::new().await;
+    let [query] = queries_in(DEPLOY)[..] else {
+        panic!("the deployment guide has one query");
+    };
+    let cases: Value =
+        serde_json::from_str(include_str!("../../../../src/email-cases.json")).unwrap();
+    let mut expected = Vec::new();
+    for (kind, breaks) in [("addresses", false), ("others", true)] {
+        for email in cases[kind].as_array().unwrap() {
+            let email = email.as_str().unwrap();
+            // Postgres text can't hold U+0000, so no such email is on file.
+            if email.contains('\0') {
+                continue;
+            }
+            assert_eq!(Email::parse(email).is_err(), breaks, "{email:?}");
+            sqlx::query("INSERT INTO people (id, email, created_at) VALUES ($1, $1, 0)")
+                .bind(email)
+                .execute(&database.pool)
+                .await
+                .unwrap();
+            if breaks {
+                expected.push(email.to_owned());
+            }
+        }
+    }
+
+    let found: Vec<(String, String, String)> = sqlx::query_as(AssertSqlSafe(query))
+        .fetch_all(&database.pool)
+        .await
+        .unwrap();
+
+    let mut found: Vec<String> = found.into_iter().map(|(_, _, email)| email).collect();
+    found.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(found, expected);
 }
