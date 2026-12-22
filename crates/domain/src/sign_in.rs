@@ -285,6 +285,16 @@ pub enum CallbackRefusal {
         /// The email Google reported.
         email: String,
     },
+    /// The Google account is no person's yet, and it doesn't prove its email
+    /// ([`ProviderAccount::proves_email`](crate::policy::ProviderAccount::proves_email)), so
+    /// it is neither matched to a person by the email nor made one. The same whether or not
+    /// Tidegate knows the email. 403 `Google can't confirm your email`.
+    EmailNotProven {
+        /// The email Google reported.
+        email: String,
+        /// Whether this Tidegate signs people in with GitHub too, which the page then suggests.
+        github: bool,
+    },
     /// No person signs in with this account of the provider's: no admin added them by it, and no
     /// one linked it. 403 `GitHub isn't linked`.
     NotLinked {
@@ -319,6 +329,7 @@ impl CallbackRefusal {
             Self::Off { .. } => StatusCode::NOT_FOUND,
             Self::ProviderFailed { .. } => StatusCode::BAD_GATEWAY,
             Self::NotInvited { .. }
+            | Self::EmailNotProven { .. }
             | Self::NotLinked { .. }
             | Self::EmailHeld { .. }
             | Self::NotAdmitted { .. } => StatusCode::FORBIDDEN,
@@ -335,6 +346,7 @@ impl CallbackRefusal {
                 "Not signed in".to_owned()
             }
             Self::NotInvited { .. } => "Not in Tidegate yet".to_owned(),
+            Self::EmailNotProven { .. } => "Google can't confirm your email".to_owned(),
             Self::NotLinked { provider } => format!("{} isn't linked", provider.title()),
             Self::EmailHeld { .. } => "Email already in use".to_owned(),
             Self::LinkedElsewhere { .. } => "Linked to someone else".to_owned(),
@@ -374,6 +386,20 @@ impl CallbackRefusal {
                 &format!(
                     "<p>Couldn't complete sign-in with {}. Please try again.</p>",
                     provider.title()
+                ),
+            ),
+            Self::EmailNotProven { email, github } => error_page(
+                &self.title(),
+                &format!(
+                    "<p>Google can't confirm that <strong>{}</strong> is yours, because this
+        isn't a Gmail or Google Workspace account. Sign in with a Gmail or Google Workspace account
+        that an admin has added to Tidegate, or ask an admin to add {} in Settings → People.</p>",
+                    escape_html(email),
+                    if *github {
+                        "your GitHub username"
+                    } else {
+                        "yours"
+                    }
                 ),
             ),
             Self::NotLinked { provider } => error_page(

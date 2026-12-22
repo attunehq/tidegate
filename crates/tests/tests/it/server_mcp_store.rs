@@ -258,7 +258,7 @@ async fn refuses_any_token_but_an_agents_and_an_agent_whose_person_left_the_orga
                 subject: "google-admin".to_owned(),
                 email: "admin@example.test".to_owned(),
                 name: None,
-                hosted_domain: None,
+                hosted_domain: Some("example.test".to_owned()),
             },
             server.state.sign_in_policy.as_ref(),
         )

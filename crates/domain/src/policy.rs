@@ -7,7 +7,7 @@
 use std::fmt::Debug;
 
 use crate::github::GitHubAccount;
-use crate::google::GoogleAccount;
+use crate::google::{self, GoogleAccount};
 use crate::model::SignInProvider;
 use crate::sign_in::CallbackRefusal;
 
@@ -19,13 +19,28 @@ pub struct ProviderAccount {
     pub provider: SignInProvider,
     /// The account's stable id at the provider.
     pub subject: String,
-    /// Its verified email address, in lower case.
+    /// Its email address, as the provider reports it, in lower case. Only
+    /// [`proves_email`](Self::proves_email) says whether the person holds it.
     pub email: String,
     /// The person's name, if the provider gave one.
     pub name: Option<String>,
     /// The domain whose owner manages the account, in lower case, if the provider names one
     /// (Google's `hd`).
     pub hosted_domain: Option<String>,
+}
+
+impl ProviderAccount {
+    /// Whether the account is proof that the person holds its email. A Google account is where
+    /// Google is authoritative for the address ([`google::is_authoritative`]). A GitHub account
+    /// always is: its email here is the no-reply address GitHub gives that account alone.
+    pub fn proves_email(&self) -> bool {
+        match self.provider {
+            SignInProvider::Google => {
+                google::is_authoritative(&self.email, self.hosted_domain.as_deref())
+            }
+            SignInProvider::GitHub => true,
+        }
+    }
 }
 
 impl From<GoogleAccount> for ProviderAccount {
@@ -65,7 +80,7 @@ pub enum Admission {
 }
 
 /// What becomes of a sign-in whose account matches no person, by its subject at its provider or
-/// by its email.
+/// by its email, and proves the email it names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unmatched {
     /// It is refused: the person isn't in Tidegate yet.
@@ -88,7 +103,8 @@ pub enum Joining {
 /// The sign-in policy: questions each answered without I/O.
 ///
 /// Sign-in and linking ask [`admit`](Self::admit) first, then sign-in asks
-/// [`unmatched`](Self::unmatched) of an account no person has, and every refusal page asks
+/// [`unmatched`](Self::unmatched) of an account no person has, unless the account doesn't prove
+/// its email ([`ProviderAccount::proves_email`]), which is always refused, and every refusal page asks
 /// [`refusal_message`](Self::refusal_message), and adding a member asks
 /// [`joining`](Self::joining).
 pub trait SignInPolicy: Debug + Send + Sync {
@@ -99,7 +115,9 @@ pub trait SignInPolicy: Debug + Send + Sync {
         Admission::Admit
     }
 
-    /// What becomes of a sign-in whose account matches no person.
+    /// What becomes of a sign-in whose account matches no person. Never asked of an account that
+    /// doesn't prove its email, since a person made from it would hold an address that may be
+    /// someone else's.
     fn unmatched(&self, account: &ProviderAccount) -> Unmatched;
 
     /// The text a refusal page shows in place of its own, as a deployment words it: say, who to

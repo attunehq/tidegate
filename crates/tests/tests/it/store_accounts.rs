@@ -126,13 +126,22 @@ async fn invited(pool: &PgPool, email: &str, role: &str) -> (TenantId, PersonId)
     (tenant, person)
 }
 
+/// A Google Workspace account of the domain its email is at.
 fn google(subject: &str, email: &str, name: Option<&str>) -> ProviderAccount {
     ProviderAccount {
         provider: SignInProvider::Google,
         subject: subject.to_owned(),
         email: email.to_owned(),
         name: name.map(str::to_owned),
+        hosted_domain: email.split_once('@').map(|(_, domain)| domain.to_owned()),
+    }
+}
+
+/// A Google account no domain manages, with an address elsewhere that Google checked once.
+fn unmanaged(subject: &str, email: &str) -> ProviderAccount {
+    ProviderAccount {
         hosted_domain: None,
+        ..google(subject, email, None)
     }
 }
 
@@ -169,6 +178,7 @@ fn signed_in(result: &SignIn) -> PersonId {
         SignIn::SignedIn { person, .. } => person.clone(),
         refused @ (SignIn::NotInvited { .. }
         | SignIn::EmailHeld { .. }
+        | SignIn::EmailNotProven { .. }
         | SignIn::NotAdmitted { .. }) => panic!("expected a sign-in, but got {refused:?}"),
     }
 }
@@ -179,8 +189,23 @@ fn not_invited(result: &SignIn) -> String {
         SignIn::NotInvited { email } => email.clone(),
         other @ (SignIn::SignedIn { .. }
         | SignIn::EmailHeld { .. }
+        | SignIn::EmailNotProven { .. }
         | SignIn::NotAdmitted { .. }) => {
             panic!("expected NotInvited, but got {other:?}")
+        }
+    }
+}
+
+/// The email `sign_in` refused as one the account doesn't prove, failing the test if it answered
+/// anything else.
+fn email_not_proven(result: &SignIn) -> String {
+    match result {
+        SignIn::EmailNotProven { email } => email.clone(),
+        other @ (SignIn::SignedIn { .. }
+        | SignIn::NotInvited { .. }
+        | SignIn::EmailHeld { .. }
+        | SignIn::NotAdmitted { .. }) => {
+            panic!("expected EmailNotProven, but got {other:?}")
         }
     }
 }
@@ -192,6 +217,7 @@ fn email_held(result: &SignIn) -> String {
         SignIn::EmailHeld { email } => email.clone(),
         other @ (SignIn::SignedIn { .. }
         | SignIn::NotInvited { .. }
+        | SignIn::EmailNotProven { .. }
         | SignIn::NotAdmitted { .. }) => {
             panic!("expected EmailHeld, but got {other:?}")
         }
@@ -263,6 +289,97 @@ mod signing_in {
         assert_eq!(email_held(&second), email);
     }
 
+    #[tokio::test]
+    async fn matches_an_email_only_from_an_account_google_is_authoritative_for() {
+        let fixture = Fixture::new().await;
+        let accounts = &fixture.accounts;
+        let email = "ada@example.test";
+        let (_, person) = invited(fixture.pool(), email, "admin").await;
+
+        // Google checked once that someone could read mail there, and names no domain that manages
+        // the account. The refusal is the same for an address no one has.
+        let known = accounts
+            .sign_in(&unmanaged("google-unmanaged", email), &Closed)
+            .await
+            .unwrap();
+        assert_eq!(email_not_proven(&known), email);
+        let unknown = accounts
+            .sign_in(
+                &unmanaged("google-unmanaged", "nobody@example.test"),
+                &Closed,
+            )
+            .await
+            .unwrap();
+        assert_eq!(email_not_proven(&unknown), "nobody@example.test");
+        assert_eq!(identities_of(fixture.pool(), &person).await, []);
+
+        // The person's own Workspace account is still their first.
+        let managed = accounts
+            .sign_in(&managed("google-ada", email, "example.test"), &Closed)
+            .await
+            .unwrap();
+        assert_eq!(signed_in(&managed), person);
+
+        // Nor does the refusal change once someone signs in with the address.
+        let held = accounts
+            .sign_in(&unmanaged("google-unmanaged", email), &Closed)
+            .await
+            .unwrap();
+        assert_eq!(email_not_proven(&held), email);
+
+        // A Gmail address is Google's own, so its account names no domain.
+        let gmail = "ada.lovelace@gmail.com";
+        sqlx::query("INSERT INTO people (id, email, created_at) VALUES ('user_gmail', $1, 0)")
+            .bind(gmail)
+            .execute(fixture.pool())
+            .await
+            .unwrap();
+        let signed = accounts
+            .sign_in(&unmanaged("google-gmail", gmail), &Closed)
+            .await
+            .unwrap();
+        assert_eq!(signed_in(&signed).as_str(), "user_gmail");
+    }
+
+    #[tokio::test]
+    async fn signs_in_the_person_an_account_is_linked_to_whatever_its_email_proves() {
+        let fixture = Fixture::new().await;
+        let accounts = &fixture.accounts;
+        let (_, person) = invited(fixture.pool(), "ada@example.test", "member").await;
+        // A signed-in person may link it: from then on it is found by its subject.
+        let account = unmanaged("google-unmanaged", "ada@elsewhere.test");
+        accounts
+            .begin_link(&person, account.provider, &state(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            accounts
+                .finish_link(&account, &state(1), &Closed)
+                .await
+                .unwrap(),
+            Link::Linked {
+                person: person.clone()
+            }
+        );
+
+        let result = accounts.sign_in(&account, &Closed).await.unwrap();
+
+        assert_eq!(signed_in(&result), person);
+        let SignIn::SignedIn { token, .. } = result else {
+            panic!("not signed in");
+        };
+        // The session keeps what Google reported, naming no domain, which tells whoever reads the
+        // email that it proves nothing.
+        let session = accounts.session(token.expose()).await.unwrap().unwrap();
+        assert_eq!(session.email.as_deref(), Some("ada@elsewhere.test"));
+        assert_eq!(session.hosted_domain, None);
+        // Their own email is as it was.
+        assert_eq!(
+            accounts.account(&person).await.unwrap().person.email,
+            Email::parse("ada@example.test").unwrap()
+        );
+    }
+
     /// `google`'s account, managed by `domain`.
     fn managed(subject: &str, email: &str, domain: &str) -> ProviderAccount {
         ProviderAccount {
@@ -278,12 +395,12 @@ mod signing_in {
         let email = "ada@example.test";
         let policy = OpenTo("example.test");
 
-        // The policy judges the account's hosted domain, which this one lacks.
-        let unmanaged = accounts
-            .sign_in(&google("google-ada", email, Some("Ada")), &policy)
+        // The policy judges the account's hosted domain, which is another one here.
+        let elsewhere = accounts
+            .sign_in(&managed("google-ada", email, "elsewhere.test"), &policy)
             .await
             .unwrap();
-        assert_eq!(not_invited(&unmanaged), email);
+        assert_eq!(not_invited(&elsewhere), email);
         assert_eq!(people(fixture.pool()).await, 0);
 
         let first = accounts
@@ -318,6 +435,34 @@ mod signing_in {
             .unwrap();
         assert_eq!(signed_in(&again), person);
         assert_eq!(people(fixture.pool()).await, 1);
+    }
+
+    /// A policy open to every account, whatever it says of itself.
+    #[derive(Debug)]
+    struct OpenToAll;
+
+    impl SignInPolicy for OpenToAll {
+        fn unmatched(&self, _account: &ProviderAccount) -> Unmatched {
+            Unmatched::NewPerson
+        }
+
+        fn joining(&self) -> Joining {
+            Joining::WhenAccepted
+        }
+    }
+
+    #[tokio::test]
+    async fn never_makes_a_person_from_an_account_that_does_not_prove_its_email() {
+        let fixture = Fixture::new().await;
+
+        let refused = fixture
+            .accounts
+            .sign_in(&unmanaged("google-ada", "ada@example.test"), &OpenToAll)
+            .await
+            .unwrap();
+
+        assert_eq!(email_not_proven(&refused), "ada@example.test");
+        assert_eq!(people(fixture.pool()).await, 0);
     }
 
     #[tokio::test]
@@ -411,14 +556,13 @@ mod signing_in {
         let token = token.expose();
 
         assert!(token.starts_with("tgs_"), "{token} is not a session token");
-        // It records the provider that signed the person in, and the email it vouched for; this
-        // account names no hosted domain.
+        // It records the provider that signed the person in, and what it said of the account.
         let session = Session {
             person: person.clone(),
             created_at: Timestamp::try_from(start()).unwrap(),
             provider: Some(SignInProvider::Google),
             email: Some(email.to_owned()),
-            hosted_domain: None,
+            hosted_domain: Some("example.test".to_owned()),
         };
         assert_eq!(
             accounts.session(token).await.unwrap(),

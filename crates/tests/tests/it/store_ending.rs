@@ -65,7 +65,7 @@ fn google(subject: &str, email: &str) -> ProviderAccount {
         subject: subject.to_owned(),
         email: email.to_owned(),
         name: Some("Carol".to_owned()),
-        hosted_domain: None,
+        hosted_domain: Some("example.test".to_owned()),
     }
 }
 
