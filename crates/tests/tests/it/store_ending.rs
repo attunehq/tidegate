@@ -1389,19 +1389,23 @@ async fn a_sign_in_by_account_while_an_erasure_commits_finds_no_one() {
 #[tokio::test]
 async fn a_session_for_a_person_erased_since_their_sign_in_found_them_is_refused() {
     let (books, carol, _) = carol_gone().await;
-    // A session that ran out, held, so a sign-in's clearing of those waits on it: after the
-    // sign-in has found Carol, before it starts her session.
-    sqlx::query(
-        "INSERT INTO sessions (hash, person_id, created_at, expires_at)
-         VALUES ('ran-out', $1, 0, 1)",
+    // A trigger that makes the sign-in wait after it has found Carol, as it starts her session,
+    // while the test holds the advisory lock.
+    sqlx::raw_sql(
+        "CREATE FUNCTION pause_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM pg_advisory_xact_lock(1);
+           RETURN NULL;
+         END $$;
+         CREATE TRIGGER pause BEFORE INSERT ON sessions
+           FOR EACH STATEMENT EXECUTE FUNCTION pause_insert();",
     )
-    .bind(admin_id().as_str())
     .execute(books.pool())
     .await
     .unwrap();
     let mut holding = books.pool().begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM sessions WHERE hash = 'ran-out' FOR UPDATE")
-        .fetch_one(&mut *holding)
+    sqlx::query("SELECT pg_advisory_xact_lock(1)")
+        .execute(&mut *holding)
         .await
         .unwrap();
     let signing_in = {

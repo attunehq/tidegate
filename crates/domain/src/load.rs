@@ -4,7 +4,9 @@
 //!
 //! The gate limits calls in flight, not requests a second: what runs out is the pool's
 //! connections and the database's time, and a limit on calls in flight follows how long each
-//! call takes, where a rate would have to guess it.
+//! call takes, where a rate would have to guess it. Registering an agent is the one call with a
+//! [`Rate`] too: it needs no credential and leaves a row behind, so what runs out is room for
+//! rows, however quickly each is written.
 
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
@@ -63,6 +65,86 @@ pub const BODIES_PER_REPLICA: usize = 64 * 1024 * 1024;
 /// read, however full that is. It takes no more memory than its connection does to be read from,
 /// and fits any reservation or settlement whose labels are ASCII.
 pub const SMALL_BODY: usize = 8 * 1024;
+
+/// The most bytes of finished answers a replica holds at once for clients that have yet to read
+/// them (96 MiB), each counted whole until its last part is given to its connection. That is three of
+/// the largest spend report ([`crate::rules::spend::MAX_REPORT_BYTES`]), so that two clients reading
+/// theirs lose nothing as a third's is made.
+pub const ANSWERS_PER_REPLICA: usize = 96 * 1024 * 1024;
+
+/// The largest answer (64 KiB) that isn't counted against [`ANSWERS_PER_REPLICA`] over HTTP/1.1,
+/// where a connection carries one answer at a time and is given this much at once: about what its own
+/// buffer takes. Over HTTP/2, which carries many, every answer is counted.
+pub const SMALL_ANSWER: usize = 64 * 1024;
+
+/// How much of an answer that is counted its connection is given at once (8 KiB). It is little, since
+/// an HTTP/2 connection keeps that much of each answer whose client asks for none of it, for as long
+/// as it lasts.
+pub const ANSWER_PART: usize = 8 * 1024;
+
+/// How long a client has to take each [`ANSWER_PART`] of an answer before the answer is cut off. On
+/// Linux, a client has as long to take anything at all of an answer of any size.
+///
+/// It closes on a client that has stopped, not a slow one, unless it is very slow: a client's system
+/// takes more only once it has room for a good deal of it, so a client may read for a while and seem
+/// to take nothing. The larger the client's buffer, the faster it has to read.
+pub const ANSWER_DEADLINE: Duration = Duration::from_secs(60);
+
+/// How long a client leaves an answer before its taking more shows that it reads, and, until it has,
+/// before the answer is among the first to be cut off to make room for others (250 ms). The network
+/// alone usually takes less, and once the connection's buffers are full, only the client's reading
+/// makes room in them.
+pub const ANSWER_PAUSE: Duration = Duration::from_millis(250);
+
+/// How much of an answer its client takes before that shows that it reads (1 MiB), however quickly it
+/// took it: more than a client's system usually takes for one that isn't.
+pub const ANSWER_BUFFERED: usize = 1024 * 1024;
+
+/// How often agents may register from one address, on each replica: one a second, or 30 at once
+/// after half a minute without. Hosted agents register for everyone who uses them from a few
+/// addresses, so it is far more than one person's agents need.
+pub const REGISTRATIONS_PER_ADDRESS: Rate = Rate {
+    every: Duration::from_secs(1),
+    burst: 30,
+};
+
+/// How often agents may register with a replica from every address together: 20 a second, or 100
+/// at once after five seconds without.
+pub const REGISTRATIONS_PER_REPLICA: Rate = Rate {
+    every: Duration::from_millis(50),
+    burst: 100,
+};
+
+/// How often something may happen: a bucket of `burst` turns, each happening taking one, and one
+/// coming back `every` so often until it is full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rate {
+    /// How long one turn takes to come back.
+    pub every: Duration,
+    /// How many turns a full bucket holds.
+    pub burst: u32,
+}
+
+impl Rate {
+    /// Takes a turn from a bucket that will be full again `full_in` from now (zero for a full
+    /// one): how long it then has until it is full, or, if it is empty, the whole seconds until it
+    /// has a turn, at least 1.
+    pub fn take(self, full_in: Duration) -> Result<Duration, u32> {
+        let after = full_in.saturating_add(self.every);
+        let short = after.saturating_sub(self.every.saturating_mul(self.burst));
+        if short.is_zero() {
+            Ok(after)
+        } else {
+            Err(whole_seconds(short))
+        }
+    }
+}
+
+/// `wait` as a `Retry-After`: in whole seconds, rounded up, and at least 1.
+fn whole_seconds(wait: Duration) -> u32 {
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    u32::try_from(seconds).unwrap_or(u32::MAX).max(1)
+}
 
 /// How much of `size`, which a replica's callers share, the callers told apart by address
 /// ([`CallerKey::is_stranger`]) take together: half, and at least 1. However many addresses
@@ -266,7 +348,5 @@ pub fn hopeless(ahead: usize, slots: usize, held: Option<Duration>, left: Durati
 /// takes to drain of the `ahead` calls queued before it, and the ones holding its slots, by
 /// estimate: rounded up, and at least 1.
 pub fn retry_after(ahead: usize, slots: usize, held: Option<Duration>) -> u32 {
-    let drain = held.map_or(Duration::ZERO, |held| expected_wait(ahead, slots, held));
-    let seconds = drain.as_secs() + u64::from(drain.subsec_nanos() > 0);
-    u32::try_from(seconds).unwrap_or(u32::MAX).max(1)
+    whole_seconds(held.map_or(Duration::ZERO, |held| expected_wait(ahead, slots, held)))
 }

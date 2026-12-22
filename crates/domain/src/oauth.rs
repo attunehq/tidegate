@@ -31,11 +31,16 @@ use crate::site::Origin;
 /// The most redirect URIs an agent may register.
 pub const MAX_REDIRECT_URIS: usize = 10;
 
-/// The longest redirect URI an agent may register, in characters.
-pub const MAX_URI_LENGTH: usize = 2000;
+/// The longest redirect URI an agent may register, in bytes.
+pub const MAX_URI_BYTES: usize = 2000;
 
-/// The longest name an agent is kept under, in characters; a longer one is cut short.
-pub const MAX_NAME_LENGTH: usize = 200;
+/// The most bytes of redirect URIs one agent may register, all together. Agents register one or a
+/// few, of under 100 bytes each. With [`MAX_NAME_BYTES`], it keeps a registration, which anyone may
+/// make, under 4.5 KB.
+pub const MAX_URIS_BYTES: usize = 4096;
+
+/// The longest name an agent is kept under, in bytes; a longer one is cut short.
+pub const MAX_NAME_BYTES: usize = 200;
 
 /// The most characters of a refused redirect URI the error repeats.
 const MAX_QUOTED_URI: usize = 100;
@@ -74,10 +79,11 @@ fn is_loopback(host: Option<&str>) -> bool {
 
 /// Whether an agent may register this redirect URI: HTTPS, HTTP to a loopback address, or an
 /// app's own scheme (such as `cursor://`); never a fragment, or a scheme that runs something in
-/// the browser. The URI is read as the WHATWG URL standard reads it, so `HTTP://LOCALHOST/` and
+/// the browser; nor a control character, which no URI has, and which the database can't all keep.
+/// The URI is read as the WHATWG URL standard reads it, so `HTTP://LOCALHOST/` and
 /// `http://0x7f.1/` are loopback, and `http://localhost./` is not.
 pub fn registrable_redirect_uri(uri: &str) -> bool {
-    if uri.chars().count() > MAX_URI_LENGTH || uri.contains('#') {
+    if uri.len() > MAX_URI_BYTES || uri.contains('#') || uri.contains(char::is_control) {
         return false;
     }
     let Ok(url) = Url::parse(uri) else {
@@ -124,7 +130,8 @@ fn same_but_port(known: &Url, target: &Url) -> bool {
 /// URIs, as given.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Registration {
-    /// The agent's name, trimmed and cut to [`MAX_NAME_LENGTH`] characters, or `An agent`.
+    /// The agent's name, without control characters, trimmed, and cut to [`MAX_NAME_BYTES`], or
+    /// `An agent`.
     pub name: String,
     /// The redirect URIs, each registrable.
     pub redirect_uris: Vec<String>,
@@ -144,7 +151,7 @@ fn present_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<S
     String::deserialize(deserializer).map(Some)
 }
 
-/// Why a registration was refused (RFC 7591 §3.2.2). 400.
+/// Why a registration was refused (RFC 7591 §3.2.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegistrationError {
     /// The body isn't JSON naming 1 to 10 redirect URIs (and a name that, if given, is a
@@ -155,12 +162,25 @@ pub enum RegistrationError {
         /// The URI, as given.
         uri: String,
     },
+    /// The redirect URIs come to more than [`MAX_URIS_BYTES`] together.
+    TooLong,
+    /// More agents are registering than the replica takes
+    /// ([`crate::load::REGISTRATIONS_PER_ADDRESS`], [`crate::load::REGISTRATIONS_PER_REPLICA`]).
+    TooMany {
+        /// How many seconds to wait before trying again, as the `Retry-After` header also says.
+        retry_after: u32,
+    },
 }
 
 impl RegistrationError {
-    /// The status: 400.
+    /// The status: 429 for too many, and else 400.
     pub fn status(&self) -> StatusCode {
-        StatusCode::BAD_REQUEST
+        match self {
+            Self::InvalidClientMetadata | Self::InvalidRedirectUri { .. } | Self::TooLong => {
+                StatusCode::BAD_REQUEST
+            }
+            Self::TooMany { .. } => StatusCode::TOO_MANY_REQUESTS,
+        }
     }
 
     /// The error's body.
@@ -175,6 +195,18 @@ impl RegistrationError {
                 format!(
                     "{} may not be a redirect URI: use HTTPS, HTTP to a loopback address, or an app's own scheme.",
                     uri.chars().take(MAX_QUOTED_URI).collect::<String>()
+                ),
+            ),
+            Self::TooLong => OAuthErrorBody::new(
+                "invalid_client_metadata",
+                format!("redirect_uris may take at most {MAX_URIS_BYTES} bytes together."),
+            ),
+            // The name RFC 6749 gives an authorization server that can't serve for now.
+            Self::TooMany { retry_after } => OAuthErrorBody::new(
+                "temporarily_unavailable",
+                format!(
+                    "Too many agents are registering. Try again in {retry_after} second{}.",
+                    if *retry_after == 1 { "" } else { "s" }
                 ),
             ),
         }
@@ -204,19 +236,20 @@ pub fn check_registration(body: &[u8]) -> Result<Registration, RegistrationError
             uri: refused.clone(),
         });
     }
-    let name: String = request
+    if request.redirect_uris.iter().map(String::len).sum::<usize>() > MAX_URIS_BYTES {
+        return Err(RegistrationError::TooLong);
+    }
+    let printable = request
         .client_name
-        .as_deref()
         .unwrap_or_default()
-        .trim()
-        .chars()
-        .take(MAX_NAME_LENGTH)
-        .collect();
+        .replace(char::is_control, "");
+    let name = printable.trim();
+    let name = &name[..name.floor_char_boundary(MAX_NAME_BYTES)];
     Ok(Registration {
         name: if name.is_empty() {
             "An agent".to_owned()
         } else {
-            name
+            name.to_owned()
         },
         redirect_uris: request.redirect_uris,
     })

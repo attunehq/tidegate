@@ -11,6 +11,7 @@ use tidegate_domain::model::{
     BudgetStatus, KeyRole, MeterDefinition, NewBudget, Price, ReserveRequest, SettleRequest,
 };
 use tidegate_domain::num::{Quantity, Timestamp};
+use tidegate_domain::rules::spend::MAX_REPORT_BYTES;
 use tidegate_store::clock::Clock;
 use tidegate_store::defaults::write_defaults;
 use tidegate_store::tenants::Tenants;
@@ -411,7 +412,7 @@ async fn a_list_price_changed_elsewhere_counts_at_once_in_a_keys_spend_report() 
         "groupBy": [{ "_tag": "Meter" }],
     }));
     // The key and the tenant's snapshot are now in this replica's cache.
-    let before = allowed(tenant.spend(&key, &query).await);
+    let before = allowed(tenant.spend(&key, &query, MAX_REPORT_BYTES).await).unwrap();
     assert_eq!(before.rows[0].microdollars, 200);
 
     // Another replica's `tidegate migrate` raises the list price, which changes neither
@@ -421,8 +422,8 @@ async fn a_list_price_changed_elsewhere_counts_at_once_in_a_keys_spend_report() 
         .await
         .unwrap();
 
-    let by_key = allowed(tenant.spend(&key, &query).await);
-    let as_person = allowed(tenant.spend(&admin(), &query).await);
+    let by_key = allowed(tenant.spend(&key, &query, MAX_REPORT_BYTES).await).unwrap();
+    let as_person = allowed(tenant.spend(&admin(), &query, MAX_REPORT_BYTES).await).unwrap();
     assert_eq!(by_key.rows[0].microdollars, 500);
     assert_eq!(as_person, by_key);
 }

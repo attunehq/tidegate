@@ -72,7 +72,7 @@ use tidegate_domain::errors::{
     RemoveMemberError, RemoveMeterError, RemovePriceError, RemoveSlackChannelError,
     RenameBudgetError, ReserveError, RevokeKeyError, SetAlertAddressError, SetBudgetAlertsError,
     SetBudgetLimitError, SetBudgetStatusError, SetChannelAlertsError, SetGitHubSettingsError,
-    SetMemberRoleError, SetPriceError, SettleError, SlackOff, StartSlackInstallError,
+    SetMemberRoleError, SetPriceError, SettleError, SlackOff, SpendError, StartSlackInstallError,
 };
 use tidegate_domain::ids::{
     ActorLabel, AppId, BudgetId, BudgetName, Email, EnvironmentId, KeyHash, KeyId, MeterId,
@@ -1834,14 +1834,28 @@ impl Tenant<'_> {
         .await
     }
 
-    /// The spend report. Needs read. Its statements may take [`SPEND_FACTOR`] times the
-    /// database timeout, since a busy organization's month takes seconds to add up.
-    pub async fn spend(&self, caller: &Caller, query: &SpendQuery) -> Called<SpendReport> {
+    /// The spend report, if it takes at most `most` bytes
+    /// ([`tidegate_domain::rules::spend::MAX_REPORT_BYTES`]). Needs read. Its statements may take
+    /// [`SPEND_FACTOR`] times the database timeout, since a busy organization's month takes seconds
+    /// to add up.
+    pub async fn spend(
+        &self,
+        caller: &Caller,
+        query: &SpendQuery,
+        most: usize,
+    ) -> Called<Result<SpendReport, SpendError>> {
         let timeout = self.tenants.spend_timeout;
-        self.read(caller, async |ledger, grant: &Grant<Read>| {
-            ledger.spend(grant, query, timeout).await
-        })
-        .await
+        let called = self
+            .read(caller, async |ledger, grant: &Grant<Read>| {
+                ledger.spend(grant, query, most, timeout).await
+            })
+            .await;
+        match called {
+            Err(StoreError::Ledger {
+                source: LedgerError::SpendReportTooLarge { refusal },
+            }) => Ok(Ok(Err(SpendError::SpendReportTooLarge(refusal)))),
+            called => called.map(|answered| answered.map(Ok)),
+        }
     }
 
     /// Where the tenant's kept spend starts. Needs read.

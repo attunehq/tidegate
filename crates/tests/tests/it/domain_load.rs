@@ -10,8 +10,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tidegate_domain::credentials::{hash_key, parse_bearer};
 use tidegate_domain::load::{
-    CallerKey, Lane, SMALL_BODY, body_limit, caller, client_address, expected_wait, hopeless, lane,
-    mcp_routing_header, retry_after, strangers_share,
+    CallerKey, Lane, Rate, SMALL_BODY, body_limit, caller, client_address, expected_wait, hopeless,
+    lane, mcp_routing_header, retry_after, strangers_share,
 };
 use tidegate_domain::maps::{MAX_LABELS, MAX_QUANTITIES};
 use tidegate_domain::model::{
@@ -20,7 +20,7 @@ use tidegate_domain::model::{
     ReserveRequest, SpendQuery,
 };
 use tidegate_domain::oauth::{
-    MAX_NAME_LENGTH, MAX_REDIRECT_URIS, MAX_URI_LENGTH, TokenRequest, check_registration,
+    MAX_NAME_BYTES, MAX_REDIRECT_URIS, MAX_URIS_BYTES, TokenRequest, check_registration,
 };
 use tidegate_domain::site::Origin;
 
@@ -197,10 +197,15 @@ fn every_route_reads_its_largest_valid_body() {
     let ids = |count: usize| (0..count).map(|n| format!("{n:i>128}")).collect::<Vec<_>>();
     let parameter = wide(0, 4096);
     let redirect_uris: Vec<_> = (0..MAX_REDIRECT_URIS)
-        .map(|n| format!("app://x/{}", wide(n, MAX_URI_LENGTH - 8)))
+        .map(|n| {
+            format!(
+                "app://x/{n:u>width$}",
+                width = MAX_URIS_BYTES / MAX_REDIRECT_URIS - 8
+            )
+        })
         .collect();
     let registration = json!({
-        "client_name": wide(0, MAX_NAME_LENGTH),
+        "client_name": wide(0, MAX_NAME_BYTES),
         "redirect_uris": redirect_uris,
     })
     .to_string()
@@ -388,4 +393,26 @@ fn retry_after_is_the_lines_drain_in_whole_seconds_and_at_least_one() {
     assert_eq!(retry_after(0, 10, Some(Duration::from_millis(10))), 1);
     assert_eq!(retry_after(2, 2, Some(Duration::from_millis(1_400))), 3);
     assert_eq!(retry_after(100, 1, None), 1);
+}
+
+#[test]
+fn a_rate_allows_its_burst_at_once_then_one_each_time_a_turn_comes_back() {
+    let rate = Rate {
+        every: Duration::from_secs(2),
+        burst: 3,
+    };
+    let second = Duration::from_secs(1);
+    // Three from a full bucket, each leaving it two seconds further from full.
+    assert_eq!(rate.take(Duration::ZERO), Ok(2 * second));
+    assert_eq!(rate.take(2 * second), Ok(4 * second));
+    assert_eq!(rate.take(4 * second), Ok(6 * second));
+    // Empty, until a turn has come back.
+    assert_eq!(rate.take(6 * second), Err(2));
+    assert_eq!(rate.take(5 * second), Err(1));
+    assert_eq!(
+        rate.take(4 * second + Duration::from_millis(1)),
+        Err(1),
+        "a wait is whole seconds, rounded up"
+    );
+    assert_eq!(rate.take(4 * second), Ok(6 * second));
 }

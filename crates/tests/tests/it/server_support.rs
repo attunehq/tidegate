@@ -8,6 +8,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
+use http_body_util::BodyExt as _;
 use sqlx::PgPool;
 use tidegate_domain::google::IdentityProvider;
 use tidegate_domain::site::Origin;
@@ -174,14 +175,21 @@ pub async fn send(
         .unwrap();
     let status = response.status();
     let headers = response.headers().clone();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
     Answer {
         status,
         headers,
-        body: String::from_utf8(bytes.to_vec()).unwrap(),
+        body: String::from_utf8(read(response.into_body()).await).unwrap(),
     }
+}
+
+/// A body read whole, letting go of each part before it asks for the next, as a connection does: a
+/// large answer's next part comes only once the one before it is sent.
+async fn read(mut body: Body) -> Vec<u8> {
+    let mut whole = Vec::new();
+    while let Some(part) = body.frame().await {
+        whole.extend_from_slice(part.unwrap().data_ref().unwrap());
+    }
+    whole
 }
 
 /// `GET uri`, with no headers.

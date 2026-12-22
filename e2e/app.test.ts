@@ -976,6 +976,26 @@ describe("the app", () => {
     expect(new URL(page.url()).searchParams.get("measure")).toBe("dollars");
   });
 
+  it("offers every label to group by instead when a report is too large to show", async () => {
+    const page = await signedIn("member");
+    // Grouped by a label the test names, the report is refused; every other one is the server's.
+    await page.route(/\/spend$/, async (route) => {
+      if (route.request().postData()?.includes('"key":"job"') !== true) return route.fallback();
+      return route.fulfill({
+        status: 422,
+        json: { _tag: "SpendReportTooLarge", message: "too large", maxBytes: 1 },
+      });
+    });
+    await page.goto(`${origin}/spend?group=label:job`);
+    const main = page.getByRole("main");
+    await main.getByRole("alert").getByText("This report is too large to show.").waitFor();
+
+    await pick(page, page.getByLabel("Group by"), "Label member");
+    await page.getByRole("columnheader", { name: "member" }).waitFor();
+    expect(await main.getByRole("alert").count()).toBe(0);
+    await page.context().close();
+  });
+
   it("asks for the person's account while its page's code is still loading", async () => {
     const page = await signedIn("member", "/budgets");
     await page.getByRole("heading", { name: "Budgets" }).waitFor();

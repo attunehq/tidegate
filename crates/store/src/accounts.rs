@@ -4,17 +4,17 @@
 //! No tenant lock here: each statement runs on any free connection of the pool, on its own,
 //! except the free functions, [`find_or_make_person`] and [`create_organization`], which run on
 //! their caller's connection, in its transaction. Each method reads the clock once, at its
-//! start. Expiry: a row is good while `expires_at > now`, and is collected once
-//! `expires_at <= now`.
+//! start. Expiry: a row is good while `expires_at > now`, which every statement that uses one
+//! checks; one past it is only waiting to be cleared ([`crate::clearing`]).
 
 use snafu::{ResultExt, Snafu};
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tidegate_domain::InvalidValue;
 use tidegate_domain::credentials::{
-    ACCESS_LIFETIME_MS, CLIENT_LIFETIME_MS, CODE_LIFETIME_MS, GRANT_LIFETIME_MS,
-    SESSION_LIFETIME_MS, Token, TokenKind, new_client_id, new_grant_id, new_person_id, new_token,
-    sha256_hex,
+    ACCESS_LIFETIME_MS, CODE_LIFETIME_MS, GRANT_LIFETIME_MS, MAX_GRANTS_PER_MEMBER,
+    MAX_LISTED_AGENTS, SESSION_LIFETIME_MS, Token, TokenKind, new_client_id, new_grant_id,
+    new_person_id, new_token, sha256_hex,
 };
 use tidegate_domain::defaults::Revision;
 use tidegate_domain::ending::{ERASED_SUBJECT_PREFIX, erased_subject};
@@ -520,8 +520,8 @@ impl Accounts {
     }
 
     /// Starts linking an account of `provider`'s to `person`, who is signed in: keeps them under
-    /// the SHA-256 of the sign-in's `state` for [`SIGN_IN_SECONDS`], first clearing links that
-    /// ran out. [`Accounts::finish_link`] takes it back once the provider sends the person back.
+    /// the SHA-256 of the sign-in's `state` for [`SIGN_IN_SECONDS`]. [`Accounts::finish_link`]
+    /// takes it back once the provider sends the person back.
     /// An erased person starts none, checked under a share of their row in the statement that
     /// writes, so the link they would finish is simply not there.
     pub async fn begin_link(
@@ -531,12 +531,6 @@ impl Accounts {
         state: &str,
     ) -> Result<(), AccountsError> {
         let now = self.clock.now().get();
-        sqlx::query!("DELETE FROM identity_links WHERE expires_at <= $1", now)
-            .execute(&self.pool)
-            .await
-            .context(QuerySnafu {
-                doing: "clearing expired links",
-            })?;
         sqlx::query!(
             "INSERT INTO identity_links (state_hash, person_id, provider, expires_at)
              SELECT $1, id, $3, $4 FROM people
@@ -698,22 +692,16 @@ impl Accounts {
         Ok(Link::Linked { person })
     }
 
-    /// A new session for `person`, signed in with `account`, at `now`, first clearing sessions
-    /// that ran out: `None`, starting none, if the person is erased. That is checked under a
-    /// share of their row in the statement that writes, so a sign-in that found the person before
-    /// an erasure under way waits for it, then finds no one ([`crate::ending::erase_person`]).
+    /// A new session for `person`, signed in with `account`, at `now`: `None`, starting none, if
+    /// the person is erased. That is checked under a share of their row in the statement that
+    /// writes, so a sign-in that found the person before an erasure under way waits for it, then
+    /// finds no one ([`crate::ending::erase_person`]).
     async fn start_session(
         &self,
         person: &PersonId,
         account: &ProviderAccount,
         now: i64,
     ) -> Result<Option<Token>, AccountsError> {
-        sqlx::query!("DELETE FROM sessions WHERE expires_at <= $1", now)
-            .execute(&self.pool)
-            .await
-            .context(QuerySnafu {
-                doing: "clearing expired sessions",
-            })?;
         let token = fresh(TokenKind::Session);
         let started = sqlx::query!(
             "INSERT INTO sessions
@@ -895,38 +883,15 @@ impl Accounts {
         })
     }
 
-    /// Registers an agent's client, first clearing expired codes and grants and clients a day
-    /// old that no one let in (§6.7). The name and redirect URIs are checked by the caller.
+    /// Registers an agent's client (§6.7), which is cleared if it goes unused ([`crate::clearing`]).
+    /// The name and redirect URIs are checked by the caller, and how often agents register is bounded
+    /// by it.
     pub async fn register_client(
         &self,
         name: &str,
         redirect_uris: &[String],
     ) -> Result<OAuthClient, AccountsError> {
         let now = self.clock.now().get();
-        // Anyone may register, so each registration clears what has run out first.
-        sqlx::query!("DELETE FROM oauth_codes WHERE expires_at <= $1", now)
-            .execute(&self.pool)
-            .await
-            .context(QuerySnafu {
-                doing: "clearing expired codes",
-            })?;
-        sqlx::query!("DELETE FROM oauth_grants WHERE expires_at <= $1", now)
-            .execute(&self.pool)
-            .await
-            .context(QuerySnafu {
-                doing: "clearing expired grants",
-            })?;
-        sqlx::query!(
-            "DELETE FROM oauth_clients c WHERE c.created_at <= $1
-             AND NOT EXISTS (SELECT 1 FROM oauth_codes WHERE client_id = c.id)
-             AND NOT EXISTS (SELECT 1 FROM oauth_grants WHERE client_id = c.id)",
-            now - CLIENT_LIFETIME_MS,
-        )
-        .execute(&self.pool)
-        .await
-        .context(QuerySnafu {
-            doing: "clearing clients no one let in",
-        })?;
         let id = new_client_id(&mut rand::rng());
         sqlx::query!(
             "INSERT INTO oauth_clients (id, name, redirect_uris, created_at) VALUES ($1, $2, $3, $4)",
@@ -966,23 +931,33 @@ impl Accounts {
         }))
     }
 
-    /// Issues a code, good once for two minutes, if the person is in the organization (§6.9).
+    /// Issues a code, good once for two minutes, if the person is in the organization (§6.9), which
+    /// lets the agent in: it is no longer unused ([`crate::clearing`]). Of a person's codes there,
+    /// only the newest [`MAX_GRANTS_PER_MEMBER`] are kept.
     pub async fn issue_code(&self, request: &CodeRequest) -> Result<Option<Token>, AccountsError> {
         let now = self.clock.now().get();
-        sqlx::query!("DELETE FROM oauth_codes WHERE expires_at <= $1", now)
-            .execute(&self.pool)
-            .await
-            .context(QuerySnafu {
-                doing: "clearing expired codes",
-            })?;
         let code = fresh(TokenKind::Code);
-        // The statement that writes the code checks the membership, so no removal can land
-        // between the two.
+        // The statement that writes the code locks the membership, so no removal can land between
+        // the two. It locks it before the codes it drops, as a removal does, and skips a code
+        // another call holds, so it never waits while it holds one.
         let issued = sqlx::query_scalar!(
-            "INSERT INTO oauth_codes
+            "WITH member AS (
+               SELECT tenant_id, person_id FROM memberships
+               WHERE tenant_id = $3 AND person_id = $4 FOR KEY SHARE
+             ), dropped AS (
+               DELETE FROM oauth_codes WHERE hash IN (
+                 SELECT hash FROM oauth_codes WHERE hash IN (
+                   SELECT hash FROM member JOIN oauth_codes USING (tenant_id, person_id)
+                   ORDER BY expires_at DESC, hash OFFSET $8
+                 ) FOR UPDATE SKIP LOCKED
+               )
+             ), used AS (
+               UPDATE oauth_clients SET unused_since = NULL
+               WHERE id = $2 AND unused_since IS NOT NULL AND EXISTS (SELECT 1 FROM member)
+             )
+             INSERT INTO oauth_codes
                (hash, client_id, tenant_id, person_id, redirect_uri, code_challenge, expires_at)
-             SELECT $1, $2, tenant_id, person_id, $5, $6, $7 FROM memberships
-             WHERE tenant_id = $3 AND person_id = $4
+             SELECT $1, $2, tenant_id, person_id, $5, $6, $7 FROM member
              RETURNING hash",
             code.hash(),
             request.client,
@@ -991,6 +966,8 @@ impl Accounts {
             request.redirect_uri,
             request.code_challenge,
             now + CODE_LIFETIME_MS,
+            // With the new one, as many as are kept.
+            MAX_GRANTS_PER_MEMBER - 1,
         )
         .fetch_optional(&self.pool)
         .await
@@ -1028,25 +1005,33 @@ impl Accounts {
         .transpose()
     }
 
-    /// Grants an agent tokens, if the person is still in the organization (§6.11).
+    /// Grants an agent tokens, if the person is still in the organization (§6.11). Of a person's
+    /// grants there, only the [`MAX_GRANTS_PER_MEMBER`] renewed last are kept, this one among them.
+    /// Calls at once don't see each other's, so together they may leave as many more as there are of
+    /// them, which the next one drops.
     pub async fn grant(
         &self,
         request: &GrantRequest,
     ) -> Result<Option<AgentTokens>, AccountsError> {
         let now = self.clock.now().get();
-        sqlx::query!("DELETE FROM oauth_grants WHERE expires_at <= $1", now)
-            .execute(&self.pool)
-            .await
-            .context(QuerySnafu {
-                doing: "clearing expired grants",
-            })?;
         let tokens = AgentTokens::fresh();
         let id = new_grant_id(&mut rand::rng());
+        // It locks the membership, then drops grants, as `issue_code` does codes.
         let granted = sqlx::query_scalar!(
-            "INSERT INTO oauth_grants (id, client_id, tenant_id, person_id, access_hash,
+            "WITH member AS (
+               SELECT tenant_id, person_id FROM memberships
+               WHERE tenant_id = $3 AND person_id = $4 FOR KEY SHARE
+             ), dropped AS (
+               DELETE FROM oauth_grants WHERE id IN (
+                 SELECT id FROM oauth_grants WHERE id IN (
+                   SELECT id FROM member JOIN oauth_grants USING (tenant_id, person_id)
+                   ORDER BY expires_at DESC, id OFFSET $10
+                 ) FOR UPDATE SKIP LOCKED
+               )
+             )
+             INSERT INTO oauth_grants (id, client_id, tenant_id, person_id, access_hash,
                access_expires_at, refresh_hash, expires_at, created_at)
-             SELECT $1, $2, tenant_id, person_id, $5, $6, $7, $8, $9 FROM memberships
-             WHERE tenant_id = $3 AND person_id = $4
+             SELECT $1, $2, tenant_id, person_id, $5, $6, $7, $8, $9 FROM member
              RETURNING id",
             id.as_str(),
             request.client,
@@ -1057,6 +1042,8 @@ impl Accounts {
             tokens.refresh_token.hash(),
             now + GRANT_LIFETIME_MS,
             now,
+            // With the new one, as many as are kept.
+            MAX_GRANTS_PER_MEMBER - 1,
         )
         .fetch_optional(&self.pool)
         .await
@@ -1142,7 +1129,7 @@ impl Accounts {
     }
 
     /// The agents a person has connected and that still last, in every organization, the most
-    /// recently connected first.
+    /// recently connected first: the newest [`MAX_LISTED_AGENTS`].
     pub async fn connected_agents(
         &self,
         person: &PersonId,
@@ -1158,9 +1145,10 @@ impl Accounts {
              JOIN oauth_clients c ON c.id = g.client_id
              JOIN tenants t ON t.id = m.tenant_id
              WHERE m.person_id = $1 AND g.expires_at > $2
-             ORDER BY g.created_at DESC, g.id",
+             ORDER BY g.created_at DESC, g.id LIMIT $3",
             person.as_str(),
             now,
+            MAX_LISTED_AGENTS,
         )
         .fetch_all(&self.pool)
         .await

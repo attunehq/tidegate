@@ -27,6 +27,7 @@ mod store_accounts;
 mod store_admission;
 mod store_alerts;
 mod store_cache;
+mod store_clearing;
 mod store_concurrency;
 mod store_defaults;
 mod store_ending;

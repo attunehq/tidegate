@@ -191,11 +191,20 @@ fn a_client_is_named_after_itself_trimmed_or_as_an_agent() {
         name_of(&json!({ "redirect_uris": uris, "client_name": " \n " })),
         "An agent"
     );
-    // A long name is cut to 200 characters, never mid-character.
+    // A long name is cut to 200 bytes, never mid-character.
     let long = "é".repeat(250);
     assert_eq!(
         name_of(&json!({ "redirect_uris": uris, "client_name": long })),
-        "é".repeat(200)
+        "é".repeat(100)
+    );
+    assert_eq!(
+        name_of(&json!({ "redirect_uris": uris, "client_name": format!("a{long}") })),
+        format!("a{}", "é".repeat(99))
+    );
+    // Control characters, which the database can't all keep, are left out.
+    assert_eq!(
+        name_of(&json!({ "redirect_uris": uris, "client_name": "Cur\u{0}sor\u{1b}" })),
+        "Cursor"
     );
     // Other metadata, which agents send, is ignored.
     assert_eq!(
@@ -235,6 +244,38 @@ fn a_client_with_no_addresses_too_many_or_malformed_metadata_is_refused() {
 }
 
 #[test]
+fn a_clients_addresses_may_take_so_many_bytes_each_and_together() {
+    #[track_caller]
+    fn check(redirect_uris: &[String], expected: &Result<(), RegistrationError>) {
+        let body = json!({ "redirect_uris": redirect_uris }).to_string();
+        assert_eq!(&check_registration(body.as_bytes()).map(|_| ()), expected);
+    }
+    // `bytes` long, in characters of two bytes each.
+    let address = |bytes: usize| {
+        let start = "http://localhost/";
+        let rest = bytes - start.len();
+        format!("{start}{}{}", "a".repeat(rest % 2), "é".repeat(rest / 2))
+    };
+    check(&[address(2000)], &Ok(()));
+    check(
+        &[address(2001)],
+        &Err(RegistrationError::InvalidRedirectUri { uri: address(2001) }),
+    );
+    check(&[address(2000), address(2000), address(96)], &Ok(()));
+    check(
+        &[address(2000), address(2000), address(97)],
+        &Err(RegistrationError::TooLong),
+    );
+    let control = "http://localhost/\u{0}".to_owned();
+    check(
+        std::slice::from_ref(&control),
+        &Err(RegistrationError::InvalidRedirectUri {
+            uri: control.clone(),
+        }),
+    );
+}
+
+#[test]
 fn a_client_is_refused_the_first_address_it_may_not_have() {
     let body = json!({
         "redirect_uris": ["http://localhost/", "http://evil.example.com/", "javascript:x"],
@@ -248,7 +289,7 @@ fn a_client_is_refused_the_first_address_it_may_not_have() {
 }
 
 #[test]
-fn a_refused_registration_answers_rfc_7591s_error_quoting_at_most_100_characters() {
+fn a_refused_registration_says_why_quoting_at_most_100_characters() {
     let metadata = RegistrationError::InvalidClientMetadata;
     assert_eq!(metadata.status().as_u16(), 400);
     assert_eq!(
@@ -266,6 +307,20 @@ fn a_refused_registration_answers_rfc_7591s_error_quoting_at_most_100_characters
         )
     );
     assert_eq!(uri.body().error, "invalid_redirect_uri");
+    assert_eq!(RegistrationError::TooLong.status().as_u16(), 400);
+    assert_eq!(
+        serde_json::to_string(&RegistrationError::TooLong.body()).unwrap(),
+        r#"{"error":"invalid_client_metadata","error_description":"redirect_uris may take at most 4096 bytes together."}"#
+    );
+    for (retry_after, wait) in [(1, "1 second"), (12, "12 seconds")] {
+        let many = RegistrationError::TooMany { retry_after };
+        assert_eq!(many.status().as_u16(), 429);
+        assert_eq!(many.body().error, "temporarily_unavailable");
+        assert_eq!(
+            many.body().error_description,
+            format!("Too many agents are registering. Try again in {wait}.")
+        );
+    }
 }
 
 #[test]

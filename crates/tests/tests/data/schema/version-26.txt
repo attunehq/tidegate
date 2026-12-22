@@ -145,6 +145,7 @@ column oauth_clients.id text COLLATE "C" NOT NULL
 column oauth_clients.name text NOT NULL
 column oauth_clients.redirect_uris jsonb NOT NULL
 column oauth_clients.created_at bigint NOT NULL
+column oauth_clients.unused_since bigint
 column oauth_codes.hash text COLLATE "C" NOT NULL
 column oauth_codes.client_id text COLLATE "C" NOT NULL
 column oauth_codes.tenant_id text COLLATE "C" NOT NULL
@@ -401,9 +402,13 @@ index CREATE UNIQUE INDEX identity_links_pkey ON public.identity_links USING btr
 index CREATE INDEX memberships_by_person ON public.memberships USING btree (person_id)
 index CREATE UNIQUE INDEX memberships_pkey ON public.memberships USING btree (tenant_id, person_id)
 index CREATE UNIQUE INDEX meters_pkey ON public.meters USING btree (tenant_id, id)
+index CREATE INDEX oauth_clients_by_time ON public.oauth_clients USING btree (created_at)
+index CREATE INDEX oauth_clients_unused ON public.oauth_clients USING btree (unused_since, created_at)
 index CREATE UNIQUE INDEX oauth_clients_pkey ON public.oauth_clients USING btree (id)
+index CREATE INDEX oauth_codes_by_client ON public.oauth_codes USING btree (client_id)
 index CREATE INDEX oauth_codes_by_membership ON public.oauth_codes USING btree (tenant_id, person_id)
 index CREATE UNIQUE INDEX oauth_codes_pkey ON public.oauth_codes USING btree (hash)
+index CREATE INDEX oauth_grants_by_client ON public.oauth_grants USING btree (client_id)
 index CREATE INDEX oauth_grants_by_membership ON public.oauth_grants USING btree (tenant_id, person_id)
 index CREATE UNIQUE INDEX oauth_grants_access_hash_key ON public.oauth_grants USING btree (access_hash)
 index CREATE UNIQUE INDEX oauth_grants_pkey ON public.oauth_grants USING btree (id)

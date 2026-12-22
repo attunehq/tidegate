@@ -18,7 +18,7 @@ use tidegate_domain::errors::{
     RemoveAppError, RemoveMemberError, RemoveMeterError, RemovePriceError, RemoveSlackChannelError,
     RenameBudgetError, ReserveError, RevokeKeyError, SetAlertAddressError, SetBudgetAlertsError,
     SetBudgetLimitError, SetBudgetStatusError, SetChannelAlertsError, SetGitHubSettingsError,
-    SetMemberRoleError, SetPriceError, SettleError, StartSlackInstallError,
+    SetMemberRoleError, SetPriceError, SettleError, SpendError, StartSlackInstallError,
 };
 use tidegate_domain::ids::{
     AppId, BudgetId, EnvironmentId, KeyId, MeterId, PersonId, SlackChannelId, SlackWorkspaceId,
@@ -35,6 +35,7 @@ use tidegate_domain::model::{
 };
 use tidegate_domain::num::{self, GitHubId, SafeInt, Timestamp};
 use tidegate_domain::policy::Joining;
+use tidegate_domain::rules::spend::MAX_REPORT_BYTES;
 use tidegate_domain::slack::install_cookie;
 use tidegate_store::tenants::{Called, Tenant};
 
@@ -412,11 +413,11 @@ pub async fn spend(
     credential: Credential,
     Params(path): Params<TenantPath>,
     Payload(query): Payload<SpendQuery>,
-) -> Result<Json<SpendReport>, ApiError<Never>> {
+) -> Result<Json<SpendReport>, ApiError<SpendError>> {
     let called = tenant(&state, path.tenant)
-        .spend(&credential.caller(), &query)
+        .spend(&credential.caller(), &query, MAX_REPORT_BYTES)
         .await;
-    answered(called).map(Json)
+    decided(called).map(Json)
 }
 
 /// `GET …/keys`.

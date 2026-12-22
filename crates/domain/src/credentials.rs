@@ -33,8 +33,24 @@ pub const GRANT_LIFETIME_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// How long an authorization code lasts: two minutes, in milliseconds.
 pub const CODE_LIFETIME_MS: i64 = 2 * 60 * 1000;
 
-/// How long a registered agent is kept if no one lets it in: a day, in milliseconds.
+/// How long a registered agent is kept, at least, while no one has let it in, or no one has again: a
+/// day, in milliseconds. It then goes once another agent registers. Until one does, it may come back
+/// with the id it keeps.
 pub const CLIENT_LIFETIME_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// The most registered agents kept that no one has let in, or no one has again, however recently:
+/// those that have been so for the shortest time. A person lets an agent in within minutes of its
+/// registering, if they do, and a replica takes minutes to register this many
+/// ([`crate::load::REGISTRATIONS_PER_REPLICA`]).
+pub const MAX_UNUSED_CLIENTS: i64 = 10_000;
+
+/// The most grants a person has in one organization, and the most codes: a new one past it takes the
+/// place of the one that would run out first, which for grants is the agent idle longest. It is far
+/// more agents than anyone connects.
+pub const MAX_GRANTS_PER_MEMBER: i64 = 100;
+
+/// The most connected agents a person is shown, of every organization's: the newest.
+pub const MAX_LISTED_AGENTS: i64 = 1_000;
 
 /// The kinds of token Tidegate issues, each with its own prefix, so one is never mistaken for
 /// another.

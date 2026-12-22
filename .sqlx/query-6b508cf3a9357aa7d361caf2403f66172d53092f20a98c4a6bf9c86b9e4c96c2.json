@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM oauth_clients WHERE id IN (\n               SELECT id FROM oauth_clients c\n               WHERE (unused_since, created_at) < ($1, $2)\n                 AND NOT EXISTS (SELECT 1 FROM oauth_codes WHERE client_id = c.id)\n                 AND NOT EXISTS (SELECT 1 FROM oauth_grants WHERE client_id = c.id)\n               ORDER BY unused_since, created_at LIMIT $3 FOR UPDATE OF c SKIP LOCKED\n             )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6b508cf3a9357aa7d361caf2403f66172d53092f20a98c4a6bf9c86b9e4c96c2"
+}

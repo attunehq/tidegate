@@ -8,6 +8,7 @@
 //! them; another binary adds its own through a [`deployment::Deployment`].
 
 pub mod api;
+pub mod clearing;
 pub mod cli;
 pub mod config;
 mod connection;
@@ -31,7 +32,7 @@ pub mod system;
 pub mod web;
 
 use std::future::{Future, IntoFuture};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,7 +40,6 @@ use axum::Router;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Method, Uri};
 use axum::routing::{get, post};
-use axum::serve::ListenerExt as _;
 use snafu::{ResultExt, Snafu};
 use sqlx::PgPool;
 use tidegate_domain::config::LoadConfig;
@@ -60,7 +60,7 @@ use tidegate_store::tenants::Tenants;
 use tokio::net::TcpListener;
 use tower_http::catch_panic::CatchPanicLayer;
 
-use crate::connection::Connections;
+use crate::connection::{Client, Connections, introduce};
 use crate::deployment::{Routes, Task};
 use crate::load::Gate;
 use crate::log::{Log, duration_ms, fields};
@@ -415,10 +415,9 @@ pub async fn serve(
         // With each connection's address, which the load gate tells callers without a token
         // apart by.
         axum::serve(
-            Connections(listener).tap_io(|connection| match connection.set_nodelay() {
-                Ok(()) | Err(_) => {}
-            }),
-            app.into_make_service_with_connect_info::<SocketAddr>(),
+            Connections(listener),
+            app.layer(axum::middleware::map_request(introduce))
+                .into_make_service_with_connect_info::<Client>(),
         )
         .with_graceful_shutdown(async move {
             // Either the sequence below says to close, or it is gone; both mean close.

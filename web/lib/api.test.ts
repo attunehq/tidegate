@@ -1,6 +1,6 @@
 import { Effect, Schema } from "effect";
 import { beforeAll, describe as group, expect, it, vi } from "vitest";
-import { TenantId } from "../../src/model.ts";
+import { SpendQuery, TenantId } from "../../src/model.ts";
 import { describe, makeClient } from "./api.ts";
 
 // Effect's fetch client reads the global `fetch` once, so one stand-in for it stays for the file,
@@ -20,7 +20,12 @@ async function described(answering: () => Promise<Response>): Promise<string> {
   const client = makeClient("http://tidegate.test", () => "token");
   const tenant = Schema.decodeUnknownSync(TenantId)("org_test");
   const error = await Effect.runPromise(
-    client.tenant.meters({ params: { tenant } }).pipe(Effect.flip),
+    client.tenant
+      .spend({
+        params: { tenant },
+        payload: SpendQuery.make({ boundaries: [0, 1], filter: {}, groupBy: [] }),
+      })
+      .pipe(Effect.flip),
   );
   return describe(error);
 }
@@ -83,6 +88,16 @@ group("describe", () => {
         }),
       ),
     ).toBe("Too many requests at once. Try again in 3 seconds.");
+  });
+
+  it("says how to narrow a spend report too large to answer", async () => {
+    expect(
+      await described(
+        answering(422, { _tag: "SpendReportTooLarge", message: "too large", maxBytes: 1 }),
+      ),
+    ).toBe(
+      "This report is too large to show. Choose a shorter range, longer periods, a filter, or a different grouping.",
+    );
   });
 
   it("says the server failed, not that it was unreachable, for a server error's envelope", async () => {

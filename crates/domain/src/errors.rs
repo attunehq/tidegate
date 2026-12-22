@@ -681,6 +681,20 @@ tagged_error! {
 }
 
 tagged_error! {
+    /// The spend report would take more than it may ([`crate::rules::spend::MAX_REPORT_BYTES`], or
+    /// less over MCP). A narrower one can be answered. 422.
+    SpendReportTooLarge, UNPROCESSABLE_ENTITY,
+    {
+        /// The most bytes it may take.
+        max_bytes ("maxBytes"): usize,
+    },
+    |e| format!(
+        "this report would take more than {} MiB; shorten its range, use longer periods, filter it, or group it by fewer labels",
+        e.max_bytes / (1024 * 1024),
+    )
+}
+
+tagged_error! {
     /// The request has no credential the server accepts: no API key or session token, or one
     /// that is unknown, expired, or not this tenant's. API responses carry
     /// `WWW-Authenticate: Bearer` with it. 401.
@@ -1235,6 +1249,11 @@ operation_error! {
 operation_error! {
     /// Why a GitHub installation isn't disconnected.
     DisconnectGitHubError { GitHubConnectionNotFound }
+}
+
+operation_error! {
+    /// Why a spend report isn't answered.
+    SpendError { SpendReportTooLarge }
 }
 
 operation_error! {

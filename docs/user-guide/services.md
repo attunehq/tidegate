@@ -109,7 +109,8 @@ and log `message` for debugging. Don't parse `message`, as its wording may chang
   environment, or was already settled with different quantities.
 - `422`: an undefined meter ID, a settlement whose meters don't match its reservation, or a dollar
   budget covering a meter with no current price (`UnpricedMeter`, fixed by an admin adding a
-  price).
+  price). A spend report over the [size limit](spend.md#very-large-reports) also returns `422`
+  (`SpendReportTooLarge`).
 - `429` (`TooManyRequests`): too many concurrent requests from your key are in flight for Tidegate
   to serve this one within a few seconds, so it was shed without taking effect. Because budget
   denials also return `429`, inspect `_tag` to tell them apart. Each API key, user session, and

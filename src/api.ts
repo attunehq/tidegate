@@ -401,6 +401,17 @@ export class SlackOff extends Schema.TaggedError<SlackOff>()(
   { httpApiStatus: 409 },
 ) {}
 
+/**
+ * The spend report would take more than `maxBytes`, 32 MiB, the most Tidegate answers with at
+ * once. One over a shorter range, in longer periods, with a filter, or grouped by fewer labels can
+ * be answered.
+ */
+export class SpendReportTooLarge extends Schema.TaggedError<SpendReportTooLarge>()(
+  "SpendReportTooLarge",
+  { message: Schema.String, maxBytes: Schema.Int },
+  { httpApiStatus: 422 },
+) {}
+
 /** The organization's alerts aren't posted to this Slack channel. */
 export class SlackChannelNotFound extends Schema.TaggedError<SlackChannelNotFound>()(
   "SlackChannelNotFound",
@@ -776,6 +787,7 @@ export class TenantApi extends HttpApiGroup.make("tenant")
       params: inTenant,
       payload: SpendQuery,
       success: SpendReport,
+      error: SpendReportTooLarge,
     }),
     HttpApiEndpoint.get("retention", "/retention", {
       params: inTenant,

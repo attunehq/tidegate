@@ -13,6 +13,7 @@ use tidegate_domain::access::Caller;
 use tidegate_domain::errors::{ReserveError, UnknownMeter};
 use tidegate_domain::ids::Email;
 use tidegate_domain::model::{AlertSet, KeyRole, Reservation};
+use tidegate_domain::rules::spend::MAX_REPORT_BYTES;
 use tidegate_domain::site::Origin;
 
 use crate::store_ledger_fixture::{
@@ -518,15 +519,21 @@ async fn a_spend_report() {
         "groupBy": [{ "_tag": "App" }, { "_tag": "Meter" }],
     }));
 
-    let (by_key, of_key) = statements(shop.org.tenant().spend(&shop.manager, &query)).await;
-    let (as_person, of_person) = statements(shop.org.tenant().spend(&admin(), &query)).await;
+    let (by_key, of_key) = statements(shop.org.tenant().spend(
+        &shop.manager,
+        &query,
+        MAX_REPORT_BYTES,
+    ))
+    .await;
+    let (as_person, of_person) =
+        statements(shop.org.tenant().spend(&admin(), &query, MAX_REPORT_BYTES)).await;
 
     // Finding the caller; the prices, where the kept spend starts, and the report's timeout; the
     // spend; the label keys; and the commit. A key's report reads its prices from the database as
     // a person's does, never from the replica's cache.
-    let by_key = allowed(by_key);
+    let by_key = allowed(by_key).unwrap();
     assert_eq!(by_key.rows.len(), 1);
     assert_eq!(by_key.label_keys.len(), 1);
-    assert_eq!(allowed(as_person), by_key);
+    assert_eq!(allowed(as_person).unwrap(), by_key);
     assert_eq!((of_key, of_person), (5, 5));
 }

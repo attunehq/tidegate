@@ -86,7 +86,9 @@ Any MCP client can connect if it supports:
 - OAuth sign-in (the client discovers the authorization server automatically from the server's
   `401` challenge)
 
-Add the URL as a remote MCP server in your client's settings and sign in when prompted.
+Add the URL as a remote MCP server in your client's settings and sign in when prompted. If the
+client reports `temporarily_unavailable`, too many new agents were connecting at once. Wait a few
+seconds and try again.
 
 ## What an agent can do
 
@@ -113,9 +115,20 @@ regular use stay connected.
 To revoke access, open the menu at the end of an agent's row and click **Disconnect**. Access ends
 immediately; the agent's next request fails as if it had never signed in. Disconnecting doesn't
 revert past changes: any [API key](keys.md) the agent created continues working until you revoke
-it on the Keys page. You can always reconnect later from your agent. This list is private to you;
-even organization admins can't view or disconnect someone else's agents except by removing that
-person from the organization.
+it on the Keys page. This list is private to you; even organization admins can't view or disconnect
+someone else's agents except by removing that person from the organization.
+
+### Reconnecting an agent
+
+You can reconnect a disconnected or expired agent at any time by signing in again from the agent.
+Tidegate may have deleted the agent's registration, usually after at least a day without access, or
+sooner if very many agents have registered. If the agent still uses the old one, your browser shows
+**This agent isn't registered with Tidegate. Start signing it in again from the agent.** Go back to
+the agent, clear its saved sign-in or remove the server, and set it up again as described in
+[Setup](#setup). It then registers again, and you approve it as you did the first time.
+
+You can have up to 100 connections in each organization. Connecting another one disconnects the
+one that has gone unused the longest.
 
 If you leave or are removed from an organization, any agents connected to it are disconnected
 automatically. Role changes apply immediately on the agent's next tool call. Agents left idle for

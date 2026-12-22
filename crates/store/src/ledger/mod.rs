@@ -64,7 +64,7 @@ use tidegate_domain::errors::{
     KeyNotFound, LastAdmin, MemberConflict, MemberNotFound, MeterConflict, MeterHasSpend,
     MeterNotFound, PriceConflict, PriceInUse, PriceNotFound, RemoveAppError, RemoveMemberError,
     RemoveMeterError, RemovePriceError, RevokeKeyError, SetMemberRoleError, SetPriceError,
-    UnknownApp, UnknownMeter,
+    SpendReportTooLarge, UnknownApp, UnknownMeter,
 };
 use tidegate_domain::ids::{
     AppId, BudgetId, EnvironmentId, KeyHash, KeyId, KeyName, MeterId, PersonId, SlackChannelId,
@@ -128,6 +128,13 @@ pub enum LedgerError {
     Person {
         /// The failure.
         source: Box<crate::accounts::AccountsError>,
+    },
+    /// A spend report grew too large to answer. The tenant's call answers it as the operation's
+    /// own error; it is the ledger's failure only so that its connection is closed.
+    #[snafu(display("the spend report is too large to answer"))]
+    SpendReportTooLarge {
+        /// The error to answer.
+        refusal: SpendReportTooLarge,
     },
     /// A settlement found a line a budget in micro-dollars counts reserved while its meter had
     /// no price. A reservation such a budget would count without a price is refused, the job

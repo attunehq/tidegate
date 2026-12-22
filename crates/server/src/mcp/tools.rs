@@ -34,6 +34,7 @@ use tidegate_domain::model::{
 };
 use tidegate_domain::num::{Quantity, SafeInt, Timestamp};
 use tidegate_domain::rules::calendar::{Granularity, boundaries};
+use tidegate_domain::rules::spend::MCP_REPORT_BYTES;
 use tidegate_store::pool::lost_connection;
 use tidegate_store::tenants::{Called, StoreError, Tenant};
 use utoipa::ToSchema;
@@ -304,10 +305,12 @@ impl Tool {
     }
 }
 
-/// `spend_report`'s description, which names the most periods and label keys a report takes.
+/// `spend_report`'s description, which names the most periods and label keys a report takes, and how
+/// large it may be.
 fn spend_report_description() -> String {
     format!(
-        "Adds up the organization's spend from `from` up to `to` (epoch milliseconds), in periods of a UTC calendar `granularity`: the whole range at once (`total`), or each day, week (from Monday), or month, at most {MAX_PERIODS}. The first and last periods may be part of one. `filter` counts only reservations with one of the values given for each facet it names: `apps` (null for keys without an app), `environments`, `vendors`, `meters`, and `labels` (values by key). `groupBy` keeps spend apart by any of the facets, each at most once: the app, environment, vendor, meter, and up to {MAX_LABELS} label keys. [{{\"_tag\":\"App\"}},{{\"_tag\":\"Label\",\"key\":\"member\"}}] gives each member's spend in each app, adding {{\"_tag\":\"Meter\"}} splits that by meter, and [] adds it all up together. Rows hold only the combinations that spent. Each row is one period's spend on one meter for one group, whose `group` holds its value of each facet grouped by, in order (null for reservations with no app or no such label), in the meter's units and in micro-dollars for the part reserved while the meter had a price; `unpriced` is the part reserved without one. Reservations count at their settled quantity, or their estimate until they settle, in the period they were made in. Units of different meters don't add up; micro-dollars do. `labelKeys` lists the label keys on the reservations counted, to group or filter by. The organization keeps reservations only for its retention window: `keptSince` is where its kept spend starts, and the report counts nothing before it, so a period before `keptSince` is unknown, not zero."
+        "Adds up the organization's spend from `from` up to `to` (epoch milliseconds), in periods of a UTC calendar `granularity`: the whole range at once (`total`), or each day, week (from Monday), or month, at most {MAX_PERIODS}. The first and last periods may be part of one. `filter` counts only reservations with one of the values given for each facet it names: `apps` (null for keys without an app), `environments`, `vendors`, `meters`, and `labels` (values by key). `groupBy` keeps spend apart by any of the facets, each at most once: the app, environment, vendor, meter, and up to {MAX_LABELS} label keys. [{{\"_tag\":\"App\"}},{{\"_tag\":\"Label\",\"key\":\"member\"}}] gives each member's spend in each app, adding {{\"_tag\":\"Meter\"}} splits that by meter, and [] adds it all up together. Rows hold only the combinations that spent. Each row is one period's spend on one meter for one group, whose `group` holds its value of each facet grouped by, in order (null for reservations with no app or no such label), in the meter's units and in micro-dollars for the part reserved while the meter had a price; `unpriced` is the part reserved without one. Reservations count at their settled quantity, or their estimate until they settle, in the period they were made in. Units of different meters don't add up; micro-dollars do. `labelKeys` lists the label keys on the reservations counted, to group or filter by. The organization keeps reservations only for its retention window: `keptSince` is where its kept spend starts, and the report counts nothing before it, so a period before `keptSince` is unknown, not zero. A report of more than {} MiB, about 14,000 rows, is refused whole: shorten the range, use longer periods, filter it, or group it by fewer labels.",
+        MCP_REPORT_BYTES / (1024 * 1024),
     )
 }
 
@@ -861,8 +864,8 @@ async fn spend_report(
         filter,
         group_by,
     };
-    let called = tenant.spend(caller, &query).await;
-    answer(called, |report| SpendReportResult {
+    let called = tenant.spend(caller, &query, MCP_REPORT_BYTES).await;
+    answer_or_fail(called, |report| SpendReportResult {
         periods,
         rows: report.rows,
         label_keys: report.label_keys,

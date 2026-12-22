@@ -1,9 +1,11 @@
 //! People, sessions, and agents' OAuth state in Postgres, on a test clock.
 
+use std::time::Duration;
+
 use sqlx::PgPool;
 use tidegate_domain::credentials::{
     ACCESS_LIFETIME_MS, CLIENT_LIFETIME_MS, CODE_LIFETIME_MS, GRANT_LIFETIME_MS,
-    SESSION_LIFETIME_MS, new_organization_id,
+    MAX_GRANTS_PER_MEMBER, MAX_LISTED_AGENTS, SESSION_LIFETIME_MS, new_organization_id,
 };
 use tidegate_domain::defaults::{Revision, revisions};
 use tidegate_domain::ids::{ActorLabel, Email, OrganizationName, PersonId, TenantId};
@@ -18,9 +20,10 @@ use tidegate_store::accounts::{
     Accounts, AccountsError, Agent, CodeRequest, GrantRequest, Link, RedeemedCode, Session, SignIn,
     create_organization, find_or_make_person, give_defaults,
 };
+use tidegate_store::clearing::clear;
 use tidegate_store::clock::Clock;
 
-use crate::store_ledger_fixture::TestClock;
+use crate::store_ledger_fixture::{TestClock, wait_for_a_lock_wait};
 use crate::support::TestDatabase;
 
 /// 2026-12-01T00:00Z, where each test's clock starts.
@@ -601,30 +604,6 @@ mod signing_in {
                 hosted_domain: Some("example.test".to_owned()),
             })
         );
-    }
-
-    #[tokio::test]
-    async fn clears_expired_sessions_when_someone_signs_in() {
-        let fixture = Fixture::new().await;
-        let accounts = &fixture.accounts;
-        let email = "ada@example.test";
-        invited(fixture.pool(), email, "member").await;
-        accounts
-            .sign_in(&google("google-ada", email, None), &Closed)
-            .await
-            .unwrap();
-        fixture.advance(SESSION_LIFETIME_MS);
-
-        accounts
-            .sign_in(&google("google-ada", email, None), &Closed)
-            .await
-            .unwrap();
-
-        let expires: Vec<i64> = sqlx::query_scalar("SELECT expires_at FROM sessions")
-            .fetch_all(fixture.pool())
-            .await
-            .unwrap();
-        assert_eq!(expires, [start() + 2 * SESSION_LIFETIME_MS]);
     }
 
     #[tokio::test]
@@ -1244,7 +1223,7 @@ mod identities {
             Link::Expired
         );
 
-        // Ten minutes, then it is gone, and the next link clears it.
+        // Ten minutes, then it is over.
         accounts
             .begin_link(&person, GITHUB, &state(3))
             .await
@@ -1257,17 +1236,13 @@ mod identities {
                 .unwrap(),
             Link::Expired
         );
-        accounts
-            .begin_link(&person, GITHUB, &state(4))
-            .await
-            .unwrap();
         let hashes: Vec<String> = sqlx::query_scalar("SELECT state_hash FROM identity_links")
             .fetch_all(fixture.pool())
             .await
             .unwrap();
         assert_eq!(hashes.len(), 1);
         // Only the state's hash is kept.
-        assert!(!hashes[0].contains(&state(4)));
+        assert!(!hashes[0].contains(&state(3)));
         assert_eq!(
             identities_of(fixture.pool(), &person).await,
             [("github".to_owned(), "1".to_owned())]
@@ -1673,45 +1648,227 @@ mod agents {
     }
 
     #[tokio::test]
-    async fn forgets_an_agent_registered_a_day_ago_that_no_one_let_in() {
+    async fn letting_an_agent_in_again_starts_the_day_it_keeps_its_id_over() {
         let authorized = Authorized::new().await;
         let accounts = authorized.accounts();
-        let kept = accounts
-            .register_client("Kept", &[REDIRECT.to_owned()])
+        let pool = authorized.fixture.pool();
+        // Noted as unused, and let in days later.
+        let clear_at = async |at: i64| {
+            clear(pool, Timestamp::new(at).unwrap(), &|| false)
+                .await
+                .unwrap()
+                .clients
+        };
+        assert_eq!(clear_at(start()).await, 0);
+        let later = start() + 5 * CLIENT_LIFETIME_MS;
+        authorized.fixture.advance(5 * CLIENT_LIFETIME_MS);
+        let code = accounts.issue_code(&authorized.code_for(admin())).await;
+        let code = code.unwrap().unwrap();
+        accounts.redeem_code(code.expose()).await.unwrap().unwrap();
+        let granted = accounts.grant(&authorized.grant_for(admin())).await;
+        assert!(granted.unwrap().is_some());
+
+        // Disconnected before clearing next looks, as another agent registers.
+        let [ours] = accounts
+            .connected_agents(&admin())
             .await
+            .unwrap()
+            .try_into()
             .unwrap();
-        accounts
-            .grant(&GrantRequest {
-                client: kept.id.clone(),
-                tenant: authorized.tenant.clone(),
-                person: admin(),
-            })
+        assert!(accounts.disconnect_agent(&admin(), &ours.id).await.unwrap());
+        accounts.register_client("Other", &[]).await.unwrap();
+        assert_eq!(clear_at(later).await, 0);
+
+        // It comes back with the id it kept.
+        let code = accounts.issue_code(&authorized.code_for(admin())).await;
+        assert!(code.unwrap().is_some());
+    }
+
+    /// How many of `table`'s rows, grants or codes, each person has.
+    async fn held(pool: &PgPool, table: &str) -> Vec<(String, i64)> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT person_id, count(*) FROM {table} GROUP BY 1 ORDER BY 1"
+        )))
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn keeps_so_many_of_a_persons_grants_and_drops_the_agent_idle_longest_for_a_new_one() {
+        let authorized = Authorized::new().await;
+        let accounts = authorized.accounts();
+        let grant = async |person: PersonId| {
+            authorized.fixture.advance(1);
+            let granted = accounts.grant(&authorized.grant_for(person)).await;
+            granted.unwrap().unwrap()
+        };
+        let theirs = grant(member()).await;
+        let first = grant(admin()).await;
+        let second = grant(admin()).await;
+        for _ in 2..MAX_GRANTS_PER_MEMBER {
+            grant(admin()).await;
+        }
+        // The first renews its tokens, as an agent in use does, so the second is idle longest.
+        authorized.fixture.advance(1);
+        let first = accounts
+            .refresh(first.refresh_token.expose(), &authorized.client.id)
             .await
             .unwrap()
             .unwrap();
-        authorized
-            .fixture
-            .set_time(start() + CLIENT_LIFETIME_MS - 1);
-        accounts
-            .register_client("Early", &[REDIRECT.to_owned()])
-            .await
-            .unwrap();
-        assert!(
-            accounts
-                .client(&authorized.client.id)
-                .await
-                .unwrap()
-                .is_some()
+
+        let newest = grant(admin()).await;
+
+        for (tokens, works) in [
+            (&theirs, true),
+            (&first, true),
+            (&second, false),
+            (&newest, true),
+        ] {
+            let agent = accounts.agent(tokens.access_token.expose()).await.unwrap();
+            assert_eq!(agent.is_some(), works);
+        }
+        let mut expected = vec![
+            (admin().as_str().to_owned(), MAX_GRANTS_PER_MEMBER),
+            (member().as_str().to_owned(), 1),
+        ];
+        expected.sort();
+        assert_eq!(
+            held(authorized.fixture.pool(), "oauth_grants").await,
+            expected
         );
+    }
 
-        authorized.fixture.set_time(start() + CLIENT_LIFETIME_MS);
-        accounts
-            .register_client("Another", &[REDIRECT.to_owned()])
+    #[tokio::test]
+    async fn keeps_so_many_of_a_persons_codes_the_newest() {
+        let authorized = Authorized::new().await;
+        let accounts = authorized.accounts();
+        let mut codes = Vec::new();
+        for _ in 0..=MAX_GRANTS_PER_MEMBER {
+            authorized.fixture.advance(1);
+            let issued = accounts.issue_code(&authorized.code_for(admin())).await;
+            codes.push(issued.unwrap().unwrap());
+        }
+
+        assert_eq!(
+            held(authorized.fixture.pool(), "oauth_codes").await,
+            [(admin().as_str().to_owned(), MAX_GRANTS_PER_MEMBER)]
+        );
+        assert_eq!(accounts.redeem_code(codes[0].expose()).await.unwrap(), None);
+        for code in [&codes[1], &codes[codes.len() - 1]] {
+            assert!(accounts.redeem_code(code.expose()).await.unwrap().is_some());
+        }
+    }
+
+    /// Gives the admin `count` grants, each to run out after the one before, straight in the database.
+    async fn give(authorized: &Authorized, count: i64) {
+        sqlx::query(
+            "INSERT INTO oauth_grants (id, client_id, tenant_id, person_id, access_hash,
+               access_expires_at, refresh_hash, expires_at, created_at)
+             SELECT 'grant_' || n, $1, $2, $3, 'a' || n, $4 + n + 1, 'r' || n, $4 + n + 1, n
+             FROM generate_series(1, $5) n",
+        )
+        .bind(&authorized.client.id)
+        .bind(authorized.tenant.as_str())
+        .bind(admin().as_str())
+        .bind(start())
+        .bind(count)
+        .execute(authorized.fixture.pool())
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn grants_made_at_once_all_succeed_and_the_next_leaves_only_so_many() {
+        let authorized = Authorized::new().await;
+        give(&authorized, 3 * MAX_GRANTS_PER_MEMBER).await;
+        let grant = || async {
+            let request = authorized.grant_for(admin());
+            let granted = authorized.accounts().grant(&request).await;
+            granted.unwrap().unwrap()
+        };
+
+        tokio::join!(grant(), grant(), grant(), grant(), grant());
+
+        grant().await;
+        assert_eq!(
+            held(authorized.fixture.pool(), "oauth_grants").await,
+            [(admin().as_str().to_owned(), MAX_GRANTS_PER_MEMBER)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_grant_or_a_code_never_waits_for_one_it_would_drop() {
+        let authorized = Authorized::new().await;
+        let accounts = authorized.accounts();
+        let pool = authorized.fixture.pool();
+        give(&authorized, MAX_GRANTS_PER_MEMBER).await;
+        for _ in 0..MAX_GRANTS_PER_MEMBER {
+            let issued = accounts.issue_code(&authorized.code_for(admin())).await;
+            assert!(issued.unwrap().is_some());
+        }
+        let mut holding = pool.begin().await.unwrap();
+        for held in ["oauth_grants", "oauth_codes"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT 1 FROM {held} FOR UPDATE"
+            )))
+            .execute(&mut *holding)
             .await
             .unwrap();
+        }
 
-        assert_eq!(accounts.client(&authorized.client.id).await.unwrap(), None);
-        assert_eq!(accounts.client(&kept.id).await.unwrap(), Some(kept));
+        let (grant, code) = (authorized.grant_for(admin()), authorized.code_for(admin()));
+        let made = tokio::time::timeout(Duration::from_secs(5), async {
+            let granted = accounts.grant(&grant).await.unwrap().is_some();
+            granted && accounts.issue_code(&code).await.unwrap().is_some()
+        });
+
+        assert_eq!(made.await, Ok(true));
+        holding.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_grant_waits_for_its_persons_removal_before_it_holds_any_grant_the_removal_deletes() {
+        let authorized = Authorized::new().await;
+        give(&authorized, 2 * MAX_GRANTS_PER_MEMBER).await;
+        let pool = authorized.fixture.pool();
+        let mut removing = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM memberships WHERE person_id = $1 FOR UPDATE")
+            .bind(admin().as_str())
+            .execute(&mut *removing)
+            .await
+            .unwrap();
+        let request = authorized.grant_for(admin());
+        let granting = authorized.accounts().grant(&request);
+        let removal = async {
+            wait_for_a_lock_wait(pool).await;
+            sqlx::query("DELETE FROM memberships WHERE person_id = $1")
+                .bind(admin().as_str())
+                .execute(&mut *removing)
+                .await
+                .unwrap();
+            removing.commit().await.unwrap();
+        };
+
+        let (granted, ()) = tokio::join!(granting, removal);
+
+        assert!(granted.unwrap().is_none());
+        assert_eq!(held(pool, "oauth_grants").await, []);
+    }
+
+    #[tokio::test]
+    async fn lists_so_many_connected_agents_the_newest_first() {
+        let authorized = Authorized::new().await;
+        give(&authorized, MAX_LISTED_AGENTS + 1).await;
+
+        let listed = authorized.accounts().connected_agents(&admin()).await;
+
+        let listed: Vec<_> = listed.unwrap().into_iter().map(|agent| agent.id).collect();
+        assert_eq!(i64::try_from(listed.len()).unwrap(), MAX_LISTED_AGENTS);
+        assert_eq!(
+            listed[0].as_str(),
+            format!("grant_{}", MAX_LISTED_AGENTS + 1)
+        );
     }
 
     #[tokio::test]

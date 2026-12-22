@@ -476,11 +476,45 @@ arbitrary ports (RFC 8252) for local CLI agents.
 Approving consent issues a single-use authorization code valid for 2 minutes, which the agent
 exchanges at `/oauth/token` with its PKCE verifier (S256 only) for a 1-hour access token and a
 30-day sliding refresh token. Each refresh rotates both tokens; presenting an already-rotated
-refresh token revokes the entire grant to detect token theft (RFC 9700). Unused client registrations
-expire after 1 day. Access tokens are strictly bound to `/mcp` (RFC 8707) and carry only the person
-and organization. Every MCP request verifies current membership and role, and removing a member
-cascades deletion of their agent grants and codes immediately. There are no OAuth scopes: an agent
-inherits its user's exact permissions in that organization.
+refresh token revokes the entire grant to detect token theft (RFC 9700). Access tokens are strictly
+bound to `/mcp` (RFC 8707) and carry only the person and organization. Every MCP request verifies
+current membership and role, and removing a member cascades deletion of their agent grants and codes
+immediately. There are no OAuth scopes: an agent inherits its user's exact permissions in that
+organization.
+
+Registration needs no credential, because an agent registers before anyone has signed in (RFC 7591
+calls this open registration). Each registration adds a row, so its size, rate, and number are all
+bounded:
+
+- **Size:** Each redirect URI may be up to 2,000 bytes, and all of a registration's URIs together up
+  to 4,096. A name is cut to 200 bytes. A registration therefore takes at most about 4.5 KB.
+- **Rate:** Each replica accepts one registration a second from an IP address (bursts of 30) and 20
+  a second in total (bursts of 100), counted in memory (`crates/server/src/load/registrations.rs`).
+  Past either, registration returns `429` with `Retry-After` and writes nothing.
+- **Number:** Tidegate deletes a client that has gone unused, meaning it has had no code or grant,
+  for at least a day (`CLIENT_LIFETIME_MS`) by the time another agent registers. It never deletes
+  one with a code or a grant. Agents store their client ID and present it again when they reconnect,
+  so on a deployment where few agents register, one that was disconnected can usually reconnect with
+  the ID it has. Of the unused clients, however recent, Tidegate keeps only the 10,000 that have
+  been unused for the shortest time (`MAX_UNUSED_CLIENTS`).
+
+`oauth_clients.unused_since` records when a client was first seen to have no code or grant. The
+clearing task described below sets it, and issuing a code clears it. The task also clears it for a
+client that has a code or a grant after all, because a replica on an older schema doesn't, and a
+code issued while the client is being marked can't. An agent whose client was deleted sees "This
+agent isn't registered with Tidegate" on the consent page and has to register again.
+
+Grants and codes are bounded for each member of an organization. The member keeps the 100 grants
+renewed most recently (`MAX_GRANTS_PER_MEMBER`), and the statement that adds a grant deletes any
+others, since the agents that held them have been idle longest. Codes work the same way.
+`GET /account/agents` returns at most the newest 1,000 connections across a person's organizations.
+
+A background task does the deleting (`crates/store/src/clearing.rs` and
+`crates/server/src/clearing.rs`), along with expired sessions, account links in progress, codes, and
+grants. It runs every minute on every replica, in batches of 1,000 rows that skip rows another
+transaction has locked. No request deletes expired rows, so the number waiting to be deleted never
+affects how long a registration or sign-in takes. Every query that reads one of these rows checks
+its expiry, so a row that is past its expiry but not yet deleted is already refused.
 
 Users manage connected agents across all organizations from **Settings > Your account**
 (`GET /account/agents` and `DELETE /account/agents/{id}`). Disconnecting a grant deletes it
@@ -674,6 +708,27 @@ Additional storage safeguards and hot-path optimizations:
   distinct `labels` objects in the same pass made one group per reservation for a label unique to
   each (docs/benchmarks.md). With the caller found, the prices read, and the commit, a report
   takes 5 statements.
+- A spend report's rows and label keys are read from Postgres one at a time and counted as they
+  arrive. A report may take 32 MiB (`MAX_REPORT_BYTES` in `crates/domain/src/rules/spend.rs`),
+  counting the JSON it is sent as plus a fixed amount for each group value and label key. The caller
+  chooses the grouping, so without a limit a label with a different value on every reservation would
+  make a report as large as the organization's history. A larger report is refused with
+  `422 SpendReportTooLarge`, and its connection is closed rather than returned to the pool, which
+  ends the statement without reading the rest of its rows. Memory use therefore depends on the
+  limit, not on how much the query matches.
+  - The limit is on bytes, not rows, because rows are what a report is for. Three months by day of
+    600 customers on three meters is 162,000 rows and about 23 MB.
+  - Rows share the text of their groups, which is one string for the whole report
+    (`crates/domain/src/model/groups.rs`). Storing each group as its own list of strings took
+    several times the memory, and glibc keeps the memory of many small allocations for the thread
+    that freed them.
+  - The `spend_report` MCP tool has a lower limit, 2 MiB (`MCP_REPORT_BYTES`, about 14,000 rows),
+    because an agent reads the whole answer into its context, and an MCP result carries its JSON
+    twice.
+- Adding an agent's grant or code locks the member's `memberships` row (`FOR KEY SHARE`) before it
+  deletes the member's oldest ones, the order that removing a member takes them in. It skips a row
+  another call has locked instead of waiting for it. Calls made at once don't see each other's
+  additions, so together they can leave a few more than 100, which the next one deletes.
 - Calls targeting nonexistent tenants or using unauthorized credentials perform no writes.
 
 **The retention purge** (`crates/store/src/ledger/purge.rs`, orchestrated by
@@ -694,7 +749,9 @@ fencing, `abort_unless` rollback, concurrent settlements, last-admin protection,
 acquisition after pool wait), `store_cache` (cross-replica limit reductions, freezes, new budget
 fencing, key revocations across every endpoint, list-price `due_marks` updates, first-charge
 anchoring, and 60-second `last_used_at` refresh), `store_reconcile`, `store_ending`,
-`store_retention`, and `store_statements` (query count assertions).
+`store_retention`, `store_clearing` (batches, how long and how many unused clients are kept,
+replicas clearing at once), `store_accounts` (grants made at once, and while their member is
+removed), and `store_statements` (query count assertions).
 
 ### Schema migrations
 
@@ -710,7 +767,7 @@ Postgres schema and version table (created automatically). `migrate` applies it 
 and `serve` and `/ready` verify all sequences. Deployment tables may reference Tidegate tables via
 foreign keys, but deployment migrations must never alter Tidegate tables.
 
-There are 25 schema versions:
+There are 26 schema versions:
 
 - **Versions 1–4:** Migrated verbatim from the original TypeScript server (`schema_migrations`
   compatibility lets existing databases upgrade seamlessly): ledger and account tables (1–2),
@@ -777,6 +834,11 @@ There are 25 schema versions:
   `github_jobs.default_branch` (nullable), which tells whether another caller's reservation is the
   job's. Rolling-compatible: pre-25 replicas ignore all three, and new ones keep writing the older
   `cancelled` flag, which nothing else reads anymore.
+- **Version 26:** `oauth_clients.unused_since` (nullable), and indexes for finding and deleting
+  unused client registrations (`oauth_clients_by_time`, `oauth_clients_unused`,
+  `oauth_codes_by_client`, `oauth_grants_by_client`). Rolling-compatible: pre-26 replicas ignore the
+  column, and the clearing task corrects it within a minute for a client approved on one. They still
+  delete expired rows during requests, including any client over a day old with no code or grant.
 
 SQL queries are compile-time type-checked against the schema via sqlx macros using committed
 metadata in `.sqlx/` so builds don't need a live database. The sole exception is the spend report,
@@ -864,8 +926,9 @@ Key runtime behaviors:
   schema; `migrate` runs as a pre-deploy step.
 - **Background tasks:** Every replica runs the reconciliation loop (every 2 s), alert evaluator
   (every 1 min when email or Slack is enabled), email and Slack outbox senders (every 5 s when
-  enabled), hourly outbox/GitHub cleaners, and hourly retention purge (first run 5 minutes after
-  startup, logging deleted counts and errors).
+  enabled), the deletion of expired sign-in and agent rows (every 1 min; see [Agents](#agents)),
+  hourly outbox/GitHub cleaners, and hourly retention purge (first run 5 minutes after startup,
+  logging deleted counts and errors).
 - **Graceful shutdown:** On `SIGTERM` or `SIGINT`, `/ready` immediately returns `503` while the
   server continues handling requests for `SHUTDOWN_DRAIN_MS` so the load balancer drains traffic. It
   then stops accepting connections, waits up to `SHUTDOWN_TIMEOUT_MS` for in-flight requests and
@@ -914,10 +977,13 @@ Every database-backed route passes through an in-memory per-replica load gate
 (`crates/server/src/load.rs`, rules in `crates/domain/src/load.rs`) that limits concurrent in-flight
 calls rather than requests per second. Concurrency limits track actual pool and Postgres saturation
 directly, preventing one bursty caller or slow spend report from exhausting a replica's connections.
+Client registration is the one route with a rate limit as well (see [Agents](#agents)). It needs no
+credential and every call adds a row, so limiting how many run at once wouldn't limit how many rows
+they add.
 
 - **Slots:** Each replica allows as many concurrent DB calls as its pool size, and each caller is
   capped at `LOAD_PER_CALLER` slots (default `ceil(pool_size / 3)`, e.g., 4 of 10), so at least
-  three callers are needed to saturate a replica. Slots are held until the response completes or the
+  three callers are needed to saturate a replica. Slots are held until the response is ready or the
   client disconnects, except while a call waits on another service (see **Outside calls** below).
   Per-caller semaphores are allocated lazily only when a caller saturates its slots, and the
   hold-time EWMA is updated lock-free.
@@ -1011,13 +1077,60 @@ directly, preventing one bursty caller or slow spend report from exhausting a re
   timeout, 15 s load budget). Reports cannot starve reservations, and reservations cannot block
   reports. MCP spend reports enter the same lane via the `Mcp-Name` header (validated against the
   JSON-RPC body).
+- **Unread responses (`load/answers.rs`, `connection.rs`):** A call returns its slots as soon as its
+  response is made, so a client that reads slowly delays no one. The response then waits in memory
+  the replica sets aside for unread ones:
+  - The memory is 96 MiB (`ANSWERS_PER_REPLICA`), three of the largest spend report. A response
+    counts whole until its connection is given its last part.
+  - When it is full, a new response makes room by cutting off others. The first to go are those
+    whose client has taken nothing for 250 ms (`ANSWER_PAUSE`) and has never come back for more,
+    the longest wait first. Then the rest go, starting with the one whose client began to take its
+    current 64 KiB longest ago. Over HTTP/2, a response of up to 64 KiB doesn't count as waiting
+    while its client is reading others on the same connection.
+  - A client that never reads still seems to take the start of its response, because its system
+    buffers that much. So a client has come back only once it takes a part that had waited for
+    250 ms, or has taken 1 MiB (`ANSWER_BUFFERED`), which is more than systems usually buffer.
+  - A client that reads can therefore lose its response if it pauses, or reads more slowly than the
+    others, while the memory is needed, most easily the first time it pauses. Any client loses it by
+    taking longer than 60 seconds to make room for the next 8 KiB (`ANSWER_DEADLINE`,
+    `ANSWER_PART`).
+  - Each of these responses declares its length, and one that is cut off ends before reaching it, so
+    a client can't mistake part of a response for all of it.
+  - Over HTTP/1.1, a response of up to 64 KiB (`SMALL_ANSWER`) is given to its connection at once
+    and doesn't count. All callers share the memory, because only a call that has authenticated gets
+    a larger one.
+  - An HTTP/2 connection carries many responses at once, and its client decides how much of each it
+    has room for. So over HTTP/2, a gated response of any size counts, as long as its length is
+    known. hyper takes a response's next part before the client has room for it, and holds that part
+    until the connection closes, so 8 KiB of a response that was cut off can stay in memory. The
+    rest is freed at once. The response ends with a reset if its client makes room for it later.
+  - A connection is given 8 KiB of a response at a time. Linux also buffers what it is given, in
+    memory that counts toward the container's limit. It takes no more once 16 KiB has yet to be sent
+    (`TCP_NOTSENT_LOWAT`). That doesn't slow a client that reads, because data already on its way to
+    the client isn't counted.
+  - Linux keeps what it has buffered even after the server closes the connection, for as long as the
+    client stays connected. So an HTTP/1.1 connection whose response is cut off is reset, which
+    frees it at once. An HTTP/2 connection stays open, because it carries other responses.
+  - Linux drops any connection whose client takes nothing for 60 seconds while Linux has something
+    to send it (`TCP_USER_TIMEOUT`), including one the server has closed. This applies to responses
+    of every size and on every route. It doesn't see a response that an HTTP/2 client has no room
+    for, because that one waits in the server, where the limits above apply.
+  - What this bounds is the memory for the responses that count, how much Linux buffers for each
+    connection, and how long it keeps that for a client that takes nothing. Each connection also
+    takes some memory for itself: its buffers, and a response of up to 64 KiB, or up to 8 KiB of
+    each open response over HTTP/2. The total for those grows with the number of connections, which
+    Tidegate doesn't limit itself. The process's open-file limit does, and past it new connections
+    wait.
 - **Ungated routes:** `/health`, `/ready` (must answer even under saturation so load balancers keep
   the replica in rotation), `/openapi.json`, static web assets, legacy guide redirects, OAuth
   metadata/preflights, and sign-in initiation. `server_load` checks the server's route table, so a
   new route fails the tests until it gets a lane or joins that list. A deployment's added routes
   pass ungated unless they register a lane (`Routes::lane`), which shares the replica's slots. An
   ungated route's body is limited to 128 KiB, but has no deadline and doesn't count toward the
-  replica's body memory.
+  replica's body memory. Its response doesn't count toward the memory for unread ones either. The
+  server's own ungated routes return either a few hundred bytes or static content that every response
+  shares, such as `/openapi.json`, so a large one that isn't read takes no more memory than its
+  connection's buffers do.
 
 Load queues live solely in each replica's memory, and idle callers are evicted automatically. The
 admission policy runs after acquiring a slot, keeping hosted plan limits separate from per-replica
@@ -1088,7 +1201,11 @@ Endpoints under `/tenants/{organization id}`:
   strictly increasing period boundary timestamps, keeping calendar/timezone logic client-side.
   Filters intersect non-empty lists per facet (apps including null, environments, vendors, meters,
   label values). Groupings support any unique combination of facets (up to 16 label keys); only
-  combinations with actual spend produce rows, avoiding Cartesian explosions. Each row reports
+  combinations with actual spend produce rows, avoiding Cartesian explosions. A report of more than
+  32 MiB returns `422 SpendReportTooLarge` with the limit as `maxBytes` (see
+  [Concurrency](#concurrency)), and the message tells the caller how to narrow it. The Spend page
+  keeps its range, grouping, and filter controls when that happens, and reads the labels it offers
+  to group by from the same spend without a grouping. Each row reports
   period, group values, meter, units, priced micro-dollars, and unpriced units, alongside all label
   keys seen across matched reservations.
 
@@ -1734,8 +1851,9 @@ built over the shared API contract in `src/`.
     shelf, per-replica verified cache, `Admission` policy, deployment extension hooks.
   - `ledger/`: tenant ledger operations (`reserve.rs`, `budgets.rs`, `spend.rs`, `reconcile.rs`,
     `purge.rs`, `alerts.rs`, `invitations.rs`, `slack.rs`, `github.rs`, `rows.rs`).
-  - `outbox.rs`, `slack.rs`, `retention.rs`, `ending.rs`, `github_app.rs`: background outboxes,
-    retention purge, org purge/person erasure, and GitHub webhook/worker persistence.
+  - `outbox.rs`, `slack.rs`, `retention.rs`, `clearing.rs`, `ending.rs`, `github_app.rs`: background
+    outboxes, retention purge, deletion of expired sign-in and agent rows, org purge/person erasure,
+    and GitHub webhook/worker persistence.
   - `accounts.rs`, `organizations.rs`: global users, identities, sessions, OAuth clients/grants,
     org creation, and cross-org queries.
 - **`crates/server/` (`tidegate-server`):** Axum HTTP server and `tidegate` CLI binary.
@@ -1744,9 +1862,11 @@ built over the shared API contract in `src/`.
   - `http/`, `api/`, `mcp/`: auth/decoding extractors, error responses, REST handlers, MCP server.
   - `oauth.rs`, `sign_in.rs`, `google.rs`, `github.rs`: OAuth 2.1 authorization server and identity
     provider handlers.
-  - `load.rs`, `load/`, `outside.rs`, `connection.rs`: load gate, the tokens it knows and the bodies
-    it reads, calls to other services, and how much is read from a connection at a time.
-  - `mail.rs`, `slack.rs`, `github_app.rs`, `retention.rs`: background workers/webhooks.
+  - `load.rs`, `load/`, `outside.rs`, `connection.rs`: load gate, the tokens it knows, the bodies
+    it reads, the registrations it counts, and the answers it sends, calls to other services, and
+    how much is read from or written to a connection at a time.
+  - `mail.rs`, `slack.rs`, `github_app.rs`, `retention.rs`, `clearing.rs`: background
+    workers/webhooks.
   - `web.rs`, `system.rs`, `log.rs`, `printable.rs`, `assets/`: SPA static serving,
     guide/community redirects, `/health`, `/ready`, `/openapi.json`, JSON logger, escaping for
     terminal output, committed OpenAPI spec.
@@ -1879,7 +1999,15 @@ built over the shared API contract in `src/`.
   and callers identified by IP together never take more than half of any shared limit. No handler
   holds a slot, connection, or transaction while it waits on another service; `Outside` is the only
   way to make such a call. Request bodies are bounded in size, time, and total memory before any
-  work is done for them, and a full memory never refuses a small body such as a reservation's.
+  work is done for them, and a full memory never refuses a small body such as a reservation's. A
+  spend report is bounded in size as it is read from Postgres. Responses over 64 KiB, and all of
+  them over HTTP/2, share a fixed amount of memory while they wait to be read. When it is full,
+  responses whose client has stopped taking them go first.
+- **Bounded registration:** Anyone may register an agent, so registrations are bounded in size,
+  rate, and number, and each member's grants and codes in number. The task that deletes
+  registrations never deletes one that has a code or a grant, and deletes one that has had neither
+  for a day once another agent registers, or sooner past 10,000 unused ones. No request deletes
+  expired rows or waits for that task.
 - **Linting gates:** Rust denies warnings, `unsafe`, `unwrap`, `expect`, panics, `todo!`, wildcard
   enum matches, ignored results, `#[allow]` (requiring `#[expect(..., reason = "...")]`),
   `snafu::Whatever`, and ambient clock/env/HTTP/SMTP calls (`clippy.toml`). TypeScript denies
@@ -1912,8 +2040,11 @@ built over the shared API contract in `src/`.
 - **No OAuth scopes for MCP:** Agents inherit their user's exact role in one organization; narrower
   permissions use narrower user roles.
 - **No cross-replica shared state or distributed rate limiting:** Replicas hold only their local DB
-  pool and in-memory concurrency load gate, with no Redis, leader election, or sticky sessions. Concurrency
-  limits track actual pool saturation without adding per-request coordination round trips.
+  pool and in-memory load gate, with no Redis, leader election, or sticky sessions. Concurrency
+  limits track actual pool saturation without adding per-request coordination round trips. The one
+  rate limit, on client registration, is also counted per replica, so a deployment accepts that rate
+  times its number of replicas. The limit of 10,000 unused registrations applies to the whole
+  database, so it doesn't depend on the number of replicas.
 - **No internal server-side DB retries:** Lost connections return `503` so the caller decides
   whether retrying is safe (avoiding double execution on ambiguous commits).
 - **No cross-tenant transactions or tenant-wide locks:** See [Concurrency](#concurrency).
@@ -1935,6 +2066,10 @@ built over the shared API contract in `src/`.
   destructive operations stay CLI/deployment-policy only. Purged reservations leave no tombstones or
   archives (clients retry within minutes, not months, and keeping tombstones would defeat data
   retention).
+- **No paging or partial results for large spend reports:** A report over the size limit is refused
+  whole. Cutting it short would give totals that look complete and aren't, and a report that large
+  is almost always grouped by something unique to each reservation. A shorter range or a filter
+  gives a caller the same rows in parts.
 - **No pre-aggregated spend rollups:** Indexed raw reservation scans with binary search over price
   intervals are fast at current scale; hourly rollups can be added transparently later if needed.
 - **Max two grouping facets and no drill-down breadcrumbs on the Spend page:** More than two facets

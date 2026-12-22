@@ -16,7 +16,7 @@ use sqlx::{PgConnection, PgPool, Postgres};
 /// `/ready` reports one. A newer schema is fine: each migration leaves the schema usable by the
 /// build before it, except 5 (the move from the TypeScript server) and 6 (the tenant's lock),
 /// which their deploys step over (docs/deploy.md).
-pub const REQUIRED_VERSION: i32 = 25;
+pub const REQUIRED_VERSION: i32 = 26;
 
 // The Postgres schema, one database for every tenant. Each table carries its tenant's id, and
 // every key and reference starts with it, so no row can name another tenant's. Text columns
@@ -1028,6 +1028,20 @@ const MIGRATIONS: &[&[&str]] = &[
         r"ALTER TABLE github_jobs ADD COLUMN force_cancelled boolean NOT NULL DEFAULT false",
         // The repository's default branch, or null for a job a build before this one recorded.
         r"ALTER TABLE github_jobs ADD COLUMN default_branch text",
+    ],
+    // 26: since when an agent has been unused, with no code and no grant, so that clearing can tell
+    // how long it has been, where `created_at` says only how old it is; and indexes for clearing the
+    // unused ones: by when each registered, to find the newest, by how long each has been unused, and
+    // by client on what refers to them, to find the ones in use and to check those references as a
+    // client goes. The build before sets none of it: clearing corrects it for an agent that build
+    // lets in.
+    &[
+        // In epoch milliseconds; null while the agent is in use, or until clearing next looks.
+        r"ALTER TABLE oauth_clients ADD COLUMN unused_since bigint",
+        r"CREATE INDEX oauth_clients_by_time ON oauth_clients (created_at)",
+        r"CREATE INDEX oauth_clients_unused ON oauth_clients (unused_since, created_at)",
+        r"CREATE INDEX oauth_codes_by_client ON oauth_codes (client_id)",
+        r"CREATE INDEX oauth_grants_by_client ON oauth_grants (client_id)",
     ],
 ];
 

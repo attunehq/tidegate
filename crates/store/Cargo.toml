@@ -12,6 +12,7 @@ test = false
 doctest = false
 
 [dependencies]
+futures-util.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true

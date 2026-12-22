@@ -6721,6 +6721,16 @@
               }
             }
           },
+          "422": {
+            "description": "SpendReportTooLarge",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpendReportTooLarge"
+                }
+              }
+            }
+          },
           "429": {
             "description": "TooManyRequests",
             "content": {
@@ -11095,6 +11105,29 @@
               "$ref": "#/components/schemas/SpendRow"
             },
             "description": "Every period, group, and meter with spend, by period, then group, then meter."
+          }
+        }
+      },
+      "SpendReportTooLarge": {
+        "type": "object",
+        "required": [
+          "_tag",
+          "message",
+          "maxBytes"
+        ],
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": [
+              "SpendReportTooLarge"
+            ]
+          },
+          "maxBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string"
           }
         }
       },

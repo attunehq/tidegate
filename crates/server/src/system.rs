@@ -17,8 +17,8 @@ use tidegate_domain::errors::{
     RemovePriceError, RemoveSlackChannelError, RenameBudgetError, RequestTimeout, ReserveError,
     RevokeKeyError, SetAlertAddressError, SetBudgetAlertsError, SetBudgetLimitError,
     SetBudgetStatusError, SetChannelAlertsError, SetGitHubSettingsError, SetMemberRoleError,
-    SetPriceError, SettleError, StartSlackInstallError, TooManyRequests, Unauthorized, Unavailable,
-    UnsupportedMediaType,
+    SetPriceError, SettleError, SpendError, StartSlackInstallError, TooManyRequests, Unauthorized,
+    Unavailable, UnsupportedMediaType,
 };
 use tidegate_domain::ids::{
     AppId, BudgetId, EnvironmentId, GrantId, KeyId, MeterId, PersonId, SlackChannelId,
@@ -743,7 +743,7 @@ const ENDPOINTS: &[Endpoint] = &[
         query_parameters: &[],
         body: Some(Document::schema::<SpendQuery>),
         success: Success::Ok(Document::schema::<SpendReport>),
-        errors: Never::declared,
+        errors: SpendError::declared,
     },
     Endpoint {
         method: HttpMethod::Get,

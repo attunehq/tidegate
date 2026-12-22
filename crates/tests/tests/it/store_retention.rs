@@ -8,6 +8,7 @@ use serde_json::json;
 use tidegate_domain::model::{Keep, Purged, SpendReport};
 use tidegate_domain::num::{KeepDays, Timestamp};
 use tidegate_domain::rules::retention::cutoff;
+use tidegate_domain::rules::spend::MAX_REPORT_BYTES;
 use tidegate_store::retention::{self, Mode, Purge};
 
 use crate::store_ledger_fixture::{DAY, HOUR, allowed, decode, october};
@@ -111,7 +112,13 @@ async fn report(books: &Books) -> SpendReport {
         "boundaries": [october(), mid_december()],
         "groupBy": [{ "_tag": "Meter" }],
     }));
-    allowed(books.tenant().spend(&books.manager, &query).await)
+    allowed(
+        books
+            .tenant()
+            .spend(&books.manager, &query, MAX_REPORT_BYTES)
+            .await,
+    )
+    .unwrap()
 }
 
 #[tokio::test]
