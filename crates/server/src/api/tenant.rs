@@ -40,6 +40,7 @@ use tidegate_store::tenants::{Called, Tenant};
 
 use crate::http::error::ApiError;
 use crate::http::extract::{Credential, Params, Payload, QueryParams};
+use crate::load::{token_proven, token_refused};
 use crate::log::ErrorCause;
 use crate::{AppState, github, github_app};
 
@@ -132,8 +133,14 @@ fn tenant(state: &AppState, id: TenantId) -> Tenant<'_> {
 }
 
 /// The answer of an operation that declares no errors of its own: the tenant's refusal is 401 or
-/// 403, admission's is 403 or 503, and a store failure is 500.
+/// 403, admission's is 403 or 503, and a store failure is 500. The tenant looks up an API key, so
+/// it is here that the load gate learns whether the caller's is good.
 fn answered<T, E: ErrorEnvelope>(called: Called<T>) -> Result<T, ApiError<E>> {
+    match &called {
+        Ok(Err(Refused::Unauthenticated)) => token_refused(),
+        Ok(Ok(_) | Err(Refused::Forbidden | Refused::NotAdmitted(_))) => token_proven(),
+        Err(_) => {}
+    }
     match called {
         Ok(Ok(answer)) => Ok(answer),
         Ok(Err(Refused::Unauthenticated)) => Err(ApiError::Unauthorized),

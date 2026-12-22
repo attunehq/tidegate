@@ -2,7 +2,10 @@
 //! real router. Each request here stops before a handler's body: the credential, path, query, or
 //! body is refused first, which is what is under test.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
 
 use axum::body::Body;
 use axum::response::IntoResponse;
@@ -11,6 +14,7 @@ use tidegate_domain::ids::{BudgetId, BudgetName, LabelKey, LabelValue, MeterId};
 use tidegate_domain::maps::Split;
 use tidegate_domain::model::{BudgetUnit, Window};
 use tidegate_server::http::error::{ApiError, panicked};
+use tidegate_server::http::extract::first_repeated;
 use tidegate_server::log::ErrorCause;
 use tidegate_store::tenants::StoreError;
 
@@ -156,6 +160,46 @@ async fn a_bad_query_parameter_is_400_naming_it() {
     );
 }
 
+/// A parameter's name that counts how many times it is compared with another.
+#[derive(Clone, Copy, Debug)]
+struct Name<'a> {
+    name: usize,
+    comparisons: &'a Cell<usize>,
+}
+
+impl PartialEq for Name<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.comparisons.set(self.comparisons.get() + 1);
+        self.name == other.name
+    }
+}
+
+impl Eq for Name<'_> {}
+
+impl Hash for Name<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+    }
+}
+
+#[test]
+fn a_repeated_name_is_found_among_many_without_comparing_each_with_every_other() {
+    let comparisons = Cell::new(0);
+    let names = |range: Range<usize>| {
+        range.map(|name| Name {
+            name,
+            comparisons: &comparisons,
+        })
+    };
+    assert_eq!(first_repeated(names(0..10_000)), None);
+    let repeated = first_repeated(names(0..10_000).chain(names(7..8))).unwrap();
+    assert_eq!(repeated.name, 7);
+    // Names are compared only when their hashes share a few bits. Comparing each with every other
+    // would take 100 million.
+    let compared = comparisons.get();
+    assert!(compared < 20_000, "{compared} comparisons");
+}
+
 #[tokio::test]
 async fn a_body_not_declared_as_json_is_415() {
     let message = post(RESERVATIONS, Some("text/plain;charset=UTF-8"), "{}")
@@ -248,11 +292,22 @@ async fn a_body_breaking_a_rule_is_400_with_the_path_to_the_value() {
 }
 
 #[tokio::test]
-async fn a_body_past_the_limit_is_413() {
-    let huge = format!(r#"{{"id":"{}"}}"#, "a".repeat(3 * 1024 * 1024));
-    post(RESERVATIONS, Some("application/json"), huge)
-        .await
-        .envelope(413, "PayloadTooLarge");
+async fn a_body_past_its_routes_limit_is_413() {
+    // At the limit, a body is read, and refused for what it says: these say nothing. This server
+    // isn't configured with an app to receive GitHub's webhooks.
+    const KIB: usize = 1024;
+    for (uri, limit, read) in [
+        (RESERVATIONS, 128 * KIB, 400),
+        ("/oauth/token", 128 * KIB, 401),
+        ("/mcp", 2 * KIB * KIB, 401),
+        ("/github/webhook", 25 * KIB * KIB, 404),
+    ] {
+        post(uri, Some("application/json"), " ".repeat(limit + 1))
+            .await
+            .envelope(413, "PayloadTooLarge");
+        let within = post(uri, Some("application/json"), " ".repeat(limit)).await;
+        assert_eq!(within.status.as_u16(), read, "{uri}: {}", within.body);
+    }
 }
 
 /// The response for an [`ApiError`], read whole.

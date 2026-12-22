@@ -4,6 +4,8 @@
 //! access token is ever sent anywhere but where it was addressed. It also finds an account by its
 //! login, for an admin adding a person by their GitHub account.
 
+use axum::body::Bytes;
+use reqwest::RequestBuilder;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue, USER_AGENT};
 use snafu::{ResultExt as _, Snafu};
 use tidegate_domain::github::{
@@ -13,6 +15,8 @@ use tidegate_domain::github::{
 use tidegate_domain::ids::GitHubLogin;
 use tidegate_domain::site::Origin;
 use url::Url;
+
+use crate::outside::{Answer, Outside, OutsideError};
 
 /// Why a code couldn't be exchanged for a GitHub account.
 #[derive(Debug, Snafu)]
@@ -24,7 +28,7 @@ pub enum GitHubExchangeError {
         /// Which: `token` or `user`.
         endpoint: &'static str,
         /// The failure.
-        source: reqwest::Error,
+        source: OutsideError,
     },
     /// GitHub answered, but not with an account Tidegate can use.
     #[snafu(display("{failure}"))]
@@ -40,28 +44,29 @@ const API_VERSION: &str = "2022-11-28";
 /// Exchanges a sign-in's code (with its PKCE verifier) at GitHub's token endpoint for an access
 /// token, then reads the account it belongs to. The token is dropped when this returns.
 pub async fn exchange(
-    http: &reqwest::Client,
+    http: &Outside,
     provider: &GitHubProvider,
     origin: &Origin,
     code: &str,
     verifier: &str,
 ) -> Result<GitHubAccount, GitHubExchangeError> {
     let form = token_request_form(provider, code, &origin.github_callback_uri(), verifier);
-    let response = http
-        .post(provider.token_endpoint.clone())
-        .header(ACCEPT, HeaderValue::from_static("application/json"))
-        .form(&form)
-        .send()
+    let answer = http
+        .call(|client| {
+            client
+                .post(provider.token_endpoint.clone())
+                .header(ACCEPT, HeaderValue::from_static("application/json"))
+                .form(&form)
+        })
         .await
         .context(UnreachableSnafu { endpoint: "token" })?;
-    let status = response.status().as_u16();
-    // A refusal's body says nothing Tidegate uses, so it isn't read, as for Google.
-    if !response.status().is_success() {
+    let status = answer.status.as_u16();
+    // A refusal's body says nothing Tidegate uses, so it isn't looked at, as for Google.
+    if !answer.status.is_success() {
         return Err(refused(GitHubFailure::TokenStatus(status)));
     }
-    let body = response
-        .bytes()
-        .await
+    let body = answer
+        .body
         .context(UnreachableSnafu { endpoint: "token" })?;
     let token = read_token_response(status, &body).map_err(refused)?;
 
@@ -72,41 +77,49 @@ pub async fn exchange(
 /// A GET of GitHub's user endpoint with the access token: its status, and its body if it
 /// answered 2xx (an empty one otherwise, which the reader doesn't look at).
 async fn read_user_endpoint(
-    http: &reqwest::Client,
+    http: &Outside,
     endpoint: &Url,
     token: &AccessToken,
-) -> Result<(u16, Vec<u8>), GitHubExchangeError> {
+) -> Result<(u16, Bytes), GitHubExchangeError> {
     let name = "user";
     let mut bearer = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
         // `read_token_response` takes only a visible-ASCII token, which always makes a header.
         .map_err(|_invalid| refused(GitHubFailure::NoAccessToken))?;
     // Kept out of any debug output of the request.
     bearer.set_sensitive(true);
-    let response = http
-        .get(endpoint.clone())
-        .header(AUTHORIZATION, bearer)
+    let answer = http
+        .call(|client| api_headers(client.get(endpoint.clone())).header(AUTHORIZATION, bearer))
+        .await
+        .context(UnreachableSnafu { endpoint: name })?;
+    read_success(name, answer)
+}
+
+/// `request` with the headers GitHub's API asks of every read; it refuses one without a user
+/// agent.
+fn api_headers(request: RequestBuilder) -> RequestBuilder {
+    request
         .header(
             ACCEPT,
             HeaderValue::from_static("application/vnd.github+json"),
         )
-        // GitHub's API refuses a request without one.
         .header(USER_AGENT, HeaderValue::from_static("Tidegate"))
         .header(
             "x-github-api-version",
             HeaderValue::from_static(API_VERSION),
         )
-        .send()
-        .await
-        .context(UnreachableSnafu { endpoint: name })?;
-    let status = response.status().as_u16();
-    if !response.status().is_success() {
-        return Ok((status, Vec::new()));
+}
+
+/// An answer's status, and its body if it is a success: a refusal's says nothing Tidegate uses.
+fn read_success(
+    endpoint: &'static str,
+    answer: Answer,
+) -> Result<(u16, Bytes), GitHubExchangeError> {
+    let status = answer.status.as_u16();
+    if !answer.status.is_success() {
+        return Ok((status, Bytes::new()));
     }
-    let body = response
-        .bytes()
-        .await
-        .context(UnreachableSnafu { endpoint: name })?;
-    Ok((status, body.to_vec()))
+    let body = answer.body.context(UnreachableSnafu { endpoint })?;
+    Ok((status, body))
 }
 
 /// The person's account GitHub has with `login`, `None` if it has none (or only an
@@ -115,37 +128,19 @@ async fn read_user_endpoint(
 /// The secret goes only to GitHub's own API, as Basic authentication, over the client that
 /// follows no redirects.
 pub async fn find_account(
-    http: &reqwest::Client,
+    http: &Outside,
     provider: &GitHubProvider,
     login: &GitHubLogin,
 ) -> Result<Option<GitHubAccount>, GitHubExchangeError> {
     let name = "users";
-    let response = http
-        .get(provider.account_url(login))
-        .basic_auth(&provider.client_id, Some(&provider.client_secret))
-        .header(
-            ACCEPT,
-            HeaderValue::from_static("application/vnd.github+json"),
-        )
-        .header(USER_AGENT, HeaderValue::from_static("Tidegate"))
-        .header(
-            "x-github-api-version",
-            HeaderValue::from_static(API_VERSION),
-        )
-        .send()
+    let answer = http
+        .call(|client| {
+            api_headers(client.get(provider.account_url(login)))
+                .basic_auth(&provider.client_id, Some(&provider.client_secret))
+        })
         .await
         .context(UnreachableSnafu { endpoint: name })?;
-    let status = response.status().as_u16();
-    // Only a success's body is read: a refusal's says nothing Tidegate uses.
-    let body = if response.status().is_success() {
-        response
-            .bytes()
-            .await
-            .context(UnreachableSnafu { endpoint: name })?
-            .to_vec()
-    } else {
-        Vec::new()
-    };
+    let (status, body) = read_success(name, answer)?;
     read_account(status, &body).map_err(refused)
 }
 

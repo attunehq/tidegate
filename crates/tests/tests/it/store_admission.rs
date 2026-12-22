@@ -5,7 +5,6 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
@@ -639,17 +638,24 @@ async fn a_call_dropped_mid_statement_holds_its_permit_until_its_connection_is_c
     let tenant = deployment.tenant();
     *deployment.policy.watched.lock().unwrap() = Some(deployment.pool().clone());
 
-    // Dropped mid-statement, in its transaction, as a call is when its client goes away.
+    // Dropped mid-statement, in its transaction, as a call is when its client goes away: at the
+    // first wait after it says it is about to send the statement, which is for the answer, however
+    // long it took to get that far.
     let admin = admin();
     for _ in 0..5 {
+        let sending = Notify::new();
         let slow = tenant.extend(&admin, "slow", async |extension, _: &Grant<Read>| {
+            sending.notify_one();
             sqlx::query("SELECT pg_sleep(5)")
                 .execute(extension.connection())
                 .await?;
             Ok(Ok::<(), ()>(()))
         });
-        let dropped = tokio::time::timeout(Duration::from_millis(200), slow).await;
-        assert!(dropped.is_err(), "the call finished: {dropped:?}");
+        tokio::select! {
+            biased;
+            finished = slow => panic!("the call finished: {finished:?}"),
+            () = sending.notified() => {}
+        }
         all_dropped(&deployment.policy.permits).await;
     }
     let out = deployment.policy.out_at_release.lock().unwrap().clone();

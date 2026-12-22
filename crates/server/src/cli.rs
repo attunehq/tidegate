@@ -43,6 +43,7 @@ use crate::deployment::{Additions, BoxError, Deployment, Task};
 use crate::github::{self, GitHubExchangeError};
 use crate::log::{ErrorCause, Log, fields, lifecycle};
 use crate::mail::{self, Mailer, Smtp, SmtpError};
+use crate::outside::Outside;
 use crate::retention::{PurgeAllError, RetentionPolicy, TenantPurge, purge_table, purge_task};
 use crate::shutdown::Stopping;
 use crate::slack;
@@ -789,7 +790,7 @@ pub async fn create_organization(
     id: &TenantId,
     name: &str,
     admin: &str,
-    github: Option<(&reqwest::Client, &GitHubProvider)>,
+    github: Option<(&Outside, &GitHubProvider)>,
     now: Timestamp,
 ) -> Result<(), CreateOrganizationError> {
     // Each is checked before the database is touched. An email or a login holds no capitals, and

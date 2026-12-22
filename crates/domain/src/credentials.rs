@@ -301,18 +301,6 @@ pub fn parse_bearer(header: &str) -> Option<BearerToken> {
     }
 }
 
-/// The SHA-256 of the bearer token an `Authorization` header carries, when it is one a caller
-/// presents in a header (an API key, a session, or an agent's access token), well formed;
-/// `None` for anything else. Nothing is looked up, so it names the caller before any database
-/// call, as the load gate needs; for a key it is the key's own hash ([`hash_key`]), and no one
-/// keeps the token.
-pub fn bearer_token_hash(header: &str) -> Option<String> {
-    parse_bearer(header).map(|bearer| match bearer {
-        BearerToken::Key(hash) => hash.as_str().to_owned(),
-        BearerToken::Session { hash, .. } | BearerToken::Access(hash) => hash,
-    })
-}
-
 /// Whether `token` is the kind's prefix and then exactly 43 base64url characters.
 fn has_random_part(token: &str, kind: TokenKind) -> bool {
     token.strip_prefix(kind.prefix()).is_some_and(|random| {

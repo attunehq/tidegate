@@ -49,8 +49,13 @@ LABEL org.opencontainers.image.source=https://github.com/attunehq/tidegate \
 # RDS or Aurora server. Readable by everyone: a remote file is otherwise only root's.
 ADD --chmod=644 --checksum=sha256:90a6f1a7978a1b1b096dca6c57511ca48d3b8cf052f8e704baf358f34ea2f21b \
   https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /etc/ssl/certs/rds-global-bundle.pem
+# glibc's allocator returns a block of at least MALLOC_MMAP_THRESHOLD_ bytes to the system as soon as
+# it is freed. 128 KiB is its default, but unless this is set it raises that to the largest block
+# freed so far. After one GitHub webhook of 25 MiB, each thread would then keep freed buffers of
+# that size for itself, which add up to more memory than docs/deploy.md recommends.
 ENV PORT=8080 \
   CLIENT_DIR=/app/client \
+  MALLOC_MMAP_THRESHOLD_=131072 \
   PGSSLROOTCERT=/etc/ssl/certs/rds-global-bundle.pem
 COPY --from=server /tidegate /app/tidegate
 COPY --from=web /src/dist/client /app/client

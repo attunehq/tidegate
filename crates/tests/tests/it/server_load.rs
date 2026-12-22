@@ -1,31 +1,45 @@
 //! The load gate, as middleware in front of routes that hold their slot until the test lets them
 //! go, on paused time, so a call waits exactly as long as the test says and a deadline arrives at
 //! once: who waits and who is served, in what order, what a refusal answers, and that every slot
-//! comes back however its call ends. Which routes wait, and who a caller is, are `domain_load`'s;
-//! that a lost connection is a 503 is `server_http`'s and `server_api`'s.
+//! comes back however its call ends; what a body may be; and which tokens name their own caller.
+//! Which routes wait, and who a caller is, are `domain_load`'s; what a call to another service
+//! does with its slots is `server_outside`'s; that a lost connection is a 503 is `server_http`'s
+//! and `server_api`'s, and that each kind of token is proven where it is checked `server_api`'s
+//! and `server_mcp_store`'s.
 
+use std::future::{Future as _, pending, poll_fn};
+use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
-use axum::extract::State;
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::routing::{get, post};
+use http_body_util::channel::{Channel, Sender};
+use http_body_util::{BodyExt as _, Full};
 use tidegate_domain::config::LoadConfig;
-use tidegate_domain::load::{Lane, lane};
+use tidegate_domain::credentials::sha256_hex;
+use tidegate_domain::load::{
+    BODIES_PER_REPLICA, BODY_DEADLINE, BODY_LIMIT, Lane, PROVEN_FOR, PROVEN_TOKENS, SMALL_BODY,
+    lane,
+};
 use tidegate_domain::paths::ServerPath;
 use tidegate_server::deployment::Routes;
 use tidegate_server::load::{self, Gate, RouteLane};
-use tidegate_server::{router_with, routes};
+use tidegate_server::shutdown::Stopping;
+use tidegate_server::{router_with, routes, serve};
 use tidegate_store::pool::{self, DatabaseConfig};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::server_support::{Answer, send, state_with};
+use crate::server_support::{Answer, send, state, state_with};
 
 /// What the routes behind the gate saw: each call's name, as it took its slots, and the permits
 /// the held calls wait for.
@@ -73,6 +87,18 @@ async fn second(State(calls): State<Calls>, headers: HeaderMap) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+/// A call whose token is good, as a handler that checks one finds.
+async fn proving() -> StatusCode {
+    load::token_proven();
+    StatusCode::NO_CONTENT
+}
+
+/// A call whose token is refused.
+async fn refusing() -> StatusCode {
+    load::token_refused();
+    StatusCode::UNAUTHORIZED
+}
+
 /// A call that fails at once.
 async fn failing(State(calls): State<Calls>, headers: HeaderMap) -> StatusCode {
     calls.enter(&headers);
@@ -80,18 +106,27 @@ async fn failing(State(calls): State<Calls>, headers: HeaderMap) -> StatusCode {
 }
 
 /// The routes, behind a gate for a pool of `pool_size` with `per_caller` slots each and a
-/// five-second budget.
+/// five-second budget, behind one proxy. `/tenants/known/spend` proves its caller's token, in
+/// the spend lane, so that proving one doesn't tell the general lane how long a call takes.
 fn gated(pool_size: u32, per_caller: u32) -> (Router, Gate, Calls) {
     let gate = Gate::new(
         pool_size,
         &LoadConfig {
             per_caller,
             budget: Duration::from_secs(5),
-            proxy_hops: 0,
+            proxy_hops: 1,
         },
-    );
+    )
+    .with_lanes([RouteLane::method(
+        Method::POST,
+        ServerPath::Exact("/upload".to_owned()),
+        Lane::General,
+    )
+    .body_limit(BODIES_PER_REPLICA)]);
     let calls = Calls::new();
     let app = Router::new()
+        .route("/tenants/known/spend", post(proving).delete(refusing))
+        .route("/upload", post(held))
         .route("/tenants/org_a/meters", get(held))
         .route("/tenants/org_a/apps", get(second))
         .route("/tenants/org_a/keys", get(failing))
@@ -108,7 +143,32 @@ fn gated(pool_size: u32, per_caller: u32) -> (Router, Gate, Calls) {
 
 /// A caller's bearer token: a well-formed key, told apart by `name`'s letter.
 fn key(name: char) -> String {
-    format!("Bearer tg_{}", name.to_string().repeat(43))
+    format!("Bearer {}", secret(name))
+}
+
+/// The key [`key`] presents.
+fn secret(name: char) -> String {
+    format!("tg_{}", name.to_string().repeat(43))
+}
+
+/// Has the gate see each of `callers`' tokens authenticate.
+async fn known(app: &Router, callers: &str) {
+    for caller in callers.chars() {
+        let answer = call(app, "POST", "/tenants/known/spend", caller, "known").await;
+        assert_eq!(answer.unwrap().status, StatusCode::NO_CONTENT);
+    }
+}
+
+/// Sends `GET path` from `address`, bearing `caller`'s token, named `call`, in a task of its own.
+fn call_from(
+    app: &Router,
+    path: &'static str,
+    address: &str,
+    caller: char,
+    call: &str,
+) -> JoinHandle<Answer> {
+    let forwarded = vec![("x-forwarded-for", address.to_owned())];
+    call_with(app, "GET", path, caller, call, forwarded)
 }
 
 /// Sends `method path` as `caller`, named `call`, with `extra` headers, in a task of its own.
@@ -162,6 +222,7 @@ fn now() -> Instant {
 #[tokio::test(start_paused = true)]
 async fn a_callers_calls_past_its_slots_wait_in_order_and_each_is_served_as_one_frees() {
     let (app, _, calls) = gated(10, 2);
+    known(&app, "a").await;
     let mut answers = Vec::new();
     for name in ["first", "second", "third", "fourth"] {
         answers.push(call(&app, "GET", "/tenants/org_a/meters", 'a', name));
@@ -183,6 +244,7 @@ async fn a_callers_calls_past_its_slots_wait_in_order_and_each_is_served_as_one_
 #[tokio::test(start_paused = true)]
 async fn a_call_its_caller_cant_serve_in_time_is_429_with_retry_after_and_others_are_served() {
     let (app, gate, calls) = gated(10, 1);
+    known(&app, "ab").await;
     let first = call(&app, "GET", "/tenants/org_a/meters", 'a', "first");
     settle().await;
 
@@ -213,6 +275,7 @@ async fn a_call_its_caller_cant_serve_in_time_is_429_with_retry_after_and_others
 #[tokio::test(start_paused = true)]
 async fn a_call_the_replica_cant_serve_in_time_is_503_busy_with_retry_after() {
     let (app, _, calls) = gated(2, 2);
+    known(&app, "abc").await;
     let held = [
         call(&app, "GET", "/tenants/org_a/meters", 'a', "a"),
         call(&app, "GET", "/tenants/org_a/meters", 'b', "b"),
@@ -237,6 +300,7 @@ async fn a_call_the_replica_cant_serve_in_time_is_503_busy_with_retry_after() {
 #[tokio::test(start_paused = true)]
 async fn a_call_is_refused_at_once_when_the_calls_ahead_clearly_cant_finish_in_time() {
     let (app, _, calls) = gated(10, 1);
+    known(&app, "a").await;
     // One call of a second, so the gate knows how long a call holds its slot.
     let timed = call(&app, "GET", "/tenants/org_a/apps", 'a', "timed");
     assert_eq!(timed.await.unwrap().status, StatusCode::NO_CONTENT);
@@ -269,6 +333,7 @@ async fn a_call_is_refused_at_once_when_the_calls_ahead_clearly_cant_finish_in_t
 #[tokio::test(start_paused = true)]
 async fn slots_come_back_when_a_call_succeeds_fails_or_its_client_goes_away() {
     let (app, gate, calls) = gated(1, 1);
+    known(&app, "abc").await;
 
     let failed = call(&app, "GET", "/tenants/org_a/keys", 'a', "failed");
     assert_eq!(
@@ -309,6 +374,7 @@ async fn slots_come_back_when_a_call_succeeds_fails_or_its_client_goes_away() {
 #[tokio::test(start_paused = true)]
 async fn spend_reports_wait_one_a_caller_and_two_a_replica_beside_other_calls() {
     let (app, _, calls) = gated(10, 4);
+    known(&app, "abc").await;
     let mut answers = vec![
         call(&app, "POST", "/tenants/org_a/spend", 'a', "a1"),
         call(&app, "POST", "/tenants/org_a/spend", 'a', "a2"),
@@ -350,6 +416,7 @@ async fn a_route_that_doesnt_use_the_database_never_waits() {
 #[tokio::test(start_paused = true)]
 async fn mcp_spend_reports_wait_in_the_spend_lane_whether_plain_or_base64() {
     let (app, _, calls) = gated(10, 4);
+    known(&app, "abc").await;
     let mcp = |caller: char, name: &str, mcp_name: &str| {
         call_with(
             &app,
@@ -392,6 +459,431 @@ async fn mcp_spend_reports_wait_in_the_spend_lane_whether_plain_or_base64() {
         assert_eq!(answer.await.unwrap().status, StatusCode::NO_CONTENT);
     }
     assert_eq!(calls.entered().len(), 7);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_token_names_its_own_caller_only_once_it_has_authenticated() {
+    let (app, gate, calls) = gated(10, 1);
+
+    // Two tokens no handler has checked, from one address: one caller, with one slot.
+    let first = call(&app, "GET", "/tenants/org_a/meters", 'a', "a1");
+    settle().await;
+    let second = call(&app, "GET", "/tenants/org_a/meters", 'b', "b1");
+    settle().await;
+    assert_eq!(calls.entered(), ["a1"]);
+    calls.release(2);
+    for answer in [first, second] {
+        assert_eq!(answer.await.unwrap().status, StatusCode::NO_CONTENT);
+    }
+    // Succeeding proved neither: the route looked at no token.
+    assert!(!gate.knows(&sha256_hex(&secret('a'))));
+
+    known(&app, "ab").await;
+    let answers = [
+        call(&app, "GET", "/tenants/org_a/meters", 'a', "a2"),
+        call(&app, "GET", "/tenants/org_a/meters", 'b', "b2"),
+    ];
+    settle().await;
+    assert_eq!(calls.entered(), ["a1", "b1", "a2", "b2"]);
+    calls.release(2);
+    for answer in answers {
+        assert_eq!(answer.await.unwrap().status, StatusCode::NO_CONTENT);
+    }
+
+    // Refused once, such as when it is revoked, a token is no longer a caller's name.
+    let refused = call(&app, "DELETE", "/tenants/known/spend", 'a', "refused");
+    assert_eq!(refused.await.unwrap().status, StatusCode::UNAUTHORIZED);
+    assert!(!gate.knows(&sha256_hex(&secret('a'))));
+    assert!(gate.knows(&sha256_hex(&secret('b'))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_token_is_known_for_an_hour_since_it_last_authenticated_and_the_oldest_makes_room() {
+    let (app, gate, _) = gated(10, 1);
+    let knows = |name: char| gate.knows(&sha256_hex(&secret(name)));
+    known(&app, "ab").await;
+    tokio::time::advance(PROVEN_FOR / 2).await;
+    known(&app, "a").await;
+    tokio::time::advance(PROVEN_FOR / 2).await;
+    assert!(knows('a'), "it authenticated half an hour ago");
+    assert!(!knows('b'), "it authenticated an hour ago");
+
+    // `a` is older than each of these: it is there until as many as the gate remembers are newer.
+    for n in 0..PROVEN_TOKENS {
+        assert!(knows('a'), "with {n} newer");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let bearer = format!("Bearer tg_{n:043}");
+        let headers = [("authorization", &*bearer)];
+        let answer = send(
+            &app,
+            "POST",
+            "/tenants/known/spend",
+            &headers,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::NO_CONTENT);
+    }
+    assert!(!knows('a'));
+}
+
+#[tokio::test(start_paused = true)]
+async fn callers_told_apart_by_address_take_at_most_half_the_slots_and_delay_no_one_else() {
+    let (app, _, calls) = gated(4, 4);
+    known(&app, "k").await;
+    let addresses = ["192.0.2.1", "192.0.2.2", "192.0.2.3", "2001:db8::1"];
+    let mut answers = Vec::new();
+    for address in addresses {
+        answers.push(call_from(
+            &app,
+            "/tenants/org_a/meters",
+            address,
+            'x',
+            address,
+        ));
+        settle().await;
+    }
+    assert_eq!(calls.entered(), addresses[..2]);
+
+    // The two waiting are in no line a known caller's calls join, which find the other half free.
+    for name in ["k1", "k2"] {
+        answers.push(call(&app, "GET", "/tenants/org_a/meters", 'k', name));
+    }
+    settle().await;
+    assert_eq!(calls.entered()[2..], ["k1", "k2"]);
+
+    // Refused, one of them is told the replica is busy: its own calls aren't what it waits for.
+    let refused = call_from(&app, "/tenants/org_a/meters", "192.0.2.4", 'x', "refused");
+    let refused = answered(refused).await;
+    refused.envelope(503, "Unavailable");
+    assert_eq!(refused.json()["code"], "busy");
+    for answer in answers.drain(2..4) {
+        answered(answer).await.envelope(503, "Unavailable");
+    }
+    calls.release(4);
+    for answer in answers {
+        assert_eq!(answer.await.unwrap().status, StatusCode::NO_CONTENT);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn callers_told_apart_by_address_take_one_of_the_replicas_two_slots_for_reports() {
+    let (app, _, calls) = gated(10, 4);
+    known(&app, "k").await;
+    let report = |address: &str| {
+        let forwarded = vec![("x-forwarded-for", address.to_owned())];
+        call_with(
+            &app,
+            "POST",
+            "/tenants/org_a/spend",
+            'x',
+            address,
+            forwarded,
+        )
+    };
+    let first = report("192.0.2.1");
+    settle().await;
+    let second = report("192.0.2.2");
+    settle().await;
+    let known = call(&app, "POST", "/tenants/org_a/spend", 'k', "k");
+    settle().await;
+    assert_eq!(calls.entered(), ["192.0.2.1", "k"]);
+
+    calls.release(3);
+    for answer in [first, second, known] {
+        assert_eq!(answer.await.unwrap().status, StatusCode::NO_CONTENT);
+    }
+}
+
+/// An answer that is due at once, or within what its call may wait: not once the test ends the
+/// calls that hold everything.
+async fn answered(answer: JoinHandle<Answer>) -> Answer {
+    tokio::time::timeout(Duration::from_secs(60), answer)
+        .await
+        .expect("it was answered")
+        .unwrap()
+}
+
+/// What each half of a replica's body memory holds.
+const HALF: usize = BODIES_PER_REPLICA / 2;
+
+/// A `POST /upload` whose body the test sends as it goes: dropping `body` finishes it.
+struct Upload {
+    body: Sender<Bytes>,
+    answer: JoinHandle<Answer>,
+}
+
+/// Starts an upload from `address`, bearing `caller`'s token, whose first `bytes` bytes have come.
+async fn upload(app: &Router, address: &str, caller: char, bytes: usize) -> Upload {
+    let (app, address) = (app.clone(), address.to_owned());
+    let (mut body, arriving) = Channel::<Bytes>::new(1);
+    let answer = tokio::spawn(async move {
+        let headers = [
+            ("authorization", &*key(caller)),
+            ("x-forwarded-for", &address),
+            ("x-call", &address),
+        ];
+        send(&app, "POST", "/upload", &headers, Body::new(arriving)).await
+    });
+    body.send_data(vec![0; bytes].into()).await.unwrap();
+    settle().await;
+    Upload { body, answer }
+}
+
+impl Upload {
+    /// `bytes` more of the body come.
+    async fn send(&mut self, bytes: usize) {
+        self.body.send_data(vec![0; bytes].into()).await.unwrap();
+        settle().await;
+    }
+
+    /// The body has all come, so its call takes its slot.
+    async fn finish(self) -> JoinHandle<Answer> {
+        drop(self.body);
+        settle().await;
+        self.answer
+    }
+
+    /// Asserts that the body was cut off or refused for want of memory, and answered at once.
+    async fn turned_away(self) {
+        assert!(self.answer.is_finished(), "it is still arriving");
+        let answer = self.answer.await.unwrap();
+        answer.envelope(503, "Unavailable");
+        assert_eq!(answer.json()["code"], "busy");
+        assert_eq!(answer.header("retry-after"), "1");
+        assert_eq!(answer.header("connection"), "close");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_body_cuts_off_those_arriving_longest_until_there_is_room_whatever_their_size() {
+    let (app, _, calls) = gated(100, 100);
+    known(&app, "k").await;
+    // Bodies whose clients stop before the end.
+    let first = upload(&app, "192.0.2.1", 'x', SMALL_BODY + 1).await;
+    let second = upload(&app, "192.0.2.2", 'x', HALF / 2).await;
+    let third = upload(&app, "192.0.2.3", 'x', HALF / 4).await;
+    // One from a caller who has authenticated, in the other half.
+    let known = upload(&app, "192.0.2.4", 'k', HALF).await;
+
+    // One that needs a little more than is left, then a lot more.
+    let mut newcomer = upload(&app, "192.0.2.5", 'x', HALF / 4).await;
+    first.turned_away().await;
+    assert!(!second.answer.is_finished());
+    newcomer.send(HALF / 4).await;
+    second.turned_away().await;
+
+    let mut served = Vec::new();
+    for unfinished in [newcomer, third, known] {
+        assert!(!unfinished.answer.is_finished());
+        served.push(unfinished.finish().await);
+    }
+    assert_eq!(calls.entered(), ["192.0.2.5", "192.0.2.3", "192.0.2.4"]);
+    calls.release(3);
+    for answer in served {
+        assert_eq!(answer.await.unwrap().status, StatusCode::NO_CONTENT);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_being_served_is_never_cut_off_and_a_small_one_is_always_read() {
+    let (app, _, calls) = gated(100, 100);
+    let whole = upload(&app, "192.0.2.1", 'x', HALF - SMALL_BODY * 3).await;
+    let whole = whole.finish().await;
+    let mut unfinished = upload(&app, "192.0.2.2", 'x', SMALL_BODY + 1).await;
+
+    // No one's leaving would make room for this one beside the whole one, so only it goes.
+    upload(&app, "192.0.2.3", 'x', SMALL_BODY * 3 + 1)
+        .await
+        .turned_away()
+        .await;
+    assert!(!unfinished.answer.is_finished());
+
+    // This one needs only the unfinished one's.
+    let last = upload(&app, "192.0.2.4", 'x', SMALL_BODY * 3).await;
+    unfinished.turned_away().await;
+    let last = last.finish().await;
+
+    // Nothing is left, and nothing can be cut off, but a small body, such as a reservation's, needs
+    // none.
+    unfinished = upload(&app, "192.0.2.5", 'x', SMALL_BODY + 1).await;
+    unfinished.turned_away().await;
+    let small = upload(&app, "192.0.2.6", 'x', SMALL_BODY).await;
+    let small = small.finish().await;
+    assert_eq!(calls.entered(), ["192.0.2.1", "192.0.2.4", "192.0.2.6"]);
+
+    // Answered, each gives its own back.
+    calls.release(4);
+    for answer in [whole, last, small] {
+        assert_eq!(answer.await.unwrap().status, StatusCode::NO_CONTENT);
+    }
+    let after = upload(&app, "192.0.2.7", 'x', HALF).await.finish().await;
+    assert_eq!(after.await.unwrap().status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_whose_call_waits_for_a_slot_is_cut_off_to_make_room_for_another() {
+    let (app, _, calls) = gated(100, 1);
+    // One of its caller's is being served, and two more, which have all come, wait behind it.
+    let serving = upload(&app, "192.0.2.1", 'x', HALF / 4).await;
+    let serving = serving.finish().await;
+    let mut waiting = Vec::new();
+    for _ in 0..2 {
+        let next = upload(&app, "192.0.2.1", 'x', HALF / 4).await;
+        waiting.push(next.finish().await);
+    }
+    assert_eq!(calls.entered(), ["192.0.2.1"]);
+
+    // Another caller's needs the older one's room, and is served.
+    let other = upload(&app, "192.0.2.2", 'x', HALF / 2).await;
+    let other = other.finish().await;
+    assert_eq!(calls.entered(), ["192.0.2.1", "192.0.2.2"]);
+    let kept = waiting.pop().unwrap();
+    let cut = waiting.pop().unwrap();
+    assert!(cut.is_finished() && !kept.is_finished() && !serving.is_finished());
+    cut.await.unwrap().envelope(503, "Unavailable");
+
+    // The one cut off left its place in line, so the other is served next.
+    calls.release(3);
+    for answer in [serving, other, kept] {
+        assert_eq!(answer.await.unwrap().status, StatusCode::NO_CONTENT);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_that_has_been_arriving_longest_is_cut_off_even_by_its_own_next_bytes() {
+    let (app, _, _) = gated(100, 100);
+    let mut slow = upload(&app, "192.0.2.1", 'x', 1).await;
+    tokio::time::advance(Duration::from_millis(1)).await;
+    // It began first, though it was small, and so held nothing, until after this one came.
+    let prompt = upload(&app, "192.0.2.2", 'x', HALF).await;
+    slow.send(SMALL_BODY).await;
+    slow.turned_away().await;
+    assert!(!prompt.answer.is_finished());
+
+    // A client that goes away gives back what its body held.
+    prompt.answer.abort();
+    settle().await;
+    let next = upload(&app, "192.0.2.3", 'x', HALF).await;
+    assert!(!next.answer.is_finished());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_cut_off_as_its_end_comes_is_turned_away_since_its_room_is_taken() {
+    let (app, _, calls) = gated(100, 100);
+    let rival = app.clone();
+    let body = Full::new(Bytes::from(vec![0; SMALL_BODY + 1])).with_trailers(async move {
+        // Another body comes and takes all the room between this one's last bytes and its end.
+        let headers = [("x-forwarded-for", "192.0.2.2"), ("x-call", "192.0.2.2")];
+        let body = Body::from(vec![0; HALF]);
+        let mut rival = pin!(send(&rival, "POST", "/upload", &headers, body));
+        poll_fn(|context| {
+            assert!(rival.as_mut().poll(context).is_pending());
+            Poll::Ready(None)
+        })
+        .await
+    });
+    let answer = tokio::spawn(async move {
+        let headers = [("x-forwarded-for", "192.0.2.1"), ("x-call", "192.0.2.1")];
+        send(&app, "POST", "/upload", &headers, Body::new(body)).await
+    });
+    answered(answer).await.envelope(503, "Unavailable");
+    assert_eq!(calls.entered(), ["192.0.2.2"]);
+}
+
+/// Sends `request`, as written, to `app` over a connection of its own, and reads until the
+/// server closes it.
+async fn exchange(app: Router, request: &[u8]) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let served = tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut connection = TcpStream::connect(address).await.unwrap();
+    connection.write_all(request).await.unwrap();
+    let mut answer = Vec::new();
+    connection.read_to_end(&mut answer).await.unwrap();
+    served.abort();
+    String::from_utf8(answer).unwrap()
+}
+
+/// A `POST` to a gated route with these headers, and what of its body has come.
+fn unfinished(headers: &str, body: &[u8]) -> Vec<u8> {
+    let head =
+        format!("POST /tenants/org_a/meters HTTP/1.1\r\nhost: x\r\nx-call: x\r\n{headers}\r\n");
+    [head.as_bytes(), body].concat()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_that_stops_arriving_is_408_at_its_deadline_and_the_connection_closes() {
+    let (app, _, calls) = gated(1, 1);
+    let started = now();
+    let answer = exchange(app, &unfinished("content-length: 9\r\n", b"{")).await;
+    assert_eq!(now() - started, BODY_DEADLINE);
+    assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+    assert!(answer.contains("\r\nconnection: close\r\n"), "{answer}");
+    assert!(
+        answer.contains(r#"{"_tag":"RequestTimeout","message":"#),
+        "{answer}"
+    );
+    assert_eq!(calls.entered(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_body_past_its_limit_is_413_at_once_and_the_connection_closes() {
+    let (app, _, calls) = gated(1, 1);
+    // Declared, and none of it sent.
+    let declared = format!("content-length: {}\r\n", BODY_LIMIT + 1);
+    // Streamed, with more to come once it passes the limit.
+    let chunk = format!("{:x}\r\n{}\r\n", BODY_LIMIT + 1, "x".repeat(BODY_LIMIT + 1));
+    for request in [
+        unfinished(&declared, b""),
+        unfinished("transfer-encoding: chunked\r\n", chunk.as_bytes()),
+    ] {
+        let answer = tokio::time::timeout(Duration::from_secs(5), exchange(app.clone(), &request))
+            .await
+            .expect("it is answered, and the connection closed, before the body's deadline");
+        assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
+        assert!(answer.contains("\r\nconnection: close\r\n"), "{answer}");
+        assert!(answer.contains(r#""_tag":"PayloadTooLarge""#), "{answer}");
+    }
+    assert_eq!(calls.entered(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_connection_is_read_a_little_at_a_time_however_fast_its_client_sends() {
+    const SENT: usize = 4 * 1024 * 1024;
+    let largest_part = |mut body: Body| async move {
+        let (mut largest, mut whole) = (0, 0);
+        while let Some(frame) = body.frame().await {
+            let part = frame.unwrap().into_data().unwrap().len();
+            largest = largest.max(part);
+            whole += part;
+        }
+        format!("{largest} of {whole}")
+    };
+    let app = Router::new()
+        .route("/largest-part", post(largest_part))
+        .layer(DefaultBodyLimit::disable());
+    let (state, _) = state();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stopping = Stopping {
+        drain: Duration::ZERO,
+        timeout: Duration::ZERO,
+    };
+    let served =
+        tokio::spawn(
+            async move { serve(listener, app, &state, Vec::new(), stopping, pending()).await },
+        );
+    let answer = reqwest::Client::builder()
+        .build()
+        .unwrap()
+        .post(format!("http://{address}/largest-part"))
+        .body(vec![0; SENT])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.text().await.unwrap(), format!("8192 of {SENT}"));
+    served.abort();
 }
 
 /// Every address the server's own routes claim either waits in the gate or is one of these, which
@@ -461,6 +953,7 @@ async fn deployment_registered_lanes_share_the_gate_and_leave_other_routes_ungat
     ]);
     let calls = Calls::new();
     let app = Router::new()
+        .route("/tenants/known/spend", post(proving))
         .route("/tenants/org_a/meters", get(held))
         .route("/custom/write", post(held).get(held))
         .route("/custom/admin/status", get(held))
@@ -470,6 +963,8 @@ async fn deployment_registered_lanes_share_the_gate_and_leave_other_routes_ungat
             gate.clone(),
             load::gate,
         ));
+
+    known(&app, "abc").await;
 
     // Saturate the replica's single slot through a community route.
     let blocker = call(&app, "GET", "/tenants/org_a/meters", 'a', "blocker");
@@ -550,6 +1045,12 @@ async fn router_with_gates_slack_callback_and_merged_deployment_lanes_without_op
             ServerPath::Exact("/deployment/slow".to_owned()),
             Lane::General,
         ));
+    let known_routes = Routes::new()
+        .route("/deployment/known", post(proving))
+        .lane(RouteLane::any(
+            ServerPath::Exact("/deployment/known".to_owned()),
+            Lane::Spend,
+        ));
     let merged_routes = Routes::new()
         .route("/deployment/merged", post(|| async { StatusCode::OK }))
         .lane(RouteLane::method(
@@ -557,7 +1058,12 @@ async fn router_with_gates_slack_callback_and_merged_deployment_lanes_without_op
             ServerPath::Exact("/deployment/merged".to_owned()),
             Lane::General,
         ));
-    let app = router_with(state, slow_routes.merge(merged_routes));
+    let app = router_with(state, slow_routes.merge(merged_routes).merge(known_routes));
+    for caller in ['a', 'b'] {
+        let headers = [("authorization", &*key(caller))];
+        let answer = send(&app, "POST", "/deployment/known", &headers, Body::empty()).await;
+        assert_eq!(answer.status, StatusCode::NO_CONTENT);
+    }
 
     let blocker_app = app.clone();
     let blocker = tokio::spawn(async move {
