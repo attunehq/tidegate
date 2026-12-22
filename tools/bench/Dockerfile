@@ -2,7 +2,7 @@
 # benchmark's, built as the server's image builds them, on the same compiler, and Postgres 17
 # with `tc` to add network latency in front of it.
 
-FROM rust:1.100-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS build
+FROM rust:1.100-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY .sqlx .sqlx
@@ -20,5 +20,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY --from=build /usr/local/bin/tidegate /usr/local/bin/tidegate-bench /usr/local/bin/
 
 # Postgres 17, with iproute2 for `tc netem`.
-FROM postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9 AS postgres
+FROM postgres:17@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a AS postgres
 RUN apt-get update && apt-get install -y --no-install-recommends iproute2 && rm -rf /var/lib/apt/lists/*

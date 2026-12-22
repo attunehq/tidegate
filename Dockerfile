@@ -4,7 +4,7 @@
 # docs/deploy.md). `docker build .` builds it; `docker compose up --build` runs it with Postgres.
 
 # The web app (`dist/client`), built on Node.
-FROM node:26-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS web
+FROM node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS web
 WORKDIR /src
 # Node 26 ships no corepack, so pnpm comes from npm, at the version package.json pins.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
@@ -22,7 +22,7 @@ RUN pnpm exec vite build
 # The image's digest pins the compiler: Rust 1.100.1, as rust-toolchain.toml does (keep the two
 # in step). The toolchain file isn't copied in, since rustup would then download the components
 # it names, rustfmt and clippy, which the build doesn't use, on every build.
-FROM rust:1.100-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS server
+FROM rust:1.100-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS server
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY .sqlx .sqlx
