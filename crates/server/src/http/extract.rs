@@ -2,7 +2,8 @@
 //! decoded: a credential ([`Credential`] or [`SignedInPerson`]), then path and query parameters
 //! ([`Params`], [`QueryParams`]), then the body ([`Payload`]). Each refuses with the envelope:
 //! 401 or 403 for the credential, 400 saying what and where for bad input, 415 for a body that
-//! isn't declared JSON, 413 for one past [`BODY_LIMIT`].
+//! isn't declared JSON. A body past its limit, or too slow to arrive, never gets here: the load gate
+//! refuses it ([`crate::load`]).
 //!
 //! A 400's message starts with where the bad value is: `path.tenant`, `query.before`, `body`, or
 //! `body.` and the field's path (`body.labels`, `body.groupBy[0]`), then says what is wrong with
@@ -15,6 +16,8 @@
 //! with another type) is 415, since it may be well formed but undeclared.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::hash::Hash;
 
 use axum::RequestPartsExt;
 use axum::body::Bytes;
@@ -32,15 +35,12 @@ use tidegate_domain::ids::{KeyHash, PersonId};
 
 use crate::AppState;
 use crate::http::error::{ApiError, Rejection};
+use crate::load::{token_proven, token_refused};
 
 /// Bearer credential already parsed and hashed by [`crate::load::gate`], avoiding a second
 /// SHA-256 pass in [`Credential::from_request_parts`].
 #[derive(Clone, Debug)]
 pub(crate) struct PreParsedBearer(pub(crate) Option<ApiBearer>);
-
-/// The most bytes of a request body the server reads (2 MiB, axum's default, set explicitly in
-/// the router). The largest body any endpoint takes is a few kilobytes.
-pub const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 /// The bearer credential a tenant call names: an API key, which only the tenant looks up, as
 /// the call starts, or a person's session, looked up here, with when it was made and the
@@ -85,17 +85,23 @@ impl FromRequestParts<AppState> for Credential {
             Some(ApiBearer::Key(hash)) => Ok(Self::Key(hash)),
             Some(ApiBearer::Session(session)) => {
                 match state.accounts.session(session.expose()).await {
-                    Ok(Some(found)) => Ok(Self::Person(SignedInPerson {
-                        person: found.person,
-                        signed_in: SignedIn::Session {
-                            created_at: found.created_at,
-                            provider: found.provider,
-                            email: found.email,
-                            hosted_domain: found.hosted_domain,
-                        },
-                        session,
-                    })),
-                    Ok(None) => Err(ApiError::Unauthorized),
+                    Ok(Some(found)) => {
+                        token_proven();
+                        Ok(Self::Person(SignedInPerson {
+                            person: found.person,
+                            signed_in: SignedIn::Session {
+                                created_at: found.created_at,
+                                provider: found.provider,
+                                email: found.email,
+                                hosted_domain: found.hosted_domain,
+                            },
+                            session,
+                        }))
+                    }
+                    Ok(None) => {
+                        token_refused();
+                        Err(ApiError::Unauthorized)
+                    }
                     Err(error) => Err(ApiError::failed(&error)),
                 }
             }
@@ -177,16 +183,25 @@ impl<T: DeserializeOwned + Send> FromRequestParts<AppState> for QueryParams<T> {
 /// `T` from a query string, refusing a parameter given more than once.
 fn decode_query<T: DeserializeOwned>(query: &str) -> Result<T, Rejection> {
     let pairs = url::form_urlencoded::parse(query.as_bytes());
-    let mut seen = Vec::new();
-    for (name, _) in pairs {
-        if seen.contains(&name) {
-            return Err(ApiError::BadRequest(BadRequest::new(format!(
-                "query.{name}: given more than once"
-            ))));
-        }
-        seen.push(name);
+    if let Some(name) = first_repeated(pairs.map(|(name, _)| name)) {
+        return Err(ApiError::BadRequest(BadRequest::new(format!(
+            "query.{name}: given more than once"
+        ))));
     }
     decode_strings("query", pairs)
+}
+
+/// The first of `names` that an earlier one equals, in time linear in how many there are: a query
+/// string may be long, and is read before anyone knows who sent it.
+pub fn first_repeated<T: Eq + Hash>(names: impl IntoIterator<Item = T>) -> Option<T> {
+    let mut seen = HashSet::new();
+    for name in names {
+        if seen.contains(&name) {
+            return Some(name);
+        }
+        seen.insert(name);
+    }
+    None
 }
 
 /// `T` from named strings, borrowing each entry without constructing an intermediate
@@ -294,8 +309,9 @@ impl<T: DeserializeOwned> FromRequest<AppState> for Payload<T> {
     }
 }
 
-/// Why a body couldn't be read: 413 past [`BODY_LIMIT`], else 400, saying what failed.
-pub(crate) fn body_rejection(rejection: &BytesRejection) -> Rejection {
+/// Why a body couldn't be read: 413 past the limit of a route the load gate lets pass, else 400,
+/// saying what failed.
+fn body_rejection(rejection: &BytesRejection) -> Rejection {
     if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
         ApiError::PayloadTooLarge
     } else {

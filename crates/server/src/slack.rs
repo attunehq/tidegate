@@ -31,6 +31,7 @@ use tidegate_store::slack::{ClaimedPost, SlackOutbox};
 
 use crate::AppState;
 use crate::log::{ErrorCause, fields};
+use crate::outside::{Outside, OutsideError};
 
 /// Why a code couldn't be traded for a channel.
 #[derive(Debug, Snafu)]
@@ -39,7 +40,7 @@ pub enum SlackExchangeError {
     #[snafu(display("Slack's token endpoint could not be reached"))]
     Unreachable {
         /// The failure.
-        source: reqwest::Error,
+        source: OutsideError,
     },
     /// Slack answered, but not with a channel Tidegate can use.
     #[snafu(display("{failure}"))]
@@ -52,26 +53,28 @@ pub enum SlackExchangeError {
 /// Trades the code an admin's choice at Slack sent back for the channel they chose and its
 /// webhook. The access token Slack also answers is never read.
 pub async fn exchange(
-    http: &reqwest::Client,
+    http: &Outside,
     app: &SlackApp,
     origin: &Origin,
     code: &str,
 ) -> Result<Installed, SlackExchangeError> {
     let form = token_request_form(app, code, &origin.slack_callback_uri());
-    let response = http
-        .post(app.token_endpoint.clone())
-        .header(ACCEPT, HeaderValue::from_static("application/json"))
-        .form(&form)
-        .send()
+    let answer = http
+        .call(|client| {
+            client
+                .post(app.token_endpoint.clone())
+                .header(ACCEPT, HeaderValue::from_static("application/json"))
+                .form(&form)
+        })
         .await
         .context(UnreachableSnafu)?;
-    let status = response.status().as_u16();
-    if !response.status().is_success() {
+    let status = answer.status.as_u16();
+    if !answer.status.is_success() {
         return Err(SlackExchangeError::Unusable {
             failure: SlackFailure::TokenStatus(status),
         });
     }
-    let body = response.bytes().await.context(UnreachableSnafu)?;
+    let body = answer.body.context(UnreachableSnafu)?;
     read_token_response(app, status, &body)
         .map_err(|failure| SlackExchangeError::Unusable { failure })
 }
@@ -81,17 +84,20 @@ const ANSWER_READ: usize = 256;
 
 /// Posts `payload` to `webhook`, once: what came of it. A post that couldn't reach Slack, or whose
 /// answer couldn't be read, may go through later.
-pub async fn post(http: &reqwest::Client, webhook: &Webhook, payload: &Value) -> Posted {
-    let response = match http.post(webhook.expose()).json(payload).send().await {
-        Ok(response) => response,
+pub async fn post(http: &Outside, webhook: &Webhook, payload: &Value) -> Posted {
+    let answer = match http
+        .call(|client| client.post(webhook.expose()).json(payload))
+        .await
+    {
+        Ok(answer) => answer,
         Err(error) => {
             return Posted::Later {
                 summary: format!("Slack's webhook could not be reached: {}", kind_of(&error)),
             };
         }
     };
-    let status = response.status().as_u16();
-    match response.bytes().await {
+    let status = answer.status.as_u16();
+    match answer.body {
         Ok(body) => {
             let body = &body[..body.len().min(ANSWER_READ)];
             read_post_response(status, &String::from_utf8_lossy(body))
@@ -106,7 +112,11 @@ pub async fn post(http: &reqwest::Client, webhook: &Webhook, payload: &Value) ->
 }
 
 /// What kind of failure reaching Slack was, without its URL, which is the webhook.
-fn kind_of(error: &reqwest::Error) -> &'static str {
+fn kind_of(error: &OutsideError) -> &'static str {
+    let error = match error {
+        OutsideError::Failed { source } => source,
+        OutsideError::Full => return "too many calls to other services at once",
+    };
     if error.is_timeout() {
         "a timeout"
     } else if error.is_connect() {

@@ -7,9 +7,9 @@
 //! - Each operation has its own error enum listing only its declared tags ([`ReserveError`],
 //!   [`RemoveAppError`], …), so an endpoint can only answer with the tags its clients expect.
 //! - The transport tags ([`BadRequest`], [`UnsupportedMediaType`], [`PayloadTooLarge`],
-//!   [`NotFound`], [`MethodNotAllowed`], [`Unauthorized`], [`Forbidden`], [`NotAdmitted`],
-//!   [`TooManyRequests`], [`Unavailable`], [`Internal`]) cover what happens before or around an
-//!   operation.
+//!   [`RequestTimeout`], [`NotFound`], [`MethodNotAllowed`], [`Unauthorized`], [`Forbidden`],
+//!   [`NotAdmitted`], [`TooManyRequests`], [`Unavailable`], [`Internal`]) cover what happens
+//!   before or around an operation.
 //!
 //! Every error serializes as its whole envelope and implements [`ErrorEnvelope`], which gives its
 //! status, so the server's response mapping is one generic function.
@@ -712,6 +712,17 @@ tagged_error! {
     PayloadTooLarge, PAYLOAD_TOO_LARGE,
     {},
     |_e| "the body is larger than Tidegate accepts".to_owned()
+}
+
+tagged_error! {
+    /// The request's body didn't all arrive in the time Tidegate waits for one. Nothing of the
+    /// request ran, so it may be sent again. 408.
+    RequestTimeout, REQUEST_TIMEOUT,
+    {},
+    |_e| format!(
+        "the body took longer than {} seconds to arrive",
+        crate::load::BODY_DEADLINE.as_secs()
+    )
 }
 
 tagged_error! {

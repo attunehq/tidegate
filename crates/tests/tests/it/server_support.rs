@@ -12,6 +12,7 @@ use sqlx::PgPool;
 use tidegate_domain::google::IdentityProvider;
 use tidegate_domain::site::Origin;
 use tidegate_server::log::{Log, RawLog};
+use tidegate_server::outside::Outside;
 use tidegate_server::web::WebApp;
 use tidegate_server::{AppState, router};
 use tidegate_store::clock::Clock;
@@ -41,9 +42,11 @@ pub fn state_with(pool: PgPool, timeout: Duration, web: Option<WebApp>) -> (AppS
     let origin = Origin::parse("http://127.0.0.1:8080").expect("an origin");
     let identity =
         IdentityProvider::google("test.apps.googleusercontent.com".to_owned(), "x".to_owned());
-    let http = reqwest::Client::builder()
-        .build()
-        .expect("an HTTP client builds");
+    let http = Outside::new(
+        reqwest::Client::builder()
+            .build()
+            .expect("an HTTP client builds"),
+    );
     let lines = Lines::default();
     let state = AppState::new(pool, timeout, Clock::system(), origin, identity, http, web)
         .with_log(Log::new(lines.clone(), Clock::system()));

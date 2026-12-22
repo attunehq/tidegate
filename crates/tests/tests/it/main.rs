@@ -60,6 +60,7 @@ mod server_mcp;
 mod server_mcp_store;
 mod server_oauth;
 mod server_openapi;
+mod server_outside;
 mod server_printable;
 mod server_shutdown;
 mod server_sign_in;

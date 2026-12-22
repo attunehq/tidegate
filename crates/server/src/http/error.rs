@@ -11,7 +11,8 @@ use axum::response::{IntoResponse, Response};
 use tidegate_domain::access::Refusal;
 use tidegate_domain::errors::{
     BadRequest, ErrorEnvelope, Forbidden, Internal, MethodNotAllowed, Never, NotFound,
-    PayloadTooLarge, TooManyRequests, Unauthorized, Unavailable, UnsupportedMediaType,
+    PayloadTooLarge, RequestTimeout, TooManyRequests, Unauthorized, Unavailable,
+    UnsupportedMediaType,
 };
 use tidegate_store::pool::lost_connection;
 
@@ -32,8 +33,10 @@ pub enum ApiError<E: ErrorEnvelope> {
     BadRequest(BadRequest),
     /// 415 `UnsupportedMediaType`.
     UnsupportedMediaType(UnsupportedMediaType),
-    /// 413 `PayloadTooLarge`, when the body passes the size the body extractor reads.
+    /// 413 `PayloadTooLarge`, when the body passes the size its route reads.
     PayloadTooLarge,
+    /// 408 `RequestTimeout`, when the body didn't all arrive in time.
+    RequestTimeout,
     /// 429 `TooManyRequests`, with `Retry-After`: the load gate refused the call, since too many
     /// of its caller's own were in flight to serve it in time.
     TooManyRequests(TooManyRequests),
@@ -94,6 +97,7 @@ impl<E: ErrorEnvelope> IntoResponse for ApiError<E> {
             Self::BadRequest(error) => envelope(&error),
             Self::UnsupportedMediaType(error) => envelope(&error),
             Self::PayloadTooLarge => envelope(&PayloadTooLarge {}),
+            Self::RequestTimeout => envelope(&RequestTimeout {}),
             Self::TooManyRequests(error) => {
                 let mut response = envelope(&error);
                 response

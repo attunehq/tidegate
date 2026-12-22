@@ -10,6 +10,7 @@
 pub mod api;
 pub mod cli;
 pub mod config;
+mod connection;
 pub mod deployment;
 pub mod github;
 pub mod github_app;
@@ -20,6 +21,7 @@ pub mod log;
 pub mod mail;
 pub mod mcp;
 pub mod oauth;
+pub mod outside;
 pub mod printable;
 pub mod retention;
 pub mod shutdown;
@@ -44,6 +46,7 @@ use tidegate_domain::config::LoadConfig;
 use tidegate_domain::github::GitHubProvider;
 use tidegate_domain::github_app::GitHubApp;
 use tidegate_domain::google::IdentityProvider;
+use tidegate_domain::load::BODY_LIMIT;
 use tidegate_domain::paths::ServerPath;
 use tidegate_domain::policy::{Closed, SignInPolicy};
 use tidegate_domain::site::Origin;
@@ -57,12 +60,14 @@ use tidegate_store::tenants::Tenants;
 use tokio::net::TcpListener;
 use tower_http::catch_panic::CatchPanicLayer;
 
+use crate::connection::Connections;
 use crate::deployment::{Routes, Task};
-use crate::http::extract::BODY_LIMIT;
 use crate::load::Gate;
 use crate::log::{Log, duration_ms, fields};
 use crate::mail::Mailer;
+use crate::outside::Outside;
 use crate::shutdown::{Draining, Stopping};
+use crate::system::Readiness;
 use crate::web::WebApp;
 
 /// Everything a handler may use. Cheap to clone: axum clones it for each request.
@@ -94,13 +99,15 @@ pub struct AppState {
     pub github_app: Option<Arc<GitHubApp>>,
     /// Wakes this replica's GitHub App worker when its webhook made a job due.
     pub github_jobs: Arc<tokio::sync::Notify>,
-    /// The client sign-in reaches the identity providers with.
-    pub http: reqwest::Client,
+    /// The way to the services Tidegate calls: the identity providers, GitHub's API, and Slack.
+    pub http: Outside,
     /// Who may sign in, and how an added person joins the organization: [`Closed`], unless the
     /// deployment gives its own ([`deployment::Deployment::sign_in_policy`]).
     pub sign_in_policy: Arc<dyn SignInPolicy>,
     /// Whether the server is shutting down, so `/ready` turns away new traffic.
     pub draining: Draining,
+    /// The replica's readiness checks, which every probe of `/ready` at once shares.
+    pub readiness: Arc<Readiness>,
     /// The web app's build, if this server serves it.
     pub web: Option<Arc<WebApp>>,
     /// Where request and lifecycle lines go: stdout, unless a test reads them.
@@ -127,7 +134,7 @@ impl AppState {
         clock: Clock,
         origin: Origin,
         identity: IdentityProvider,
-        http: reqwest::Client,
+        http: Outside,
         web: Option<WebApp>,
     ) -> Self {
         let pool_size = pool.options().get_max_connections();
@@ -146,6 +153,7 @@ impl AppState {
             http,
             sign_in_policy: Arc::new(Closed),
             draining: Draining::default(),
+            readiness: Arc::default(),
             web: web.map(Arc::new),
             log: Log::stdout(),
             mail: None,
@@ -318,9 +326,9 @@ pub fn router_with(state: AppState, added: Routes) -> Router {
         // already added.
         .fallback(fallback)
         .method_not_allowed_fallback(http::error::method_not_allowed)
-        // Inside the body limit, which it reads a body by, and the panic handler, so a call that
-        // panics gives its slots back.
+        // Inside the panic handler, so a call that panics gives its slots back.
         .layer(axum::middleware::from_fn_with_state(gate, load::gate))
+        // For the routes the gate lets pass: it reads the others' bodies itself, by its own limits.
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         // Inside the log, so a panic is answered with a 500 that the log records.
         .layer(CatchPanicLayer::custom(http::error::panicked))
@@ -407,7 +415,7 @@ pub async fn serve(
         // With each connection's address, which the load gate tells callers without a token
         // apart by.
         axum::serve(
-            listener.tap_io(|stream| match stream.set_nodelay(true) {
+            Connections(listener).tap_io(|connection| match connection.set_nodelay() {
                 Ok(()) | Err(_) => {}
             }),
             app.into_make_service_with_connect_info::<SocketAddr>(),
