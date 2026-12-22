@@ -256,6 +256,8 @@ pub struct JobFacts {
     pub name: String,
     /// The run's head branch, if it has one.
     pub branch: Option<String>,
+    /// Its repository's default branch.
+    pub default_branch: Option<String>,
     /// Its runner labels, as `runs-on` named them.
     pub labels: Vec<String>,
     /// How it ended, once it has.
@@ -338,6 +340,8 @@ struct WireInstallation {
 struct WireRepository {
     full_name: String,
     private: bool,
+    #[serde(default)]
+    default_branch: Option<Text>,
 }
 
 #[derive(Deserialize)]
@@ -496,6 +500,7 @@ fn read_job(
             .head_branch
             .map(|branch| branch.0)
             .filter(|branch| !branch.is_empty()),
+        default_branch: repository.default_branch.map(|branch| branch.0),
         labels: job.labels.into_iter().map(|label| label.0).collect(),
         completion,
     })
@@ -530,34 +535,36 @@ fn read_time(text: &str) -> Result<Timestamp, UnreadableDelivery> {
         .map_err(|error| UnreadableDelivery(error.to_string()))
 }
 
-/// The installation a GitHub App's API names (`GET /app/installations/{id}`): its account.
-pub fn read_installation(body: &[u8]) -> Result<GitHubAccount, UnreadableDelivery> {
+/// The account of an installation a GitHub App's API answers (`GET /app/installations/{id}`), or
+/// `None` for one no one can connect: suspended, when GitHub answers nothing about its account's
+/// members, or on an enterprise, which has no jobs of its own.
+pub fn read_installation(body: &[u8]) -> Result<Option<GitHubAccount>, UnreadableDelivery> {
     #[derive(Deserialize)]
     struct Account {
         id: i64,
+        #[serde(default)]
         login: String,
-        #[serde(rename = "type")]
+        #[serde(rename = "type", default)]
         kind: String,
     }
     #[derive(Deserialize)]
     struct Installation {
         account: Account,
+        #[serde(default)]
+        suspended_at: Option<String>,
     }
     let wire: Installation = read_json(body)?;
     let kind = match wire.account.kind.as_str() {
+        _ if wire.suspended_at.is_some() => return Ok(None),
         "Organization" => GitHubAccountKind::Organization,
         "User" => GitHubAccountKind::User,
-        other => {
-            return Err(UnreadableDelivery(format!(
-                "an installation on a {other} account"
-            )));
-        }
+        _ => return Ok(None),
     };
-    Ok(GitHubAccount {
+    Ok(Some(GitHubAccount {
         id: github_id(wire.account.id)?,
         login: wire.account.login,
         kind,
-    })
+    }))
 }
 
 /// An installation's access token (`POST /app/installations/{id}/access_tokens`).
@@ -868,8 +875,8 @@ pub fn at_minutes(plan: &ReserveRequest, minutes: u64) -> Option<Quantities> {
     .ok()
 }
 
-/// The labels a reservation must share with a job's plan to be the job's. Not `github.branch`:
-/// the action knows a pull request's review by its merge ref, and GitHub's webhook by its branch.
+/// The labels a reservation must share with a job's plan to be the job's, besides the branch
+/// ([`same_branch`]).
 const IDENTIFYING: [&str; 5] = [
     "github.repository",
     "github.workflow",
@@ -878,13 +885,46 @@ const IDENTIFYING: [&str; 5] = [
     "github.event",
 ];
 
+/// Whether `held`'s branch is the one the action gives the job of `plan`. The action reads it
+/// from the workflow run's own variables, and GitHub's webhook gives the run's head branch, which
+/// are the same but for two kinds of event:
+///
+/// - A pull request's review or review comment runs on the pull request's merge ref
+///   (`12/merge`), or on the branch it was merged into once it is merged. The webhook doesn't say
+///   which branch that is, so only the repository's default branch is taken for it.
+/// - A deployment made from a commit has no ref, so the action gives no branch.
+fn same_branch(
+    plan: &ReserveRequest,
+    default_branch: Option<&str>,
+    held: &StoredReservation,
+) -> bool {
+    let Some(branch) = plan.labels.get("github.branch").map(LabelValue::as_str) else {
+        return true;
+    };
+    let held = held.labels.get("github.branch").map(LabelValue::as_str);
+    if held == Some(branch) {
+        return true;
+    }
+    match (
+        plan.labels.get("github.event").map(LabelValue::as_str),
+        held,
+    ) {
+        (Some("pull_request_review" | "pull_request_review_comment"), Some(held)) => {
+            held.strip_suffix("/merge").is_some_and(is_digits) || default_branch == Some(held)
+        }
+        (Some("deployment" | "deployment_status"), None) => true,
+        _ => false,
+    }
+}
+
 /// How many of a job's minutes `held`, the reservation under the job's shared id, counts: its
 /// estimate, or what it settled at. `None` if it doesn't cover the job, so counts none of them:
 /// it covers the job only if the budgets that would count `plan`, in the connection's app and
 /// environment, count it, which takes the plan's meter alone, that app and environment, and the
-/// labels that say which job it is.
+/// labels that say which job it is. `default_branch` is the job's repository's.
 pub fn counted_minutes(
     plan: &ReserveRequest,
+    default_branch: Option<&str>,
     app: Option<&AppId>,
     environment: &EnvironmentId,
     held: &StoredReservation,
@@ -896,7 +936,7 @@ pub fn counted_minutes(
         plan.labels
             .get(key)
             .is_none_or(|value| held.labels.get(key) == Some(value))
-    });
+    }) && same_branch(plan, default_branch, held);
     let covers = held.app.as_ref() == app
         && held.environment == *environment
         && plan.quantities.get(line.meter.as_str()).is_some()
@@ -954,9 +994,9 @@ pub struct JobState {
     pub outcome: Option<Outcome>,
     /// Whether it has completed.
     pub completed: bool,
-    /// When GitHub took its run's cancellation, once it has.
+    /// When GitHub answered its run's cancellation ([`Cancellation::taken`]), once it has.
     pub cancelled_at: Option<Timestamp>,
-    /// Whether GitHub has taken its run's cancellation by force.
+    /// Whether GitHub has accepted its run's cancellation by force.
     pub force_cancelled: bool,
     /// Whether its minutes are counted.
     pub settled: bool,
@@ -1026,9 +1066,35 @@ pub fn retry_after_ms(tries: i32) -> Option<i64> {
     Some((5_000_i64 << doublings).min(300_000))
 }
 
-/// Whether a status of `POST …/actions/runs/{run}/cancel`, or of its `force-cancel`, is GitHub
-/// taking the cancellation: accepted, or the run already over (`409`). Any other is tried again,
-/// a `403` included, since GitHub's rate limits answer it too.
-pub fn cancellation_taken(status: u16) -> bool {
-    matches!(status, 200..=299 | 409)
+/// How the App asks GitHub to cancel a workflow run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cancellation {
+    /// As a person would: a job's `if: always()` steps still run.
+    Plain,
+    /// By force, which leaves nothing in it running.
+    Forced,
+}
+
+impl Cancellation {
+    /// The endpoint's last segment, after `POST …/actions/runs/{run}/`.
+    pub fn endpoint(self) -> &'static str {
+        match self {
+            Self::Plain => "cancel",
+            Self::Forced => "force-cancel",
+        }
+    }
+
+    /// Whether `status` ends the asking; any other is tried again, a `403` included, since
+    /// GitHub's rate limits answer it too. GitHub answers `409` for a run it can't cancel as it
+    /// stands: usually one already over, but also one still going, such as one not queued yet. A
+    /// plain cancellation leaves that to the forced one, which is due if the job hasn't completed
+    /// in [`CLEANUP_MS`]. Nothing comes after the forced one, so it is asked for until GitHub
+    /// accepts it or the job completes.
+    pub fn taken(self, status: u16) -> bool {
+        match status {
+            200..=299 => true,
+            409 => self == Self::Plain,
+            _ => false,
+        }
+    }
 }

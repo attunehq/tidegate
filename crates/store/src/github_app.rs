@@ -72,8 +72,8 @@ pub enum Recorded {
 
 /// Records a job's delivery: its row made, or its completion merged in (once: a completion
 /// already there stays), and then due, with every try ahead of it, whatever a step before it
-/// spent. A completion of a job that ran also pushes its minutes
-/// onto its durations, in the same statement, whoever reserved it.
+/// spent. A completion of a job that ran also pushes its minutes onto its durations, in the same
+/// statement, whoever reserved it.
 pub async fn record_job(
     pool: &PgPool,
     facts: &JobFacts,
@@ -88,8 +88,9 @@ pub async fn record_job(
              INSERT INTO github_jobs
                (tenant_id, installation_id, id, run_id, run_attempt, repository, public_repo,
                 workflow_name, name, branch, labels, started_at, completed_at, ran, due_at,
-                seen_at)
-             SELECT tenant_id, id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14
+                seen_at, default_branch)
+             SELECT tenant_id, id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14,
+                    $16
              FROM installation
              ON CONFLICT (tenant_id, id) DO UPDATE SET
                started_at = EXCLUDED.started_at,
@@ -127,6 +128,7 @@ pub async fn record_job(
         facts.completion.map(|c| c.ran),
         now.get(),
         i64::try_from(timed).unwrap_or(i64::MAX),
+        facts.default_branch,
     )
     .fetch_one(pool)
     .await
@@ -218,6 +220,8 @@ pub struct Claimed {
     pub name: String,
     /// Its head branch.
     pub branch: Option<String>,
+    /// Its repository's default branch.
+    pub default_branch: Option<String>,
     /// Its runner labels.
     pub labels: Vec<String>,
     /// How it ended, if it has.
@@ -228,9 +232,9 @@ pub struct Claimed {
     pub plan: Option<ReserveRequest>,
     /// What came of it.
     pub outcome: Option<Outcome>,
-    /// When GitHub took its run's cancellation, once it has.
+    /// When GitHub answered its run's cancellation, once it has.
     pub cancelled_at: Option<Timestamp>,
-    /// Whether GitHub has taken its run's cancellation by force.
+    /// Whether GitHub has accepted its run's cancellation by force.
     pub force_cancelled: bool,
     /// Whether its minutes are counted.
     pub settled: bool,
@@ -258,7 +262,7 @@ pub async fn claim(
            RETURNING j.tenant_id, j.installation_id, j.id, j.run_id, j.repository, j.public_repo,
                      j.workflow_name, j.name, j.branch, j.labels, j.started_at, j.completed_at,
                      j.ran, j.version, j.plan, j.outcome, j.cancelled_at, j.force_cancelled,
-                     j.settled, j.tries"#,
+                     j.settled, j.tries, j.default_branch"#,
         now.get(),
         lease,
         LEASE_MS,
@@ -291,6 +295,7 @@ pub async fn claim(
         workflow_name: row.workflow_name,
         name: row.name,
         branch: row.branch,
+        default_branch: row.default_branch,
         labels: serde_json::from_value(row.labels).map_err(invalid("a job's labels"))?,
         completion,
         version: row.version,
@@ -400,9 +405,9 @@ pub struct Progress {
     pub plan: Option<(ReserveRequest, MeterId)>,
     /// What came of the reservation, and why it was skipped, if it was.
     pub outcome: Option<(Outcome, Option<Skip>)>,
-    /// When GitHub took the run's cancellation, if this step cancelled it.
+    /// When GitHub answered the run's cancellation, if this step asked for it.
     pub cancelled_at: Option<Timestamp>,
-    /// Whether GitHub took the run's cancellation by force.
+    /// Whether GitHub accepted the run's cancellation by force.
     pub force_cancelled: bool,
     /// Whether its minutes are counted.
     pub settled: bool,

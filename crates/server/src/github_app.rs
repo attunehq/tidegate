@@ -1,7 +1,8 @@
 //! The GitHub App's I/O half (DESIGN.md, "GitHub Actions"): its calls to GitHub's API as the App
 //! and as an installation, the webhook GitHub delivers to, the worker that reserves each job,
-//! cancels the runs of those denied, and counts what each ran, and the cleaner. What each call and step decides is the domain's
-//! (`tidegate_domain::github_app`), and the rows the store's (`tidegate_store::github_app`).
+//! cancels the runs of those denied, and counts what each ran, and the cleaner. What each call and
+//! step decides is the domain's (`tidegate_domain::github_app`), and the rows the store's
+//! (`tidegate_store::github_app`).
 //!
 //! The webhook only records: it checks the delivery's signature, merges what it says into the
 //! job's or run's row, and wakes this replica's worker. Every call to GitHub, and every
@@ -23,11 +24,10 @@ use tidegate_domain::errors::{
     ReserveError, SettleError,
 };
 use tidegate_domain::github_app::{
-    API_VERSION, Delivery, GitHubApp, JobForPlan, JobState, Next, Outcome, RunFacts, Skip,
-    Standing, Step, app_token, at_minutes, cancellation_taken, counted_minutes, estimate, minutes,
-    next_step, own_reservation_id, read_delivery, read_installation, read_installation_token,
-    read_login, read_membership, read_run, reservation, retry_after_ms, runner_meter,
-    signature_matches,
+    API_VERSION, Cancellation, Delivery, GitHubApp, JobForPlan, JobState, Next, Outcome, RunFacts,
+    Skip, Standing, Step, app_token, at_minutes, counted_minutes, estimate, minutes, next_step,
+    own_reservation_id, read_delivery, read_installation, read_installation_token, read_login,
+    read_membership, read_run, reservation, retry_after_ms, runner_meter, signature_matches,
 };
 use tidegate_domain::ids::ReservationId;
 use tidegate_domain::model::{
@@ -147,7 +147,7 @@ fn answer<T>(
 }
 
 /// The account an installation of the App is on, as the App asks GitHub, or `None` if the App
-/// has no such installation.
+/// has no such installation, or has one no one can connect ([`read_installation`]).
 pub async fn installation_account(
     state: &AppState,
     app: &GitHubApp,
@@ -167,7 +167,7 @@ pub async fn installation_account(
     if answered.0 == 404 {
         return Ok(None);
     }
-    answer(name, answered, read_installation).map(Some)
+    answer(name, answered, read_installation)
 }
 
 /// A token to act as an installation, good for an hour. Never kept: each step that calls GitHub
@@ -238,9 +238,9 @@ pub async fn standing(
 }
 
 /// Checks that `person`'s GitHub account owns `installation`'s, and answers the account, for
-/// connecting it. The installation's id is the caller's to choose, so a stranger to its account
-/// gets the answer an id of no installation gets, and learns neither that it exists nor whose it
-/// is; a member who isn't an owner knows of the organization, and is told to ask one.
+/// connecting it. Someone outside that account gets the answer an id of no installation gets,
+/// which says neither that it exists nor whose it is, and so does everyone while it is suspended,
+/// since GitHub doesn't then say who owns it. A member who isn't an owner is told to ask one.
 pub async fn check_owner(
     state: &AppState,
     app: &GitHubApp,
@@ -482,14 +482,14 @@ async fn step(state: &AppState, app: &GitHubApp, job: &Claimed) -> Result<Progre
         Next::Now(Step::Plan) => plan(state, app, job, context).await?,
         Next::Now(Step::Reserve) => reserve(state, job, &context).await?,
         Next::Now(Step::Cancel) => {
-            cancel(state, app, job, "cancel").await?;
+            cancel(state, app, job, Cancellation::Plain).await?;
             Progress {
                 cancelled_at: Some(state.clock.now()),
                 ..Progress::default()
             }
         }
         Next::Now(Step::ForceCancel) => {
-            cancel(state, app, job, "force-cancel").await?;
+            cancel(state, app, job, Cancellation::Forced).await?;
             Progress {
                 force_cancelled: true,
                 ..Progress::default()
@@ -645,8 +645,14 @@ async fn covering(
             .await,
     )?;
     Ok(held.and_then(|held| {
-        counted_minutes(plan, context.app.as_ref(), &context.environment, &held)
-            .map(|minutes| (minutes, held.settled_at.is_some()))
+        counted_minutes(
+            plan,
+            job.default_branch.as_deref(),
+            context.app.as_ref(),
+            &context.environment,
+            &held,
+        )
+        .map(|minutes| (minutes, held.settled_at.is_some()))
     }))
 }
 
@@ -706,13 +712,12 @@ async fn reserve(
     })
 }
 
-/// Asks GitHub to cancel the workflow run of a job a budget denied, `how`: `cancel`, or
-/// `force-cancel`, which leaves nothing in it running.
+/// Asks GitHub to cancel the workflow run of a job a budget denied.
 async fn cancel(
     state: &AppState,
     app: &GitHubApp,
     job: &Claimed,
-    how: &'static str,
+    how: Cancellation,
 ) -> Result<(), StepError> {
     let name = "cancel a workflow run";
     let token = installation_token(state, app, job.installation).await?;
@@ -720,12 +725,17 @@ async fn cancel(
         state,
         app,
         Method::POST,
-        &format!("repos/{}/actions/runs/{}/{how}", job.repository, job.run),
+        &format!(
+            "repos/{}/actions/runs/{}/{}",
+            job.repository,
+            job.run,
+            how.endpoint()
+        ),
         &token,
         name,
     )
     .await?;
-    if cancellation_taken(status) {
+    if how.taken(status) {
         Ok(())
     } else {
         Err(GitHubCallError::Status { call: name, status }.into())

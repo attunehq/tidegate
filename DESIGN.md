@@ -756,9 +756,10 @@ There are 24 schema versions:
   it (choice rows outrank `no_budgets`). An addition set to `None` that Slack's callback brings to
   a pre-23 replica fails to decode there, and the admin adds the channel again.
 - **Version 24:** `github_jobs.cancelled_at` (nullable) and `github_jobs.force_cancelled`
-  (`NOT NULL DEFAULT false`), which time a denied run's forced cancellation. Rolling-compatible:
-  pre-24 replicas ignore both, and new ones keep writing the older `cancelled` flag, which nothing
-  else reads anymore.
+  (`NOT NULL DEFAULT false`), which time a denied run's forced cancellation, and
+  `github_jobs.default_branch` (nullable), which tells whether another caller's reservation is the
+  job's. Rolling-compatible: pre-24 replicas ignore all three, and new ones keep writing the older
+  `cancelled` flag, which nothing else reads anymore.
 
 SQL queries are compile-time type-checked against the schema via sqlx macros using committed
 metadata in `.sqlx/` so builds don't need a live database. The sole exception is the spend report,
@@ -1419,20 +1420,33 @@ spender key does is trusted to say how long a job ran or whether it stopped.
 - **Jobs reserved by someone else:** Any spender key can reserve a job's ID first or settle it at
   any quantity, so the App reads what the ledger holds instead of assuming the job is covered. A
   reservation counts toward the job (`counted_minutes`) only if it is in the connection's app and
-  environment, holds only the job's meter, and has the job's repository, workflow, job, actor, and
-  event labels. Otherwise other budgets count it. (The branch isn't compared, because the action
-  sees a merge ref for some pull request events.) Minutes a counting reservation leaves out go under
-  the App's own ID, `github-actions:{job_id}:{hash}`, where the hash covers the job ID and the
-  connection key's stored hash. No other key can predict that ID, so none can take it first, and
-  it stays the same across retries.
+  environment, holds only the job's meter, and has the job's repository, workflow, job, actor,
+  event, and branch labels. Otherwise other budgets count it. Minutes a counting reservation leaves
+  out go under the App's own ID, `github-actions:{job_id}:{hash}`, where the hash covers the job ID
+  and the connection key's stored hash. No other key can predict that ID, so none can take it
+  first, and it stays the same across retries.
+- **Branches the action sees differently (`same_branch`):** The action labels a job with
+  `GITHUB_HEAD_REF` or else `GITHUB_REF_NAME`, and the App with the webhook's `head_branch`. They
+  differ for two kinds of event, so only for those does a reservation with another branch label
+  still count toward the job:
+  - `pull_request_review` and `pull_request_review_comment` jobs run on the pull request's merge
+    ref (`12/merge`), or on its base branch once it is merged. The webhook doesn't carry the base
+    branch, so the App accepts the repository's default branch, which it does carry. A review of a
+    pull request already merged into any other branch is counted by both, because telling its base
+    branch would take permission to read pull requests.
+  - `deployment` and `deployment_status` jobs have no ref when the deployment was created from a
+    commit SHA, so the action sends no branch.
 - **Connecting an installation (`crates/server/src/github_app.rs`):** Requires both `keys`
   capability in Tidegate and a linked GitHub account verified live via GitHub's API to be an active
   `admin` owner of the target GitHub org (or the user account itself). This prevents someone with
   read-only repo access from hijacking a GitHub org's CI cancellation. An active member who isn't an
   owner gets `NotGitHubOwner` with the account's name. Anyone else gets the same
-  `InstallationNotFound` that a nonexistent installation returns, because installation IDs are
-  sequential and the caller picks which one to ask about. Each installation connects to at most one
-  Tidegate organization; an organization can connect multiple installations.
+  `InstallationNotFound` that a nonexistent installation returns, so the answer doesn't tell them
+  that the installation exists. Everyone gets it, owners included, while the installation is
+  suspended, because GitHub issues no token for it and the App can't check who owns the account.
+  So does everyone for an installation on a GitHub enterprise, which has no jobs of its own. Each
+  installation connects to at most one Tidegate organization; an organization can connect multiple
+  installations.
 - **Dedicated API key & settings:** Connecting creates a dedicated `spender` API key (storing only
   the hash of discarded random bytes) bound to the chosen app and environment in the same
   transaction as `github_installations` (with history). The worker reserves and settles as that key
@@ -1479,12 +1493,16 @@ spender key does is trusted to say how long a job ran or whether it stopped.
     cancellation; missing/unpriced meters skip with reason. A job that completed before this step
     goes straight to Count, since no budget can stop it.
   - **Cancel:** Cancels the workflow run via `POST .../actions/runs/{run}/cancel` (plain cancel so
-    `if: always()` cleanup steps still run; `409` treated as already finished). Because GitHub only
-    cancels whole runs, a job that starts before cancellation lands may still incur its first minute.
-  - **Force-cancel:** If the denied job hasn't completed 5 minutes after GitHub accepted the
-    cancellation, cancels the run via `POST .../actions/runs/{run}/force-cancel`, once. A plain
-    cancel re-evaluates `if` for running jobs and leaves the ones that evaluate to true running; a
-    forced one ignores `if`. Five minutes is what GitHub itself allows cancelled work to clean up.
+    `if: always()` cleanup steps still run). GitHub returns `409` for a run it can't cancel as it
+    stands, usually one that is already over, so a `409` ends this step and leaves a job that is
+    still going to the forced cancellation. Because GitHub only cancels whole runs, a job that
+    starts before cancellation lands may still incur its first minute.
+  - **Force-cancel:** If the denied job hasn't completed 5 minutes after the Cancel step ended,
+    cancels the run via `POST .../actions/runs/{run}/force-cancel`, until GitHub accepts it once. A
+    `409` here is a failed attempt like any other, because the job hasn't completed as far as
+    Tidegate knows and no later step would stop it. A plain cancel re-evaluates `if` for running
+    jobs and leaves the ones that evaluate to true running; a forced one ignores `if`. Five minutes
+    is what GitHub itself allows cancelled work to clean up.
   - **Count:** Counts every metered job's actual billable minutes once it completes, whether it was
     granted, denied, or covered. Settles the reservation that counts toward the job if it is
     unsettled, and puts any minutes it leaves out under the App's own ID, by settling that
@@ -1662,6 +1680,11 @@ built over the shared API contract in `src/`.
   and whoever reserved or settled it (more only if another key settled its reservation higher, which
   is final like any settlement). Reservations that don't count toward the job
   (`counted_minutes`) are separate spend. Every step is idempotent by reservation ID.
+- **The GitHub App's own reservation IDs stay inside the server:** No API response, web page, MCP
+  tool, history entry, or alert shows an ID from `own_reservation_id` to another caller's key or to
+  a member. Only an operator reading the database sees one. The worker takes a settled reservation
+  under such an ID as its own earlier work, and any spender key can settle a reservation whose ID it
+  knows, so a feature that lists reservations must leave these IDs out.
 - **No missed reservations on new budgets:** Every reservation either commits before a new budget's
   `FOR UPDATE` fence (and is backfilled by the budget's creation pass) or observes the updated
   `last_change` after the fence and re-plans with the new budget. Reservations and settlements

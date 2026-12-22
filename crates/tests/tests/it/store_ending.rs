@@ -179,6 +179,7 @@ impl Filled {
             workflow_name: "CI".to_owned(),
             name: "test".to_owned(),
             branch: Some("main".to_owned()),
+            default_branch: None,
             labels: vec!["ubuntu-latest".to_owned()],
             completion: Some(Completion {
                 started_at: at(0),

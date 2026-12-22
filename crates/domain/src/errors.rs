@@ -643,15 +643,15 @@ tagged_error! {
 
 tagged_error! {
     /// The person's linked GitHub account owns no such installation of the GitHub App: it was
-    /// never installed, or was uninstalled, or is on an account they aren't in, which this
-    /// doesn't say. Nothing changed. 404.
+    /// never installed, or was uninstalled, or is suspended, or is on an account they aren't in.
+    /// This doesn't say which. Nothing changed. 404.
     InstallationNotFound, NOT_FOUND,
     {
         /// The installation's id.
         installation ("installation"): GitHubId,
     },
     |e| format!(
-        "there is no installation {} of the GitHub App that your linked GitHub account owns: check that the App is installed there, and that the account linked under Your account is an owner of it",
+        "there is no installation {} of the GitHub App that your linked GitHub account owns: check that the App is installed there and not suspended, and that the account linked under Your account is an owner of it",
         e.installation
     )
 }

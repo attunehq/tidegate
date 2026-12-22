@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use tidegate_domain::github_app::{GitHubApp, WebhookSecret, signature};
+use tidegate_domain::github_app::{GitHubApp, MAX_TRIES, WebhookSecret, signature};
 use tidegate_domain::google::IdentityProvider;
 use tidegate_domain::model::SignInProvider;
 use tidegate_domain::policy::ProviderAccount;
@@ -39,12 +39,16 @@ const ADA: i64 = 583_231;
 struct Stub {
     /// The installation's account, or `None` for an installation the App doesn't have.
     account: Mutex<Option<Value>>,
+    /// Whether the installation is suspended, when GitHub issues no token for it.
+    suspended: Mutex<bool>,
     /// The admin's membership of `acme`, or `None` for none.
     membership: Mutex<Option<Value>>,
     /// What every call answers instead, such as a 500, when set.
     outage: Mutex<Option<StatusCode>>,
     /// What a cancellation answers.
     cancel: Mutex<StatusCode>,
+    /// What a cancellation by force answers.
+    force_cancel: Mutex<StatusCode>,
     /// Each request: its method, path, and authorization.
     asked: Mutex<Vec<(String, String, String)>>,
 }
@@ -83,14 +87,17 @@ async fn answer(
             |value| axum::Json(value).into_response(),
         )
     };
+    let suspended = *stub.suspended.lock().unwrap();
     match (method.as_str(), path.as_str()) {
-        ("GET", "/app/installations/7") => found(
-            stub.account
-                .lock()
-                .unwrap()
-                .clone()
-                .map(|account| json!({ "id": 7, "account": account })),
-        ),
+        ("GET", "/app/installations/7") => {
+            found(stub.account.lock().unwrap().clone().map(|account| {
+                let at = suspended.then_some("2026-09-30T00:00:00Z");
+                json!({ "id": 7, "account": account, "suspended_at": at })
+            }))
+        }
+        ("POST", "/app/installations/7/access_tokens") if suspended => {
+            StatusCode::FORBIDDEN.into_response()
+        }
         ("POST", "/app/installations/7/access_tokens") => (
             StatusCode::CREATED,
             axum::Json(json!({ "token": "ghs_installation" })),
@@ -109,7 +116,7 @@ async fn answer(
             (*stub.cancel.lock().unwrap()).into_response()
         }
         ("POST", "/repos/acme/web/actions/runs/7000/force-cancel") => {
-            StatusCode::ACCEPTED.into_response()
+            (*stub.force_cancel.lock().unwrap()).into_response()
         }
         _ => StatusCode::NOT_FOUND.into_response(),
     }
@@ -121,9 +128,11 @@ async fn stand_in() -> (Arc<Stub>, String) {
         account: Mutex::new(Some(
             json!({ "id": 70, "login": "acme", "type": "Organization" }),
         )),
+        suspended: Mutex::new(false),
         membership: Mutex::new(Some(json!({ "state": "active", "role": "admin" }))),
         outage: Mutex::new(None),
         cancel: Mutex::new(StatusCode::ACCEPTED),
+        force_cancel: Mutex::new(StatusCode::ACCEPTED),
         asked: Mutex::new(Vec::new()),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -300,15 +309,20 @@ impl Hub {
         .await
     }
 
-    /// The run's delivery: its workflow, event, and actor.
+    /// The run's delivery, of a push.
     async fn deliver_run(&self) {
+        self.deliver_run_of("push").await;
+    }
+
+    /// The run's delivery: its workflow, `event`, and actor.
+    async fn deliver_run_of(&self, event: &str) {
         let run = json!({
             "action": "requested",
             "installation": { "id": 7 },
             "workflow_run": {
                 "id": 7000,
                 "path": ".github/workflows/ci.yml",
-                "event": "push",
+                "event": event,
                 "actor": { "login": "octocat" },
             },
         });
@@ -343,6 +357,12 @@ impl Hub {
     /// Reserves `minutes` for `job` under the id the action uses, with the action's labels, as
     /// the key `secret`.
     async fn action_reserves(&self, secret: &str, job: i64, minutes: u64) -> Answer {
+        self.reserves(secret, job, minutes, &job_labels()).await
+    }
+
+    /// Reserves `minutes` for `job` under the id the action uses, with `labels`, as the key
+    /// `secret`.
+    async fn reserves(&self, secret: &str, job: i64, minutes: u64, labels: &Value) -> Answer {
         self.call(
             "POST",
             "/reservations",
@@ -350,7 +370,7 @@ impl Hub {
             Some(json!({
                 "id": format!("github-actions:{job}"),
                 "quantities": { "github.actions-linux.minutes": minutes },
-                "labels": job_labels(),
+                "labels": labels,
             })),
         )
         .await
@@ -600,9 +620,21 @@ async fn connecting_takes_an_admin_whose_linked_github_account_owns_the_installa
     *hub.stub.account.lock().unwrap() =
         Some(json!({ "id": 71, "login": "someone", "type": "User" }));
     let another = refused().await;
+    // So does everyone while it is suspended, an owner included, since GitHub doesn't then say
+    // who that is.
+    *hub.stub.suspended.lock().unwrap() = true;
+    let suspended_person = refused().await;
+    *hub.stub.account.lock().unwrap() =
+        Some(json!({ "id": 70, "login": "acme", "type": "Organization" }));
+    *hub.stub.membership.lock().unwrap() = Some(json!({ "state": "active", "role": "admin" }));
+    let suspended = refused().await;
+    *hub.stub.suspended.lock().unwrap() = false;
     *hub.stub.account.lock().unwrap() = None;
     let missing = refused().await;
-    assert_eq!([&outside, &invited, &another], [&missing; 3]);
+    assert_eq!(
+        [&outside, &invited, &another, &suspended_person, &suspended],
+        [&missing; 5]
+    );
     // GitHub down is a 502.
     *hub.stub.outage.lock().unwrap() = Some(StatusCode::INTERNAL_SERVER_ERROR);
     hub.call(
@@ -815,11 +847,13 @@ async fn a_denied_job_cancels_its_run() {
         "/repos/acme/web/actions/runs/7000/cancel".to_owned()
     )));
 
-    // Its completion, cancelled, settles nothing and cancels nothing more.
+    // Its completion counts the minute it ran before it stopped, and cancels nothing more.
+    assert_eq!(hub.spent().await, 0);
     hub.stub.asked.lock().unwrap().clear();
     hub.deliver("workflow_job", &completed(1)).await;
     hub.work().await;
     assert_eq!(hub.stub.asked(), Vec::<(String, String)>::new());
+    assert_eq!(hub.spent().await, 1);
 }
 
 #[tokio::test]
@@ -851,7 +885,7 @@ async fn a_cancellation_github_refuses_is_tried_again_until_it_takes_it() {
     assert_eq!(error, None);
     assert_eq!(hub.cancellations(), (3, 0));
 
-    // The run's five minutes are from the cancellation GitHub took.
+    // The run's five minutes are from the cancellation GitHub accepted.
     hub.clock.advance(GRACE - 1);
     hub.work().await;
     assert_eq!(hub.cancellations(), (3, 0));
@@ -1013,6 +1047,58 @@ async fn a_denied_run_still_going_after_five_minutes_is_cancelled_by_force_once(
 }
 
 #[tokio::test]
+async fn a_run_github_cant_cancel_by_force_yet_is_tried_again_until_it_does_or_the_job_completes() {
+    let denied = async || {
+        let hub = Hub::new().await;
+        hub.connect().await;
+        hub.budget(5).await;
+        hub.deliver_run().await;
+        *hub.stub.cancel.lock().unwrap() = StatusCode::CONFLICT;
+        *hub.stub.force_cancel.lock().unwrap() = StatusCode::CONFLICT;
+        hub.deliver("workflow_job", &queued()).await;
+        hub.work().await;
+        // The plain cancellation isn't asked for again: the forced one follows it.
+        hub.clock.advance(GRACE - 1);
+        hub.work().await;
+        assert_eq!(hub.cancellations(), (1, 0));
+        hub.clock.advance(1);
+        hub.work().await;
+        assert_eq!(hub.cancellations(), (1, 1));
+        assert!(hub.job(700).await.4.unwrap().contains("409"));
+        hub
+    };
+
+    // GitHub accepts it on the next try, which is the last.
+    let hub = denied().await;
+    *hub.stub.force_cancel.lock().unwrap() = StatusCode::ACCEPTED;
+    hub.clock.advance(5_000);
+    hub.work().await;
+    assert_eq!(hub.cancellations(), (1, 2));
+    assert_eq!(hub.job(700).await.4, None);
+    hub.clock.advance(DAY);
+    hub.work().await;
+    assert_eq!(hub.cancellations(), (1, 2));
+
+    // The job completes, which was why GitHub refused.
+    let hub = denied().await;
+    hub.deliver("workflow_job", &completed(6)).await;
+    hub.work().await;
+    hub.clock.advance(DAY);
+    hub.work().await;
+    assert_eq!(hub.cancellations(), (1, 1));
+    assert_eq!(hub.spent().await, 6);
+
+    // Neither: the tries run out.
+    let hub = denied().await;
+    let most = usize::try_from(MAX_TRIES).unwrap();
+    for _ in 0..most + 5 {
+        hub.clock.advance(5 * 60_000);
+        hub.work().await;
+    }
+    assert_eq!(hub.cancellations(), (1, most));
+}
+
+#[tokio::test]
 async fn a_denied_run_over_within_five_minutes_is_not_cancelled_by_force() {
     let hub = Hub::new().await;
     hub.connect().await;
@@ -1138,28 +1224,58 @@ async fn a_job_the_action_reserves_and_settles_counts_exactly_once() {
 }
 
 #[tokio::test]
+async fn a_job_whose_action_sees_another_ref_than_its_branch_counts_exactly_once() {
+    // A review's merge ref, the branch a merged pull request went into, and a deployment of a
+    // commit, which has none.
+    for (event, action_branch) in [
+        ("pull_request_review", Some("12/merge")),
+        ("pull_request_review_comment", Some("main")),
+        ("deployment_status", None),
+    ] {
+        let hub = Hub::new().await;
+        hub.connect().await;
+        hub.budget(1_000).await;
+        let key = hub.spender("production").await;
+        hub.deliver_run_of(event).await;
+        let mut labels = job_labels();
+        labels["github.event"] = json!(event);
+        labels.as_object_mut().unwrap().remove("github.branch");
+        if let Some(branch) = action_branch {
+            labels["github.branch"] = json!(branch);
+        }
+        let answer = hub.reserves(&key, 700, 30, &labels).await;
+        assert_eq!(answer.status.as_u16(), 200, "{answer:?}");
+
+        let branch = json!({ "head_branch": "feature" });
+        hub.deliver("workflow_job", &job_delivery("queued", &branch))
+            .await;
+        hub.work().await;
+        assert_eq!(hub.job(700).await.0.as_deref(), Some("covered"), "{event}");
+        hub.deliver("workflow_job", &completed(7)).await;
+        hub.work().await;
+
+        assert_eq!(hub.spent().await, 7, "{event}");
+    }
+}
+
+#[tokio::test]
 async fn a_reservation_in_another_environment_or_of_other_labels_does_not_cover_the_job() {
+    let mut another_branch = job_labels();
+    another_branch["github.branch"] = json!("feature");
+    let mut no_branch = job_labels();
+    no_branch.as_object_mut().unwrap().remove("github.branch");
     for (environment, labels) in [
         ("staging", job_labels()),
         ("production", json!({ "github.actor": "someone-else" })),
+        ("production", another_branch),
+        ("production", no_branch),
     ] {
         let hub = Hub::new().await;
         hub.connect().await;
         hub.budget(1_000).await;
         let key = hub.spender(environment).await;
         hub.deliver_run().await;
-        let answer = hub
-            .call(
-                "POST",
-                "/reservations",
-                &key,
-                Some(json!({
-                    "id": "github-actions:700",
-                    "quantities": { "github.actions-linux.minutes": 20 },
-                    "labels": labels,
-                })),
-            )
-            .await;
+        let answer = hub.reserves(&key, 700, 20, &labels).await;
         assert_eq!(answer.status.as_u16(), 200, "{answer:?}");
 
         hub.deliver("workflow_job", &queued()).await;

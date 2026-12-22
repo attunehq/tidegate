@@ -495,11 +495,12 @@ on every replica: reserving minutes, cancelling denied runs, and counting finish
 | `skipped`, `free` or `self-hosted`                       | Public-repo standard runner or self-hosted runner (unbilled by GitHub)                                                                       | Expected unless the org opts in via connection settings                                                                    |
 | `skipped`, `meter-missing` or `unpriceable`              | Target meter is missing, or unpriced while covered by a dollar budget                                                                        | Define or price the meter on **Settings > Meters**                                                                         |
 | `skipped`, `never-ran`                                   | Job cancelled or skipped before starting on a runner                                                                                         | Expected (0 billable minutes)                                                                                              |
-| `covered`                                                | `attunehq/tidegate-action` already reserved at least the job's planned minutes, on the same meter, app, and environment                      | Expected; `settled` is set once the job completes and all its minutes are counted                                          |
+| `covered`                                                | `attunehq/tidegate-action` already reserved the job's planned minutes or more, on the same meter, app, environment, and labels               | Expected; `settled` is set once the job completes and all its minutes are counted                                          |
 | `denied`, `cancelled_at` set, `due` 5 minutes later      | The run was cancelled and has 5 minutes to clean up before it is force-cancelled                                                             | Expected; `due` clears if the job completes first                                                                          |
 | `denied`, `settled`                                      | The denied job completed and the minutes it ran are counted                                                                                  | Expected; they can put a budget over its limit                                                                             |
 | `due` set, `tries` climbing, `last_error` set            | Retrying with backoff (5s → doubling up to 5m, 80 attempts max, about 6 hours). **Settings > GitHub** counts the job as failed from the 10th | Check `last_error` (GitHub unreachable, token rejected, or DB error); fixing it lets the next retry succeed                |
 | `due` set, `denied`, `last_error` shows a cancel error   | GitHub rejected the cancellation (e.g., `403` after Actions write permission removed, or from a rate limit)                                  | Restore App permissions on GitHub; the run continues until a retry succeeds, and its minutes are counted once it completes |
+| `due` set, `denied`, `last_error` shows a `409`          | GitHub couldn't force-cancel the run as it stands, usually because it is already over and its completion was lost                            | Redeliver the completion from the GitHub App's **Advanced** settings; otherwise the next retry can succeed                 |
 | `due` null, `last_error` set, not `settled`              | Exhausted 80 attempts                                                                                                                        | Fix underlying cause, then [Retry a GitHub job](#retry-a-github-job). The job's completion also starts its attempts over   |
 | `settled`, `last_error` says minutes couldn't be counted | The job's meter was deleted, or left unpriced under a dollar budget, before the job completed                                                | Define or price the meter, then [Retry a GitHub job](#retry-a-github-job)                                                  |
 
@@ -509,10 +510,11 @@ during connection).
 
 If an admin can't connect an installation, the error identifies which side to check:
 
-- `404 InstallationNotFound`: the App isn't installed there (or was uninstalled), or the admin's
-  linked GitHub account isn't an active member of that GitHub organization. The response is the
-  same for each, so it never reveals that someone else's installation exists. Check the
-  installation on GitHub and which GitHub account the admin linked.
+- `404 InstallationNotFound`: the App isn't installed there (or was uninstalled), the installation
+  is suspended, or the admin's linked GitHub account isn't an active member of that GitHub
+  organization. The response is the same for each, so it never reveals that someone else's
+  installation exists. Check the installation on GitHub (unsuspend it if needed) and which GitHub
+  account the admin linked.
 - `403 NotGitHubOwner`: the admin's linked GitHub account is a member of the GitHub organization
   but not an owner. One of its owners has to connect it.
 

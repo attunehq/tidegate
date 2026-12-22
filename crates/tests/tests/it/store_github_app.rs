@@ -69,6 +69,7 @@ fn job(job: i64, name: &str, labels: &[&str]) -> JobFacts {
         workflow_name: "CI".to_owned(),
         name: name.to_owned(),
         branch: Some("main".to_owned()),
+        default_branch: Some("main".to_owned()),
         labels: labels.iter().map(|&label| label.to_owned()).collect(),
         completion: None,
     }

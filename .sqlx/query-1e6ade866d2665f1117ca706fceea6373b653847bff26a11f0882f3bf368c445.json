@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "WITH next AS (\n             SELECT tenant_id, id FROM github_jobs\n             WHERE due_at <= $1 AND (leased_until IS NULL OR leased_until <= $1)\n             ORDER BY due_at LIMIT 1\n             FOR UPDATE SKIP LOCKED\n           )\n           UPDATE github_jobs j SET lease = $2, leased_until = $1 + $3::bigint\n           FROM next WHERE j.tenant_id = next.tenant_id AND j.id = next.id\n           RETURNING j.tenant_id, j.installation_id, j.id, j.run_id, j.repository, j.public_repo,\n                     j.workflow_name, j.name, j.branch, j.labels, j.started_at, j.completed_at,\n                     j.ran, j.version, j.plan, j.outcome, j.cancelled_at, j.force_cancelled,\n                     j.settled, j.tries",
+  "query": "WITH next AS (\n             SELECT tenant_id, id FROM github_jobs\n             WHERE due_at <= $1 AND (leased_until IS NULL OR leased_until <= $1)\n             ORDER BY due_at LIMIT 1\n             FOR UPDATE SKIP LOCKED\n           )\n           UPDATE github_jobs j SET lease = $2, leased_until = $1 + $3::bigint\n           FROM next WHERE j.tenant_id = next.tenant_id AND j.id = next.id\n           RETURNING j.tenant_id, j.installation_id, j.id, j.run_id, j.repository, j.public_repo,\n                     j.workflow_name, j.name, j.branch, j.labels, j.started_at, j.completed_at,\n                     j.ran, j.version, j.plan, j.outcome, j.cancelled_at, j.force_cancelled,\n                     j.settled, j.tries, j.default_branch",
   "describe": {
     "columns": [
       {
@@ -222,6 +222,17 @@
             "name": "tries"
           }
         }
+      },
+      {
+        "ordinal": 20,
+        "name": "default_branch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_jobs",
+            "name": "default_branch"
+          }
+        }
       }
     ],
     "parameters": {
@@ -251,8 +262,9 @@
       true,
       false,
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "2164f12f522c4db7aef3d5295680ebbe0a511c0d2c8c709ace9620af2cb481c4"
+  "hash": "1e6ade866d2665f1117ca706fceea6373b653847bff26a11f0882f3bf368c445"
 }

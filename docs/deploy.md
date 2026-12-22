@@ -405,7 +405,7 @@ replicas. After migration 6 rolls out, deployments return to standard rolling up
   before adding channels with the new choices: if Slack's callback lands on an old replica, it
   drops the access-changes choice, and fails an addition set to no budget alerts (the admin adds
   the channel again).
-- **Migration 24:** adds `github_jobs.cancelled_at` and `github_jobs.force_cancelled`, ignored by
-  older replicas. An old replica that picks up a denied job during the rollout cancels its run
-  without recording when, so the run may not be force-cancelled later, and marks a denied job's
-  completion as handled without counting its minutes.
+- **Migration 24:** adds `github_jobs.cancelled_at`, `github_jobs.force_cancelled`, and
+  `github_jobs.default_branch`, ignored by older replicas. An old replica that picks up a denied job
+  during the rollout cancels its run without recording when, so the run may not be force-cancelled
+  later, and marks a denied job's completion as handled without counting its minutes.

@@ -14,11 +14,11 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use tidegate_domain::credentials::hash_key;
 use tidegate_domain::github_app::{
-    AppKey, Completion, Delivery, GITHUB_API, GitHubApp, JobForPlan, JobState, KeyProblem,
-    MAX_TRIES, Next, Outcome, RunFacts, Skip, Sku, Standing, Step, WebhookSecret, app_token,
-    cancellation_taken, counted_minutes, estimate, minutes, next_step, own_reservation_id,
-    read_delivery, read_installation, read_membership, read_run, reservation, reservation_id,
-    retry_after_ms, runner_meter, signature, signature_matches, standard_sku,
+    AppKey, Cancellation, Completion, Delivery, GITHUB_API, GitHubApp, JobForPlan, JobState,
+    KeyProblem, MAX_TRIES, Next, Outcome, RunFacts, Skip, Sku, Standing, Step, WebhookSecret,
+    app_token, counted_minutes, estimate, minutes, next_step, own_reservation_id, read_delivery,
+    read_installation, read_membership, read_run, reservation, reservation_id, retry_after_ms,
+    runner_meter, signature, signature_matches, standard_sku,
 };
 use tidegate_domain::ids::{AppId, EnvironmentId, LabelKey, LabelValue, MeterId, RunnerLabel};
 use tidegate_domain::maps::Labels;
@@ -104,7 +104,7 @@ pub fn job_delivery(action: &str, job: &Value) -> Value {
     json!({
         "action": action,
         "installation": { "id": 7 },
-        "repository": { "full_name": "acme/web", "private": true },
+        "repository": { "full_name": "acme/web", "private": true, "default_branch": "main" },
         "workflow_job": workflow_job,
     })
 }
@@ -207,6 +207,7 @@ fn a_queued_job_says_what_it_is_but_not_when_it_started() {
     assert_eq!(job.workflow_name, "CI");
     assert_eq!(job.name, "test (ubuntu, 22)");
     assert_eq!(job.branch.as_deref(), Some("main"));
+    assert_eq!(job.default_branch.as_deref(), Some("main"));
     assert_eq!(job.labels, labels(&["ubuntu-latest"]));
     // A queued job's `started_at` is when it was queued, which GitHub doesn't bill from.
     assert_eq!(job.completion, None);
@@ -316,20 +317,30 @@ fn reads_an_installations_account_and_where_a_membership_puts_a_person() {
         json!({ "id": 7, "account": { "id": 70, "login": "acme", "type": "Organization" } });
     assert_eq!(
         read_installation(installation.to_string().as_bytes()).unwrap(),
-        GitHubAccount {
+        Some(GitHubAccount {
             id: id(70),
             login: "acme".to_owned(),
             kind: GitHubAccountKind::Organization,
-        }
+        })
     );
     let user = json!({ "id": 8, "account": { "id": 80, "login": "ada", "type": "User" } });
     assert_eq!(
-        read_installation(user.to_string().as_bytes()).unwrap().kind,
-        GitHubAccountKind::User
+        read_installation(user.to_string().as_bytes())
+            .unwrap()
+            .map(|account| account.kind),
+        Some(GitHubAccountKind::User)
     );
-    let enterprise =
-        json!({ "id": 9, "account": { "id": 90, "login": "e", "type": "Enterprise" } });
-    assert!(read_installation(enterprise.to_string().as_bytes()).is_err());
+    // One no one can connect: suspended, or on an enterprise, whose account has no login or type.
+    let mut suspended = installation;
+    suspended["suspended_at"] = json!("2026-12-01T10:00:00Z");
+    let enterprise = json!({ "id": 9, "account": { "id": 90, "slug": "e", "name": "E" } });
+    for closed in [suspended, enterprise] {
+        assert_eq!(
+            read_installation(closed.to_string().as_bytes()).unwrap(),
+            None,
+            "{closed}"
+        );
+    }
 
     let membership = |state: &str, role: &str| {
         read_membership(
@@ -624,17 +635,17 @@ fn held(plan: &ReserveRequest, estimate: u64, actual: Option<u64>) -> StoredRese
 #[test]
 fn a_reservation_counts_toward_a_job_only_where_the_jobs_own_would() {
     let plan = planned();
-    let counted = |held: &StoredReservation| counted_minutes(&plan, None, &production(), held);
+    let counted =
+        |held: &StoredReservation| counted_minutes(&plan, Some("main"), None, &production(), held);
 
     // Its estimate, or what it settled at.
     assert_eq!(counted(&held(&plan, 30, None)), Some(30));
     assert_eq!(counted(&held(&plan, 30, Some(4))), Some(4));
     assert_eq!(counted(&held(&plan, 30, Some(0))), Some(0));
 
-    // The action adds labels of its workflow's own, and may know the branch by another name.
+    // The action adds labels of its workflow's own.
     let mut labels = plan.labels.as_map().clone();
     labels.insert(LabelKey::parse("team").unwrap(), value("infra"));
-    labels.insert(LabelKey::parse("github.branch").unwrap(), value("12/merge"));
     let added = StoredReservation {
         labels: Labels::new(labels.clone()).unwrap(),
         ..held(&plan, 30, None)
@@ -674,6 +685,66 @@ fn a_reservation_counts_toward_a_job_only_where_the_jobs_own_would() {
     let mut both = held(&plan, 30, None);
     both.lines.extend(windows.lines);
     assert_eq!(counted(&both), None);
+}
+
+#[test]
+fn a_reservations_branch_is_the_jobs_or_the_ref_the_action_sees_for_its_event() {
+    let counts = |event: &str, held_branch: Option<&str>| {
+        let job = JobForPlan {
+            job: id(700),
+            repository: "acme/web",
+            name: "test",
+            branch: Some("feature"),
+        };
+        let mut facts = run();
+        event.clone_into(&mut facts.event);
+        let plan = reservation(&job, &facts, meter("github.actions-linux.minutes"), 10).unwrap();
+        let mut labels = plan.labels.as_map().clone();
+        labels.remove("github.branch");
+        if let Some(branch) = held_branch {
+            labels.insert(LabelKey::parse("github.branch").unwrap(), value(branch));
+        }
+        let held = StoredReservation {
+            labels: Labels::new(labels).unwrap(),
+            ..held(&plan, 30, None)
+        };
+        counted_minutes(&plan, Some("main"), None, &production(), &held).is_some()
+    };
+    let refs = [
+        Some("feature"),
+        Some("12/merge"),
+        Some("main"),
+        Some("other"),
+        Some("x/merge"),
+        Some("/merge"),
+        None,
+    ];
+    let accepted = |event: &str| -> Vec<Option<&str>> {
+        refs.into_iter()
+            .filter(|&branch| counts(event, branch))
+            .collect()
+    };
+
+    for event in [
+        "push",
+        "pull_request",
+        "pull_request_target",
+        "workflow_run",
+    ] {
+        assert_eq!(accepted(event), [Some("feature")], "{event}");
+    }
+    // A review runs on the pull request's merge ref, or, once merged, on the branch it went into.
+    for event in ["pull_request_review", "pull_request_review_comment"] {
+        assert_eq!(
+            accepted(event),
+            [Some("feature"), Some("12/merge"), Some("main")],
+            "{event}"
+        );
+    }
+    // A deployment of a commit has no ref.
+    for event in ["deployment", "deployment_status"] {
+        assert_eq!(accepted(event), [Some("feature"), None], "{event}");
+    }
 }
 
 fn value(text: &str) -> LabelValue {
@@ -842,14 +913,17 @@ fn a_failed_step_waits_longer_each_try_and_is_given_up_after_six_hours() {
 }
 
 #[test]
-fn a_cancellation_is_taken_when_github_accepts_it_or_the_run_is_over() {
-    for status in [202, 409] {
-        assert!(cancellation_taken(status), "{status}");
+fn a_cancellation_is_taken_when_github_accepts_it_or_leaves_the_rest_to_the_forced_one() {
+    for how in [Cancellation::Plain, Cancellation::Forced] {
+        assert!(how.taken(202), "{how:?}");
+        // GitHub's rate limits answer 403 as well as 429.
+        for status in [403, 404, 422, 429, 502] {
+            assert!(!how.taken(status), "{how:?} {status}");
+        }
     }
-    // GitHub's rate limits answer 403 as well as 429.
-    for status in [403, 404, 422, 429, 502] {
-        assert!(!cancellation_taken(status), "{status}");
-    }
+    // GitHub couldn't cancel the run as it stood.
+    assert!(Cancellation::Plain.taken(409));
+    assert!(!Cancellation::Forced.taken(409));
 }
 
 #[test]

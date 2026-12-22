@@ -455,8 +455,8 @@ export class NotGitHubOwner extends Schema.TaggedError<NotGitHubOwner>()(
 
 /**
  * The person's linked GitHub account owns no such installation of the GitHub App: it was never
- * installed, or was uninstalled, or is on an account they aren't in, which this doesn't say.
- * Nothing changed.
+ * installed, or was uninstalled, or is suspended, or is on an account they aren't in. This doesn't
+ * say which. Nothing changed.
  */
 export class InstallationNotFound extends Schema.TaggedError<InstallationNotFound>()(
   "InstallationNotFound",

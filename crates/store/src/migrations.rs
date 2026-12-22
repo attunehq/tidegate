@@ -1010,14 +1010,17 @@ const MIGRATIONS: &[&[&str]] = &[
         r"ALTER TABLE slack_installs ADD COLUMN access_changes boolean NOT NULL DEFAULT false",
     ],
     // 24: the GitHub App cancels a denied job's run by force if it is still going five minutes
-    // after its cancellation. The build before names neither column: it still reads and writes
+    // after its cancellation, and tells whether another caller's reservation is the job's by its
+    // branch too. The build before names none of these columns: it still reads and writes
     // `cancelled`, which this build writes with `cancelled_at`, so it doesn't cancel such a run
     // again, and a run it cancels isn't cancelled by force.
     &[
-        // When GitHub took the run's cancellation, in epoch milliseconds.
+        // When GitHub answered the run's cancellation, in epoch milliseconds.
         r"ALTER TABLE github_jobs ADD COLUMN cancelled_at bigint",
-        // Whether GitHub has taken its cancellation by force.
+        // Whether GitHub has accepted its cancellation by force.
         r"ALTER TABLE github_jobs ADD COLUMN force_cancelled boolean NOT NULL DEFAULT false",
+        // The repository's default branch, or null for a job a build before this one recorded.
+        r"ALTER TABLE github_jobs ADD COLUMN default_branch text",
     ],
 ];
 
