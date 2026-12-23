@@ -2326,18 +2326,22 @@ function gatesTheLoad() {
         params,
         payload: SpendQuery.make({ boundaries: [0, Date.now()], filter: {}, groupBy: [] }),
       });
-      // One alone, so the gate knows how long a report takes; then far more at once than one
-      // at a time can answer in three tenths of a second.
+      // One alone, so the gate knows how long a report takes; then more at once than one at a time
+      // can answer in three tenths of a second. How many that is depends on the machine, and a fast
+      // one answers 400, so the burst doubles until some are refused.
       yield* report;
-      const answers = yield* Effect.all(
-        Array.from({ length: 400 }, () => Effect.result(report)),
-        {
-          concurrency: "unbounded",
-        },
-      );
-      const refusals = answers.flatMap((answer) =>
-        answer._tag === "Failure" ? [answer.failure] : [],
-      );
+      const burst = (size: number) =>
+        Effect.all(
+          Array.from({ length: size }, () => Effect.result(report)),
+          { concurrency: "unbounded" },
+        );
+      const refused = (answers: Effect.Success<ReturnType<typeof burst>>) =>
+        answers.flatMap((answer) => (answer._tag === "Failure" ? [answer.failure] : []));
+      let answers = yield* burst(400);
+      for (let size = 800; size <= 6400 && refused(answers).length === 0; size *= 2) {
+        answers = yield* burst(size);
+      }
+      const refusals = refused(answers);
       expect(refusals.length).toBeGreaterThan(0);
       expect(refusals.length).toBeLessThan(answers.length);
       for (const refusal of refusals) {
