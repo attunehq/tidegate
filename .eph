@@ -11,9 +11,11 @@ dep=
 app=dep
 
 # Postgres: the server's database, and the tests', which make their own in it
-# (`tools/test-database.ts`).
+# (`tools/test-database.ts`). Each test opens its own connections, and as many tests run at once as
+# the machine has cores, which on a large one passes Postgres's default limit of 100.
 [postgres]
 image=postgres:17
+command=postgres -c max_connections=1000
 port=5432
 env.POSTGRES_USER=tidegate
 env.POSTGRES_PASSWORD=tidegate
