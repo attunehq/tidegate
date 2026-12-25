@@ -27,7 +27,7 @@
     "@fontsource-variable/geist-mono": "5.3.1",
     "@fontsource-variable/space-grotesk": "5.3.1",
     "@tanstack/react-query": "5.108.9",
-    "@tanstack/react-router": "1.171.0",
+    "@tanstack/react-router": "1.172.1",
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",
     "effect": "4.2.2",
@@ -54,7 +54,7 @@
     "tailwindcss": "4.3.5",
     "tsc-rs": "0.9.0",
     "typescript": "7.1.2",
-    "vite": "8.4.5",
+    "vite": "8.4.6",
     "vitest": "5.1.2"
   },
   "engines": {

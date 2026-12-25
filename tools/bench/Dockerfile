@@ -2,7 +2,7 @@
 # benchmark's, built as the server's image builds them, on the same compiler, and Postgres 17
 # with `tc` to add network latency in front of it.
 
-FROM rust:1.100-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS build
+FROM rust:1.100-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY .sqlx .sqlx
