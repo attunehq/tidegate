@@ -190,7 +190,7 @@ Check the exact response Tidegate returned:
 | `429 {"_tag":"TooManyRequests","retryAfter":...}` with `Retry-After`              | Per-caller concurrency limit hit. See [Calls turned away for load](#calls-turned-away-for-load).         |
 | `500`, or load balancer `502`/`503`                                               | Server error or unhealthy backend. See [Tidegate is failing or slow](#tidegate-is-failing-or-slow).      |
 | `422 {"_tag":"UnknownMeter","meter":...}`                                         | Meter ID isn't defined in this org; define it on **Settings > Meters** or fix the caller's meter ID.     |
-| `409 {"_tag":"ReservationConflict","id":...}`                                     | Caller reused a reservation ID with different quantities or labels (caller bug).                         |
+| `409 {"_tag":"ReservationConflict","id":...}`                                     | ID already used by another reservation: caller bug, unless [CI is metered twice](#ci-metered-twice).     |
 | `400 {"_tag":"BadRequest","message":...}` or `415 UnsupportedMediaType`           | Malformed request payload or missing JSON content type; `message` pinpoints the error (caller bug).      |
 | `413 {"_tag":"PayloadTooLarge",...}`                                              | Request body over 128 KiB (2 MiB for spend queries and MCP, 25 MiB for GitHub webhooks) (caller bug).    |
 | `408 {"_tag":"RequestTimeout",...}`                                               | The request body took over 10 seconds to arrive: a stalled client or a very slow network. Safe to retry. |
@@ -258,6 +258,14 @@ restarted.
   development budgets).
 - **No row:** the key was revoked or never existed. Check [key history](#key-history) to see who
   revoked it and when. Revoked keys cannot be restored; [replace the key](#replace-a-services-key).
+
+#### CI metered twice
+
+An organization can meter its GitHub Actions jobs with both Tidegate's GitHub App and
+`attunehq/tidegate-action`. They reserve each job under the same ID, usually with different minutes
+or labels. The App is usually first, so the action's call gets a `409` for nearly every job. This is
+expected: the job goes ahead and is counted once. The action's log shows
+`Tidegate already holds github-actions:<job>`.
 
 ### Calls turned away for load
 
