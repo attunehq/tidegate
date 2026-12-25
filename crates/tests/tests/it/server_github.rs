@@ -227,12 +227,10 @@ async fn a_refused_token_or_read_fails_with_its_status() {
 
 #[tokio::test]
 async fn an_unreachable_github_is_unreachable_not_a_refusal() {
-    // A port that was free a moment ago, and is closed now.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
+    // Nothing listens on port 1, and the system never gives it out, as it might a port this test
+    // had bound and closed: to another test's server, which would answer.
     let provider = GitHubProvider::stand_in(
-        &Origin::parse(&origin).unwrap(),
+        &Origin::parse("http://127.0.0.1:1").unwrap(),
         CLIENT.to_owned(),
         "the-secret".to_owned(),
     )
