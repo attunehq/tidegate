@@ -199,12 +199,10 @@ async fn a_redirect_is_not_followed_so_the_secret_goes_nowhere_else() {
 
 #[tokio::test]
 async fn an_unreachable_endpoint_is_unreachable_not_a_refusal() {
-    // A port that was free a moment ago, and is closed now.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    // Nothing listens on port 1, and the system never gives it out, as it might a port this test
+    // had bound and closed: to another test's server, which would answer.
     let mut provider = IdentityProvider::google(CLIENT.to_owned(), "secret".to_owned());
-    provider.token_endpoint = format!("http://127.0.0.1:{port}/token").parse().unwrap();
+    provider.token_endpoint = "http://127.0.0.1:1/token".parse().unwrap();
 
     let failure = run(&provider, &http_client().unwrap()).await;
 
