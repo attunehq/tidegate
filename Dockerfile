@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.12
+# syntax=docker/dockerfile:1.29
 #
 # Tidegate's server: one image for every environment, configured by its environment (see
 # docs/deploy.md). `docker build .` builds it; `docker compose up --build` runs it with Postgres.
