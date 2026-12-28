@@ -35,7 +35,7 @@ http-body-util = { version = "0.1.5", features = ["channel"] }
 jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 # Mail, through an SMTP server, on tokio, over rustls with the provider reqwest's rustls uses
 # (aws-lc-rs) and webpki's roots, as sqlx's TLS has: no OpenSSL in the image.
-lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "pool", "builder", "hostname", "tokio1-rustls", "aws-lc-rs", "webpki-roots"] }
+lettre = { version = "0.11.27", default-features = false, features = ["smtp-transport", "pool", "builder", "hostname", "tokio1-rustls", "aws-lc-rs", "webpki-roots"] }
 rand = "0.10.5"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "form"] }
 serde = { version = "1.0.230", features = ["derive", "rc"] }
