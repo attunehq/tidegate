@@ -19,10 +19,10 @@ RUN pnpm exec vite build
 # no database. Cargo's downloads and build directory are cache mounts, so a rebuild on the same
 # machine compiles only what changed; the binary is copied out of the cache to be kept.
 #
-# The image's digest pins the compiler: Rust 1.100.1, as rust-toolchain.toml does (keep the two
+# The image's digest pins the compiler: Rust 1.101.0, as rust-toolchain.toml does (keep the two
 # in step). The toolchain file isn't copied in, since rustup would then download the components
 # it names, rustfmt and clippy, which the build doesn't use, on every build.
-FROM rust:1.100-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS server
+FROM rust:1.101-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS server
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY .sqlx .sqlx
