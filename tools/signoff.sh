@@ -36,7 +36,10 @@ if [ "${1:-}" = "--pr" ]; then
   head=$(gh pr view "$pr" --json headRefOid --jq .headRefOid)
   [ "$(gh pr view "$pr" --json isCrossRepository --jq .isCrossRepository)" = true ] ||
     fail "#$pr isn't from a fork: check out its branch and run pnpm signoff"
-  if gh pr diff "$pr" --name-only | grep -q '^\.github/'; then
+  # Read whole, then searched: were it piped to `grep -q`, a match could end the pipe early, fail
+  # `gh`, and so pass a change this must refuse.
+  files=$(gh pr diff "$pr" --name-only) || fail "couldn't read which files #$pr changes"
+  if grep -q '^\.github/' <<<"$files"; then
     fail "#$pr changes .github/, so its own CI can't vouch for it"
   fi
   for job in check image; do
