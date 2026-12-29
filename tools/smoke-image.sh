@@ -62,18 +62,23 @@ features=$(curl --silent "$origin/features")
   fail "GET /features answered $features, not mail on, Slack off, and no GitHub App"
 echo "smoke: GET /features -> mail on, Slack off, no GitHub App"
 
-curl --silent --output /dev/null --write-out '%{redirect_url}' "$origin/auth/sign-in" |
-  grep --quiet '^https://accounts\.google\.com/o/oauth2/v2/auth?client_id=smoke\.apps\.googleusercontent\.com&' ||
+# Each answer below is read whole before it is searched. `curl ... | grep --quiet` fails now and then
+# on a busy machine: grep leaves at its first match, and curl, still writing, fails the pipeline.
+redirect=$(curl --silent --output /dev/null --write-out '%{redirect_url}' "$origin/auth/sign-in") ||
+  fail "GET /auth/sign-in was cut off"
+grep --quiet '^https://accounts\.google\.com/o/oauth2/v2/auth?client_id=smoke\.apps\.googleusercontent\.com&' <<<"$redirect" ||
   fail "signing in does not go to Google with the configured client"
-curl --silent --include "$origin/budgets" | grep --quiet --ignore-case "^x-frame-options: DENY" ||
+page=$(curl --silent --include "$origin/budgets") || fail "GET /budgets was cut off"
+grep --quiet --ignore-case "^x-frame-options: DENY" <<<"$page" ||
   fail "the page may be framed by another site"
 
 # The build in the image holds compressed copies of its scripts, which a browser that accepts
 # Brotli is sent in their place.
-script=$(curl --silent "$origin/budgets" | grep --only-matching --max-count=1 '/assets/index-[^"]*\.js')
-[ -n "$script" ] || fail "the page loads no script"
-curl --silent --output /dev/null --dump-header - --header 'accept-encoding: gzip, br' "$origin$script" |
-  grep --quiet --ignore-case '^content-encoding: br' ||
+script=$(grep --only-matching --max-count=1 '/assets/index-[^"]*\.js' <<<"$page") ||
+  fail "the page loads no script"
+headers=$(curl --silent --output /dev/null --dump-header - --header 'accept-encoding: gzip, br' "$origin$script") ||
+  fail "GET $script was cut off"
+grep --quiet --ignore-case '^content-encoding: br' <<<"$headers" ||
   fail "GET $script is not sent compressed to a browser that accepts Brotli"
 echo "smoke: GET $script -> Brotli"
 
