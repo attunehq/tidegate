@@ -46,7 +46,7 @@ snafu = "0.9.2"
 # On Linux only: the socket options tokio doesn't set.
 socket2 = { version = "0.6.5", features = ["all"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "macros", "json"] }
-tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
+tokio = { version = "1.55.1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
 tower = { version = "0.5.3", features = ["util"] }
 # In tests only: counting the statements a call sends, from the event sqlx emits for each.
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }

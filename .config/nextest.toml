@@ -6,5 +6,5 @@
 replicas = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'test(/^store_concurrency::/)'
+filter = "test(/^store_concurrency::/)"
 test-group = "replicas"
