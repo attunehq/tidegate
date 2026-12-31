@@ -210,8 +210,8 @@ importers:
         specifier: 2.1.1
         version: 2.1.1
       effect:
-        specifier: 4.2.2
-        version: 4.2.2
+        specifier: 4.2.3
+        version: 4.2.3
       react:
         specifier: 19.3.1
         version: 19.3.1
@@ -226,8 +226,8 @@ importers:
         specifier: 7.29.21
         version: 7.29.21
       '@effect/vitest':
-        specifier: 4.2.2
-        version: 4.2.2(effect@4.2.2)(vitest@5.1.2(@types/node@26.6.12)(vite@8.4.6(@types/node@26.6.12)(jiti@2.7.0)))
+        specifier: 4.2.3
+        version: 4.2.3(effect@4.2.3)(vitest@5.1.2(@types/node@26.6.12)(vite@8.4.6(@types/node@26.6.12)(jiti@2.7.0)))
       '@rolldown/plugin-babel':
         specifier: 0.3.2
         version: 0.3.2(@babel/core@7.29.21)(@babel/runtime@8.1.8)(rolldown@1.6.0)(vite@8.4.6(@types/node@26.6.12)(jiti@2.7.0))
@@ -381,10 +381,10 @@ packages:
       '@types/react':
         optional: true
 
-  '@effect/vitest@4.2.2':
-    resolution: {integrity: sha512-AGtOutaOrjsVsRKEcx+1cn8Q+uySJNGrXS30QlHWEs0RpphJ7oWw6Z8KC0oB2frQk/Te0zwwSBBcr307nvYpzw==}
+  '@effect/vitest@4.2.3':
+    resolution: {integrity: sha512-+CUFXhWGzpPxSqjBW+crPtbHO8DhjcjJJQY98I7wySjGnd/utzj02K2NkyD6aEmjitvtPejDdv0FYTXkFLZ5pw==}
     peerDependencies:
-      effect: ^4.2.2
+      effect: ^4.2.3
       vitest: '>=5.0.0 <6.0.0'
 
   '@floating-ui/core@1.8.1':
@@ -1230,11 +1230,11 @@ packages:
     resolution: {integrity: sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ==}
     engines: {node: '>=8'}
 
-  effect@4.2.2:
-    resolution: {integrity: sha512-iYBilUlMJY+NaRfUTB9XmljxG4Dm/q7NDTo6CP5qocYvB91+3XzcFtJnVxKHqU09HZ509TxPtQegXad6Uqnrpg==}
+  effect@4.2.3:
+    resolution: {integrity: sha512-2PnV/2Esh4NoB315HaDO9XCQDoSOkIXjfcUXbdLfM+or8GG0qfKZD34Kk15t10nbotUvYfj1dbz2RgvWFs/XiA==}
 
-  electron-to-chromium@1.5.515:
-    resolution: {integrity: sha512-WF3ablRiaduQgpJUG2CaaZE/mE9KoJJoe7vbcZ8SgxD1eo3iSEANlgo7UOl34qFxhsFjxq+/9AISR3ySEnrdqw==}
+  electron-to-chromium@1.5.516:
+    resolution: {integrity: sha512-qcVQGedSRCTGwKH73iaJeqt8zolKv69/exvw/V3bQrXvsMdlHtN39bQyXd9VbiqnItnpdrpB4Bod6+YSJHIRXg==}
 
   enhanced-resolve@5.27.3:
     resolution: {integrity: sha512-2NjfiEb9rnQdwYRribMsOKy+XV7pCs4tMw3Irqmdfw6re4dHxGdTkrbdXH54kdkOy2SOPN191ORPDpWN4K9zQQ==}
@@ -1275,8 +1275,8 @@ packages:
   graceful-fs@4.2.12:
     resolution: {integrity: sha512-iuyGF2E4oafQfPsRrG2wtY2ILupMhvtdrhzrxB+0VcjsPpSPttpfYdjnGFGsTi5MaJFjI1jOKHPQ6UTbTj9TAw==}
 
-  isbot@5.2.10:
-    resolution: {integrity: sha512-G18wm+mqNVou0gJWI3C0pZpQgthPB76+kD/JufOnM6HuZQztf89su8ntHxEFEAaWspw0YEhZy4kdv6VPWgYvnQ==}
+  isbot@5.2.11:
+    resolution: {integrity: sha512-22Lg6uLwfQPNqjulvjskVLChvo+TFSJfLnogwydkWvsZuC+02IPYn35QRWakC5vLe12lssc0Ua3lCtjwzxuN5w==}
     engines: {node: '>=18'}
 
   jiti@2.7.0:
@@ -1815,9 +1815,9 @@ snapshots:
     optionalDependencies:
       '@types/react': 19.3.4
 
-  '@effect/vitest@4.2.2(effect@4.2.2)(vitest@5.1.2(@types/node@26.6.12)(vite@8.4.6(@types/node@26.6.12)(jiti@2.7.0)))':
+  '@effect/vitest@4.2.3(effect@4.2.3)(vitest@5.1.2(@types/node@26.6.12)(vite@8.4.6(@types/node@26.6.12)(jiti@2.7.0)))':
     dependencies:
-      effect: 4.2.2
+      effect: 4.2.3
       vitest: 5.1.2(@types/node@26.6.12)(vite@8.4.6(@types/node@26.6.12)(jiti@2.7.0))
 
   '@floating-ui/core@1.8.1':
@@ -2160,7 +2160,7 @@ snapshots:
     dependencies:
       '@tanstack/history': 1.162.6
       cookie-es: 3.1.1
-      isbot: 5.2.10
+      isbot: 5.2.11
       seroval: 1.9.12
       seroval-plugins: 1.9.4(seroval@1.9.12)
 
@@ -2307,7 +2307,7 @@ snapshots:
     dependencies:
       baseline-browser-mapping: 2.11.46
       caniuse-lite: 1.0.30001835
-      electron-to-chromium: 1.5.515
+      electron-to-chromium: 1.5.516
       node-releases: 2.0.71
       update-browserslist-db: 1.4.1(browserslist@4.30.0)
 
@@ -2333,9 +2333,9 @@ snapshots:
 
   detect-libc@2.1.2: {}
 
-  effect@4.2.2: {}
+  effect@4.2.3: {}
 
-  electron-to-chromium@1.5.515: {}
+  electron-to-chromium@1.5.516: {}
 
   enhanced-resolve@5.27.3:
     dependencies:
@@ -2363,7 +2363,7 @@ snapshots:
 
   graceful-fs@4.2.12: {}
 
-  isbot@5.2.10: {}
+  isbot@5.2.11: {}
 
   jiti@2.7.0: {}
 
