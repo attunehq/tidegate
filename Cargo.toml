@@ -32,7 +32,7 @@ http = "1.6.0"
 http-body-util = { version = "0.1.5", features = ["channel"] }
 # The server's log timestamps; in tests, an independent reading of ISO 8601 times, to state the
 # rules' vectors as dates.
-jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+jiff = { version = "1.2.0", default-features = false, features = ["std"] }
 # Mail, through an SMTP server, on tokio, over rustls with the provider reqwest's rustls uses
 # (aws-lc-rs) and webpki's roots, as sqlx's TLS has: no OpenSSL in the image.
 lettre = { version = "0.11.27", default-features = false, features = ["smtp-transport", "pool", "builder", "hostname", "tokio1-rustls", "aws-lc-rs", "webpki-roots"] }
